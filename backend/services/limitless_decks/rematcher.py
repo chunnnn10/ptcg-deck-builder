@@ -237,6 +237,8 @@ def _rematch_single_row(cursor, row: dict, use_tcgdex: bool) -> str:
     use_tcgdex=False 時必須完全唔打 api.tcgdex.net：連 resolve_local_tw_card_row 內部
     find_local_tw_card_row_by_name 最後一層 tcgdex 名稱搜尋都要關掉（舊版會偷打）。
     """
+    if repository.rejected(cursor, row):
+        return "missing"
     tw_row = repository.resolve_local_tw_card_row(cursor, row, use_tcgdex=False)
     if use_tcgdex and not tw_row:
         tw_row = repository.prefetched_match(cursor, row)

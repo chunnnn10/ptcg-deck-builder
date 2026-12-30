@@ -8,7 +8,7 @@ from . import _db
 from .keys import make_jp_pivot_key
 from .rules import Card
 
-_FIELDS = '''card_id image_file card_type name sub_type hp element_type weakness_type weakness_value
+_FIELDS = '''card_id image_file image_url image_status artist card_type name sub_type hp element_type weakness_type weakness_value
              resistance_type resistance_value retreat_cost skills_json rarity chinese_name evolution_stage
              evolves_from set_code set_number set_total set_name regulation_flags regulation_mark description
              flavor_text pokedex_number pokedex_category height weight source_system'''.split()
@@ -37,11 +37,13 @@ def write_jp_row(conn: _db.Connection, card: Card, *, source_system: str) -> Non
         if field == 'card_id':
             continue
         value = f'excluded.{field}'
-        if field in ('chinese_name', 'evolves_from', 'image_file'):
+        if field in ('chinese_name', 'evolves_from', 'image_file', 'image_url', 'artist'):
             value = f"COALESCE(NULLIF({value},''),jp_cards.{field})"
         assignments.append(f'{field}={value}')
     guard = "WHERE jp_cards.source_system='limitless_jp'" if fallback else ''
-    _db.execute(conn.cursor(), f'''INSERT INTO jp_cards ({', '.join(fields)})
+    saved = _db.execute(conn.cursor(), f'''INSERT INTO jp_cards ({', '.join(fields)})
                     VALUES ({', '.join(['%s'] * len(fields))})
-                    ON CONFLICT (card_id) DO UPDATE SET {', '.join(assignments)} {guard}''',
-                tuple(data[f] for f in fields))
+                    ON CONFLICT (card_id) DO UPDATE SET {', '.join(assignments)} {guard} RETURNING card_id''',
+                tuple(data[f] for f in fields)).fetchone()
+    if not saved:
+        raise RuntimeError('No JP row returned')

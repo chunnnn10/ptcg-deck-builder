@@ -624,7 +624,8 @@ except jobs.Conflict as exc:
             lease = self.coord.claim('holder', scope)
             try:
                 for endpoint in endpoints:
-                    status, payload = self.api(endpoint, body={})
+                    plan = {'mode':'range','start_id':1,'end_id':2} if endpoint is routes.start_jp_update else {}
+                    status, payload = self.api(endpoint, body=plan)
                     self.assertEqual(status, 409, (endpoint.__name__, payload))
                     self.assertEqual(payload['holder']['run_id'], lease.run_id)
             finally:
@@ -685,7 +686,7 @@ except jobs.Conflict as exc:
                     if index == 1:
                         self.sql("UPDATE expansion_sets SET checked_at='2000-01-01'")
                 self.assertEqual(self.wait_terminal(response['run_id'])['status'], 'succeeded')
-                self.assertEqual(fetch.call_count, 3)
+                self.assertEqual(fetch.call_count, 6)  # 3 checks, both HK & TW
                 self.assertLess(time.monotonic() - start, 5)
         self.assertFalse(seen)
 

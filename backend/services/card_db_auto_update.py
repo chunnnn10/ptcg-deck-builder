@@ -2,13 +2,16 @@
 import config
 import database
 from services import auto_update_runs, update_jobs as jobs
-from services.crawler import crawler, jp_crawler
+from services.crawler import crawler, jp_crawler, ledger
+from services.card_identity import hooks
 
 
 def sync_expansion_meta():
     # A bundled HTML snapshot can populate a selector, not prove upstream freshness.
     tw = crawler.fetch_expansion_meta(live_only=True)
     jp = jp_crawler.fetch_jp_expansion_meta(persist=True)
+    if getattr(tw, 'errors', None):
+        raise RuntimeError(f'Incomplete expansion metadata: {tw.errors}')
     if not tw or not jp:
         raise RuntimeError('Missing or incomplete official expansion list')
     return len(tw), len(jp)
@@ -20,9 +23,7 @@ def detect_new_tw_expansion_codes(max_new):
         raise RuntimeError('TW detection database unavailable')
     try:
         cursor = conn.cursor()
-        cursor.execute('''SELECT s.set_code FROM expansion_sets s
-            WHERE NOT EXISTS (SELECT 1 FROM cards c WHERE c.set_code=s.set_code)
-            ORDER BY COALESCE(s.sort_order,999999),s.set_code LIMIT %s''', (max_new,))
+        cursor.execute(ledger.due_sql('tw'), (max_new,))
         return [row['set_code'] for row in cursor.fetchall() if row.get('set_code')]
     finally:
         conn.close()
@@ -46,10 +47,9 @@ def daily_stages(max_new_tw=None, max_new_jp=None, update_japanese=True, skip_im
                 tw_started=False, jp_started=False, skip_reason=None, stages={})
     if not tw and not jp:
         info['skip_reason'] = 'no_new_sets'
-        return jobs.result(message='No new expansion sets to crawl', **info)
     totals = [0] * 6
     for name, codes, fn in (
-        ('tw', tw, lambda: crawler.run_update_process(tw, [1, 2], update_japanese=update_japanese,
+        ('tw', tw, lambda: crawler.run_update_process(tw, [1, 2], update_japanese=False,
                                                        skip_images=skip_images)),
         ('jp', jp, lambda: jp_crawler.crawl_by_expansions(jp, num_workers=jp_workers, skip_images=skip_images)),
     ):
@@ -72,6 +72,13 @@ def daily_stages(max_new_tw=None, max_new_jp=None, update_japanese=True, skip_im
             if name == 'tw' and jp:
                 totals[5] += len(jp)
             break
+    if not sum(totals[3:]):
+        post = info['stages']['postprocess'] = hooks.reconcile()
+        for index, key in enumerate(jobs.COUNTERS):
+            totals[index] += post[key]
+        if update_japanese:
+            # Optional enrichment: unmatched candidates must not block official card publication.
+            info['stages']['ptcgsp'] = crawler.supplement_japanese()
     return jobs.result(inserted=totals[0], updated=totals[1], unchanged=totals[2], quarantined=totals[3],
                        failed=totals[4], pending=totals[5], message='Card stages incomplete' if sum(totals[3:])
                        else 'Card stages committed', **info)

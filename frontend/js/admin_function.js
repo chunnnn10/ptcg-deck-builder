@@ -178,7 +178,7 @@ function useAdminUpdate() {
 
     const startJPSingleSet = (setCode, cardCount) => {
         if (jpUpdateState.running) return;
-        _startJPCrawl({ target: setCode, card_count: cardCount, workers: jpWorkers.value, delay: jpDelay.value });
+        _startJPCrawl({ mode: 'sets', target: setCode, card_count: cardCount, workers: jpWorkers.value, delay: jpDelay.value });
     };
 
     const startJPSelected = () => {
@@ -196,6 +196,7 @@ function useAdminUpdate() {
             }
         }
         _startJPCrawl({
+            mode: 'sets',
             targets: codes,
             card_counts: cardCounts,
             workers: jpWorkers.value,
@@ -206,7 +207,7 @@ function useAdminUpdate() {
     const startJPAll = () => {
         if (jpUpdateState.running) return;
         if (!confirm(`確定要爬取全部 ${jpExpansionList.value.length} 個系列嗎？這可能需要數小時。`)) return;
-        _startJPCrawl({ target: 'all', workers: jpWorkers.value, delay: jpDelay.value });
+        _startJPCrawl({ mode: 'all', workers: jpWorkers.value, delay: jpDelay.value });
     };
 
     const _startJPCrawl = async (body) => {

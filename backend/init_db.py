@@ -1,4 +1,4 @@
-"""Standalone and container migrator; use exactly the application startup path."""
+"""Standalone and container migrator; use database.init_db and its verified bundle (001–008+)."""
 import database
 
 

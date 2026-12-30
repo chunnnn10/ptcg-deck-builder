@@ -1,6 +1,6 @@
 """
 未發售卡：admin 上傳圖片 → AI 結構化 → 臨時入 cards。
-正式版爬蟲寫入同名卡時，取代臨時卡並 remap 牌組。
+Only unique, rule-equivalent official printings can promote an active draft card.
 """
 from __future__ import annotations
 
@@ -14,7 +14,10 @@ from typing import Any
 import config
 import database
 from services.card_identity import _db
-from services.card_identity.hooks import local_identity, try_hub
+from services.card_identity import CardIdentityHub
+from services.card_identity.keys import make_jp_pivot_key
+from services.card_identity.hooks import try_hub
+from services.crawler import ledger, images
 
 
 def normalize_card_name(value: str | None) -> str:
@@ -78,108 +81,66 @@ def _next_temp_id(cursor) -> str:
 
 
 def save_provisional(parsed: dict, image_filename: str, created_by: str | None = None, approve: bool = True) -> dict:
-    conn = database.get_db_connection()
-    if not conn:
-        raise RuntimeError("Database unavailable")
-    try:
-        cursor = conn.cursor()
-        temp_id = _next_temp_id(cursor)
-        name = str(parsed.get("name") or "").strip() or temp_id
-        card_type = parsed.get("card_type") or "Trainer"
-        if card_type not in ("Pokémon", "Trainer", "Energy"):
-            card_type = "Trainer"
-        skills = parsed.get("skills") or []
-        if isinstance(skills, str):
-            try:
-                skills = json.loads(skills)
-            except Exception:
-                skills = []
-        status = "approved" if approve else "pending"
-        cursor.execute(
-            """
-            INSERT INTO provisional_cards (
-                temp_card_id, name, japanese_name, english_name, card_type, sub_type,
-                hp, element_type, skills_json, rarity, set_code, set_number,
-                description, image_file, raw_ai_json, status, created_by
-            ) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
-            RETURNING id
-            """,
-            (
-                temp_id,
-                name,
-                parsed.get("japanese_name") or "",
-                parsed.get("english_name") or "",
-                card_type,
-                parsed.get("sub_type") or "",
-                int(parsed.get("hp") or 0) or None,
-                parsed.get("element_type") or "",
-                json.dumps(skills, ensure_ascii=False),
-                parsed.get("rarity") or "",
-                parsed.get("set_code") or "",
-                str(parsed.get("set_number") or ""),
-                parsed.get("description") or "",
-                image_filename,
-                json.dumps(parsed, ensure_ascii=False),
-                status,
-                created_by or "",
-            ),
-        )
-        if approve:
-            cursor.execute(
-                """
-                INSERT INTO cards (
-                    card_id, image_file, card_type, name, sub_type, hp, element_type,
-                    skills_json, rarity, set_code, set_number, japanese_name, description,
-                    source
-                ) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,'provisional')
-                ON CONFLICT (card_id) DO UPDATE SET
-                    name = EXCLUDED.name,
-                    image_file = EXCLUDED.image_file,
-                    card_type = EXCLUDED.card_type,
-                    sub_type = EXCLUDED.sub_type,
-                    hp = EXCLUDED.hp,
-                    element_type = EXCLUDED.element_type,
-                    skills_json = EXCLUDED.skills_json,
-                    source = 'provisional'
-                """,
-                (
-                    temp_id,
-                    image_filename,
-                    card_type,
-                    name,
-                    parsed.get("sub_type") or "",
-                    int(parsed.get("hp") or 0) or None,
-                    parsed.get("element_type") or "",
-                    json.dumps(skills, ensure_ascii=False),
-                    parsed.get("rarity") or "",
-                    parsed.get("set_code") or "",
-                    str(parsed.get("set_number") or ""),
-                    parsed.get("japanese_name") or "",
-                    parsed.get("description") or "",
-                ),
-            )
+    with ledger.connection(write=True) as conn:
+        return insert_provisional(conn, parsed, image_filename, created_by, approve)
 
-        def record(hub):
-            # Use only persisted fields, not arbitrary IDs or keys from the AI payload.
-            row = _db.one(conn, 'SELECT * FROM provisional_cards WHERE temp_card_id=%s', temp_id)
-            if row:
-                hub.upsert_card_record({**row, 'card_id': temp_id}, region='prov')
 
-        try_hub(conn, record)
-        conn.commit()
-        return {
-            "temp_card_id": temp_id,
-            "name": name,
-            "card_type": card_type,
-            "status": status,
-            "image_file": image_filename,
-            "parsed": parsed,
-        }
-    except Exception:
-        conn.rollback()
-        raise
-    finally:
-        conn.close()
+def insert_provisional(conn, parsed, image_filename, created_by, approve=True, temp_id=None):
+    from services.crawler.crawler import validate_card, write_card
+    cursor = conn.cursor()
+    temp_id = temp_id or _next_temp_id(cursor)
+    skills = validate_card(parsed)
+    card_type, name = parsed['card_type'], parsed['name'].strip()
+    status = "approved" if approve else "pending"
+    cursor.execute(
+        """
+        INSERT INTO provisional_cards (
+            temp_card_id, name, japanese_name, english_name, card_type, sub_type,
+            hp, element_type, skills_json, rarity, set_code, set_number,
+            description, image_file, raw_ai_json, status, created_by
+        ) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
+        RETURNING id
+        """,
+        (
+            temp_id,
+            name,
+            parsed.get("japanese_name") or "",
+            parsed.get("english_name") or "",
+            card_type,
+            parsed.get("sub_type") or "",
+            int(parsed.get("hp") or 0) or None,
+            parsed.get("element_type") or "",
+            json.dumps(skills, ensure_ascii=False),
+            parsed.get("rarity") or "",
+            parsed.get("set_code") or "",
+            str(parsed.get("set_number") or ""),
+            parsed.get("description") or "",
+            image_filename,
+            json.dumps(parsed, ensure_ascii=False),
+            status,
+            created_by or "",
+        ),
+    )
+    if not cursor.fetchone():
+        raise RuntimeError('Missing provisional row')
+    if approve:
+        row = {k: parsed.get(k) for k in ('name','card_type','sub_type','hp','element_type','rarity',
+                                          'set_code','set_number','japanese_name','description')}
+        row.update(card_id=temp_id, image_file=image_filename, image_status='ready', skills=skills,
+                   source='provisional', set_name=parsed.get('set_name') or parsed.get('set_code') or '臨時卡')
+        write_card(conn, row)
+    else:
+        row = _db.one(conn, 'SELECT * FROM provisional_cards WHERE temp_card_id=%s', temp_id)
+        if _db.has_table(conn, 'card_printings'):
+            CardIdentityHub(conn).upsert_card_record({**row, 'card_id': temp_id}, region='prov')
+    return {
+        "temp_card_id": temp_id,
+        "name": name,
+        "card_type": card_type,
+        "status": status,
+        "image_file": image_filename,
+        "parsed": parsed,
+    }
 
 
 def list_provisional(limit: int = 100) -> list[dict]:
@@ -211,187 +172,286 @@ def list_provisional(limit: int = 100) -> list[dict]:
         conn.close()
 
 
-def _remap_json_card_ids(payload: Any, mapping: dict[str, str]) -> tuple[Any, int]:
-    changed = 0
-    if isinstance(payload, list):
-        out = []
-        for item in payload:
-            new_item, delta = _remap_json_card_ids(item, mapping)
-            changed += delta
-            out.append(new_item)
-        return out, changed
-    if isinstance(payload, dict):
-        out = dict(payload)
-        for key in ("card_id", "id", "local_card_id", "local_tw_card_id"):
-            value = str(out.get(key) or "")
-            if value in mapping:
-                out[key] = mapping[value]
-                changed += 1
-        for key, value in payload.items():
-            if isinstance(value, (list, dict)) or (
-                key in ("content", "content_json", "deck", "cards") and isinstance(value, str)
-            ):
-                nested, delta = _remap_json_card_ids(value, mapping)
-                if delta:
-                    out[key] = nested
-                    changed += delta
-        return out, changed
+def add_with_image(form, raw, actor):
+    """Validate provenance before creating a new immutable blob. No client-supplied identity keys."""
+    from services.crawler.crawler import validate_card, write_card
+    mode = form.get('mode')
+    key = (form.get('card_id') or '').strip()
+    if (mode not in ('new', 'variant') or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,62}', key)
+            or key.isdecimal() or key.lower().startswith('jp')):
+        raise ValueError('Invalid mode or reserved card ID')
+    filename = images.filename(key)
+    try:
+        with ledger.connection(write=True) as conn:
+            if _db.one(conn, 'SELECT 1 FROM cards WHERE card_id=%s', key):
+                raise ValueError('Card ID already exists')
+            if mode == 'variant':
+                source = _db.one(conn, """SELECT * FROM cards WHERE card_id=%s AND source='official'
+                    AND replaced_by IS NULL AND card_id ~ '^[0-9]+$' FOR SHARE""", form.get('source_card_id'))
+                if not source or not source['set_code'] or not source['set_number']:
+                    raise ValueError('Missing official source printing')
+                card = dict(source, card_id=key, source='variant', image_file=filename, image_url='', image_status='ready')
+            else:
+                card = {k: (form.get(k) or '').strip() for k in ('name','sub_type','card_type','element_type',
+                         'set_number','set_code','set_name','description','rarity')}
+                card['hp'] = int(form.get('hp') or 0)
+                card['skills'] = json.loads(form.get('skills_data') or '[]')
+                card['description'] = card['description'] or form.get('skill_text', '')
+            validate_card(card)
+            images.publish(raw, os.path.join(config.IMAGE_FOLDER, filename))
+            if mode == 'variant':
+                write_card(conn, card)
+            else:
+                insert_provisional(conn, card, filename, actor, temp_id=key)
+    except BaseException:
+        images.discard(config.IMAGE_FOLDER, filename)
+        raise
+    return filename
+
+
+def _refresh(payload, replacements):
+    """Copy-on-read; never modify a nested snapshot or replace an unrelated object ID."""
     if isinstance(payload, str):
         try:
-            parsed = json.loads(payload)
-        except Exception:
+            nested = json.loads(payload)
+        except ValueError:
             return payload, 0
-        if not isinstance(parsed, (list, dict)):
+        if not isinstance(nested, (list, dict)):
             return payload, 0
-        nested, changed = _remap_json_card_ids(parsed, mapping)
-        return json.dumps(nested, ensure_ascii=False), changed
-    return payload, 0
+        value, count = _refresh(nested, replacements)
+        return (json.dumps(value, ensure_ascii=False), count) if count else (payload, 0)
+    if isinstance(payload, list):
+        items = [_refresh(item, replacements) for item in payload]
+        return [v for v, _ in items], sum(n for _, n in items)
+    if not isinstance(payload, dict):
+        return payload, 0
+    out = dict(payload)
+    keys = ('card_id','local_card_id','local_tw_card_id','id')
+    for key in keys:
+        old = str(payload.get(key) or '')
+        if old in replacements:
+            card = replacements[old]
+            for k in keys:
+                if str(out.get(k)) == old:
+                    out[k] = card['card_id']
+            for k in ('logic', 'logic_json', 'predicates', 'logical_card_key', 'printing_id', 'image', 'imageUrl'):
+                out.pop(k, None)
+            out.update(card, skills=card.get('skills_json') or [], language='tw',
+                       image_url='/images/' + card['image_file'] if card.get('image_file') else card.get('image_url') or '')
+            return out, 1
+    count = 0
+    for k, item in payload.items():
+        if isinstance(item, (list, dict)) or k in ('content','deck','cards','content_json'):
+            out[k], delta = _refresh(item, replacements)
+            count += delta
+    return out, count
 
 
-@contextmanager
-def _optional_table(cursor):
-    """Older deployments may lack a table (notably pgvector). Never undo other remaps."""
-    cursor.execute("SAVEPOINT provisional_optional")
-    try:
-        yield
-    except Exception as exc:
-        cursor.execute("ROLLBACK TO SAVEPOINT provisional_optional")
-        if getattr(exc, "pgcode", None) != "42P01":  # undefined_table
-            raise
-    finally:
-        cursor.execute("RELEASE SAVEPOINT provisional_optional")
+def resolve_snapshot(conn, payload, *, policy='original'):
+    if policy == 'original':
+        return payload
+    if policy != 'current':
+        raise ValueError('Invalid redirect policy')
+    rows = _db.rows(conn, '''SELECT d.source_id,c.* FROM card_redirects d JOIN cards c ON c.card_id=d.target_id
+        WHERE c.source='official' AND c.replaced_by IS NULL AND strpos(%s,d.source_id)>0''',
+        json.dumps(payload, ensure_ascii=False))
+    return _refresh(payload, {r.pop('source_id'): r for r in rows})[0]
 
 
-def _remap_stored_decks(cursor, mapping: dict[str, str]) -> int:
-    """只載入／更新真正引用被取代臨時 id 嘅行，避免全表掃描。
-
-    SQL LIKE 只做粗篩（臨時 id 內嘅 `_` 係 LIKE 通配符，會多撈少量無關行），
-    權威判斷仍然交由 _remap_json_card_ids 做，唔會改變儲存格式或結果。
-    """
-    changed_total = 0
-    temp_ids = [str(tid) for tid in mapping if str(tid)]
-    if not temp_ids:
-        return 0
-    like_patterns = [f"%{tid}%" for tid in temp_ids]
-    for table, column, id_col in (
-        ("user_workspace", "content", "id"),
-        ("decks", "content", "id"),
-        ("user_workspace_timeline", "content_json", "id"),
-    ):
-        with _optional_table(cursor):
-            cursor.execute(
-                f"SELECT {id_col}, {column} FROM {table} WHERE {column}::text LIKE ANY(%s) FOR UPDATE",
-                (like_patterns,),
-            )
-            for row in cursor.fetchall():
-                new_content, changed = _remap_json_card_ids(row.get(column), mapping)
-                if changed:
-                    cursor.execute(
-                        f"UPDATE {table} SET {column} = %s WHERE {id_col} = %s",
-                        (new_content if isinstance(new_content, str) else json.dumps(new_content, ensure_ascii=False), row[id_col]),
-                    )
-                    changed_total += changed
-    return changed_total
+def _pivot(card):
+    return make_jp_pivot_key(card.get('set_code'), card.get('set_number'))
 
 
-def replace_if_official_match(official_name: str | None, official_card_id: str | None) -> dict:
-    """當正式卡寫入時，用名稱取代仍生效嘅臨時卡。"""
-    name = str(official_name or "").strip()
-    official_id = str(official_card_id or "").strip()
-    result = {"replaced": 0, "remapped": 0}
-    if not name or not official_id or official_id.startswith("prov_"):
+def _rules(card):
+    skills = card.get('skills_json') or []
+    if isinstance(skills, str):
+        skills = json.loads(skills)
+    effect = (card.get('description') or '').strip()
+    kind = card.get('card_type')
+    if not isinstance(skills, list) or not kind or not card.get('sub_type'):
+        return None
+    if kind == 'Pokémon' and not (card.get('hp') and card.get('element_type') and skills):
+        return None
+    if not effect and not any(isinstance(s, dict) and (s.get('damage') or s.get('effect') or s.get('text'))
+                              for s in skills):
+        return None
+    return ledger.digest([kind, card['sub_type'], card.get('hp') or 0, card.get('element_type') or '', skills, effect])
+
+
+def _index(cur, ids):
+    if ids:
+        cur.execute('DELETE FROM deck_search_index WHERE deck_id=ANY(%s)', (ids,))
+        cur.execute('''INSERT INTO deck_search_index(deck_id,card_name,count)
+            SELECT d.deck_id,c.name,sum(d.quantity) FROM deck_cards d JOIN cards c ON d.local_card_id=c.card_id
+            WHERE d.deck_id=ANY(%s) GROUP BY d.deck_id,c.name''', (ids,))
+
+
+# Only these keyed references can be changed/reverted. Published decks and timeline are not projections.
+_REFS = {'deck_cards': ('id','local_card_id'), 'id_mapping': ('external_variant_id','local_card_id'),
+         'limitless_deck_cards': ('id','local_tw_card_id'), 'card_role_tags': ('id','card_id')}
+
+
+def _project(conn, temp, official, evidence):
+    cur = conn.cursor()
+    old, new = temp['temp_card_id'], official['card_id']
+    before = {'temporary': temp, 'drafts': {}, 'refs': {}, 'tags': [], 'aliases': [], 'bindings': []}
+    after = {'official': official, 'drafts': {}}
+    count = 0
+    for draft in list(_db.rows(conn, """SELECT id,content,promotion_revision FROM user_workspace
+            WHERE item_type='deck' AND strpos(content,%s)>0 ORDER BY id FOR UPDATE""", old)):
+        value, delta = _refresh(draft['content'], {old: official})
+        if delta:
+            key = draft['id']
+            before['drafts'][key] = draft
+            after['drafts'][key] = value
+            cur.execute('''UPDATE user_workspace SET content=%s,promotion_revision=promotion_revision+1,
+                updated_at=clock_timestamp() WHERE id=%s''', (value, key))
+            count += delta
+    cur.execute('''DELETE FROM card_role_tags t USING card_role_tags o WHERE t.card_id=%s AND o.card_id=%s
+        AND t.role=o.role AND t.params IS NOT DISTINCT FROM o.params RETURNING t.*''', (old, new))
+    before['tags'] = cur.fetchall()
+    affected = []
+    for table, (pk, col) in _REFS.items():
+        cur.execute(f'UPDATE {table} SET {col}=%s WHERE {col}=%s RETURNING *', (new, old))
+        changed = cur.fetchall()
+        before['refs'][table] = [r[pk] for r in changed]
+        if table == 'deck_cards':
+            _index(cur, list({r['deck_id'] for r in changed}))
+        if table == 'limitless_deck_cards':
+            affected = [r['deck_id'] for r in changed if r['deck_id'] is not None]
+    cur.execute('DELETE FROM card_role_label_progress WHERE card_id IN (%s,%s)', (old, new))
+    if _db.has_table(conn, 'ai_embeddings'):
+        cur.execute('''DELETE FROM ai_embeddings WHERE (source_type='card' AND language='tw' AND source_id IN (%s,%s))
+            OR (source_type='meta_deck' AND source_id=ANY(%s)) OR strpos(metadata::text,%s)>0''', (old,new,affected,old))
+    cur.execute("UPDATE cards SET source='replaced',replaced_by=%s WHERE card_id=%s AND source='provisional'", (new, old))
+    if cur.rowcount != 1:
+        raise ValueError('Missing provisional projection')
+    cur.execute("UPDATE provisional_cards SET status='replaced',replaced_by=%s WHERE temp_card_id=%s", (new,old))
+    hub = CardIdentityHub(conn)
+    hub.upsert_card_record(official)
+    before['aliases'] = list(_db.rows(conn, 'SELECT * FROM external_card_aliases WHERE printing_id=%s', 'prov:'+old))
+    before['bindings'] = list(_db.rows(conn, 'SELECT * FROM card_locale_bindings WHERE printing_id=%s OR tw_card_id=%s',
+                                      'prov:'+old, old))
+    if not hub.replace_provisional_identity(old, new):
+        raise RuntimeError('Cannot redirect provisional printing')
+    cur.execute("INSERT INTO card_redirects(source_id,target_id,reason) VALUES(%s,%s,'promotion')", (old,new))
+    cur.execute('''UPDATE mapping_decisions SET target_id=%s,version=version+1,decided_at=CURRENT_TIMESTAMP
+                   WHERE target_id=%s RETURNING source,external_key,version''', (new,old))
+    before['decisions'] = cur.fetchall()
+    cur.execute('''INSERT INTO card_promotions(temp_id,official_id,evidence,before_state,after_state,actor,source)
+                   VALUES(%s,%s,%s,%s,%s,'system:promotion-v1','official_tw')''',
+                (old,new,json.dumps(evidence),json.dumps(before,default=str),json.dumps(after,default=str)))
+    return count
+
+
+def promote(conn, official_id):
+    result = {'replaced': 0, 'remapped': 0}
+    official = _db.one(conn, """SELECT * FROM cards WHERE card_id=%s AND source='official' AND replaced_by IS NULL
+                              AND card_id ~ '^[0-9]+$' FOR UPDATE""", str(official_id))
+    if not official:
         return result
-
-    conn = database.get_db_connection()
-    if not conn:
+    pivot = _pivot(official)
+    fingerprint = _rules(official)
+    names = {normalize_card_name(official.get(k)) for k in ('name','japanese_name')} - {''}
+    # Only lock rows selected by normalized name or printing, never the whole pending queue.
+    candidates = list(_db.rows(conn, r"""SELECT * FROM provisional_cards p
+        WHERE status IN ('approved','pending') AND replaced_by IS NULL AND (
+          (upper(set_code)=upper(%s) AND ltrim(split_part(set_number,'/',1),'0')=ltrim(split_part(%s,'/',1),'0'))
+          OR EXISTS (SELECT 1 FROM unnest(ARRAY[p.name,p.japanese_name,p.english_name]) n
+              WHERE lower(regexp_replace(translate(n,'（）','()'),'\s','','g'))=ANY(%s)))
+        ORDER BY temp_card_id FOR UPDATE""", official['set_code'], official['set_number'], sorted(names)))
+    if not candidates:
         return result
-    try:
-        cursor = conn.cursor()
-        cursor.execute(
-            """
-            SELECT temp_card_id, name, japanese_name, english_name
-            FROM provisional_cards
-            WHERE status IN ('pending', 'approved')
-            FOR UPDATE
-            """
-        )
-        mapping = {}
-        target_norm = normalize_card_name(name)
-        for row in cursor.fetchall():
-            item = dict(row)
-            names = [
-                item.get("name"),
-                item.get("japanese_name"),
-                item.get("english_name"),
-            ]
-            if any(normalize_card_name(candidate) == target_norm and target_norm for candidate in names):
-                mapping[item["temp_card_id"]] = official_id
-        if not mapping:
-            return result
+    owners = [r for r in _db.rows(conn, """SELECT set_code,set_number FROM cards WHERE source='official'
+                AND replaced_by IS NULL AND upper(set_code)=upper(%s)""", official['set_code']) if _pivot(r) == pivot]
+    unique = len(owners) == 1 and sum(_pivot(r) == pivot for r in candidates) == 1
+    for row in candidates:
+        key = row['temp_card_id']
+        if not (unique and pivot and fingerprint and row['status'] == 'approved' and _pivot(row) == pivot
+                and normalize_card_name(row['name']) == normalize_card_name(official['name'])
+                and _rules(row) == fingerprint):
+            conn.cursor().execute("UPDATE provisional_cards SET status='review_required' WHERE temp_card_id=%s", (key,))
+            continue
+        result['remapped'] += _project(conn, row, official, {'printing': pivot, 'rules_hash': fingerprint,
+                                                              'policy': 'unique-approved-v1'})
+        result['replaced'] += 1
+    return result
 
-        remapped = _remap_stored_decks(cursor, mapping)
-        for temp_id, new_id in mapping.items():
-            cursor.execute(
-                """
-                UPDATE provisional_cards
-                SET status = 'replaced', replaced_by = %s
-                WHERE temp_card_id = %s
-                """,
-                (new_id, temp_id),
-            )
-            cursor.execute(
-                """
-                UPDATE cards
-                SET source = 'replaced', replaced_by = %s
-                WHERE card_id = %s
-                """,
-                (new_id, temp_id),
-            )
-            with _optional_table(cursor):
-                # Preserve the official review if both cards already have the same tag.
-                cursor.execute(
-                    """DELETE FROM card_role_tags p USING card_role_tags official
-                       WHERE p.card_id = %s AND official.card_id = %s
-                         AND p.role = official.role AND p.params IS NOT DISTINCT FROM official.params""",
-                    (temp_id, new_id),
-                )
-                cursor.execute("UPDATE card_role_tags SET card_id = %s WHERE card_id = %s", (new_id, temp_id))
 
-            affected_decks = []
-            with _optional_table(cursor):
-                cursor.execute(
-                    """UPDATE limitless_deck_cards SET local_tw_card_id = %s
-                       WHERE local_tw_card_id = %s RETURNING deck_id""",
-                    (new_id, temp_id),
-                )
-                affected_decks = [row["deck_id"] for row in cursor.fetchall()]
-            with _optional_table(cursor):
-                # Embeddings encode text, so renaming their IDs would keep stale vectors.
-                # Deck metadata can contain names only; also use the affected deck IDs.
-                cursor.execute(
-                    """DELETE FROM ai_embeddings
-                       WHERE (source_type = 'card' AND language = 'tw' AND source_id IN (%s, %s))
-                          OR (source_type = 'meta_deck' AND source_id = ANY(%s))
-                          OR strpos(metadata::text, %s) > 0""",
-                    (temp_id, new_id, affected_decks, temp_id),
-                )
+def replace_if_official_match(official_name, official_card_id):
+    """Legacy entry point. Supplied name is never evidence. Pre-008 databases fail closed."""
+    with ledger.connection(write=True) as conn:
+        if not _db.has_table(conn, 'card_promotions'):
+            return {'replaced': 0, 'remapped': 0}
+        return promote(conn, official_card_id)
 
-        def promote(hub):
-            # The official row may predate 006, even if the temporary card doesn't.
-            local_identity(hub, official_id)
-            for temp_id in mapping:
-                hub.replace_provisional_identity(temp_id, official_id)
 
-        try_hub(conn, promote)
-        conn.commit()
-        result["replaced"] = len(mapping)
-        result["remapped"] = remapped
-        if mapping:
-            print(f">>> [Provisional] replaced {mapping} with {official_id}", flush=True)
-        return result
-    except Exception as exc:
-        conn.rollback()
-        print(f">>> [Provisional] replace failed: {exc}", flush=True)
-        return result
-    finally:
-        conn.close()
+def reverse_promotion(conn, promotion_id, actor):
+    """Compensating transaction; refuse to overwrite edits made after promotion."""
+    if not str(actor or '').strip():
+        raise ValueError('Operator required')
+    with _db.savepoint(conn):
+        row = _db.one(conn, 'SELECT * FROM card_promotions WHERE id=%s AND reversed_at IS NULL FOR UPDATE', promotion_id)
+        if not row:
+            return False
+        before = json.loads(row['before_state']) if isinstance(row['before_state'], str) else row['before_state']
+        after = json.loads(row['after_state']) if isinstance(row['after_state'], str) else row['after_state']
+        old, new = row['temp_id'], row['official_id']
+        cur = conn.cursor()
+        for key, draft in before['drafts'].items():
+            cur.execute('''UPDATE user_workspace SET content=%s,updated_at=clock_timestamp(),
+                        promotion_revision=promotion_revision+1 WHERE id=%s AND content=%s AND promotion_revision=%s''',
+                        (draft['content'],key,after['drafts'][key],draft['promotion_revision']+1))
+            if cur.rowcount != 1:
+                raise ValueError('Draft edited since promotion')
+        for table, (pk, col) in _REFS.items():
+            ids = before['refs'][table]
+            if not ids:
+                continue
+            cur.execute(f'UPDATE {table} SET {col}=%s WHERE {col}=%s AND {pk}=ANY(%s) RETURNING *', (old,new,ids))
+            if cur.rowcount != len(ids):
+                raise ValueError('Reference changed since promotion')
+            if table == 'deck_cards':
+                _index(cur, list({r['deck_id'] for r in cur.fetchall()}))
+        for tag in before['tags']:
+            cur.execute('INSERT INTO card_role_tags SELECT * FROM jsonb_populate_record(NULL::card_role_tags,%s)',
+                        (json.dumps(tag),))
+        cur.execute('DELETE FROM card_role_label_progress WHERE card_id IN (%s,%s)', (old,new))
+        if _db.has_table(conn, 'ai_embeddings'):
+            cur.execute("""DELETE FROM ai_embeddings WHERE (source_type='card' AND language='tw' AND source_id IN (%s,%s))
+                         OR (source_type='meta_deck' AND source_id IN (SELECT deck_id FROM limitless_deck_cards
+                         WHERE local_tw_card_id=%s AND deck_id IS NOT NULL)) OR strpos(metadata::text,%s)>0""",
+                        (old,new,old,old))
+        for decision in before['decisions']:
+            cur.execute('''UPDATE mapping_decisions SET target_id=%s,version=version+1,decided_at=CURRENT_TIMESTAMP
+                        WHERE source=%s AND external_key=%s AND version=%s AND target_id=%s''',
+                        (old,decision['source'],decision['external_key'],decision['version'],new))
+            if cur.rowcount != 1:
+                raise ValueError('Decision changed since promotion')
+        cur.execute("DELETE FROM card_redirects WHERE source_id=%s AND target_id=%s AND reason='promotion'", (old,new))
+        if cur.rowcount != 1:
+            raise ValueError('Redirect changed since promotion')
+        cur.execute("UPDATE cards SET source='provisional',replaced_by=NULL WHERE card_id=%s AND replaced_by=%s RETURNING *", (old,new))
+        card = cur.fetchone()
+        if not card:
+            raise ValueError('Card changed since promotion')
+        cur.execute("UPDATE provisional_cards SET status='review_required',replaced_by=NULL WHERE temp_card_id=%s", (old,))
+        cur.execute("DELETE FROM external_card_aliases WHERE source='provisional' AND external_key=%s", (old,))
+        hub = CardIdentityHub(conn)
+        identity = hub.upsert_card_record(card, region='prov')
+        for alias in before['aliases']:
+            hub.bind_alias(alias['source'], alias['external_key'], **identity,
+                           **{key:alias[key] for key in ('locale','display_name','set_code','set_number','extra_json','confidence')})
+        for binding in before['bindings']:
+            same_prov = binding.get('printing_id') == 'prov:' + old
+            logical = identity['logical_card_key'] if same_prov else binding.get('logical_card_key')
+            printing = identity['printing_id'] if same_prov else binding.get('printing_id')
+            cur.execute('''UPDATE card_locale_bindings SET tw_card_id=%s,tw_name=%s,tw_set_code=%s,tw_set_number=%s,
+                            logical_card_key=%s,printing_id=%s,updated_at=CURRENT_TIMESTAMP
+                            WHERE id=%s AND reviewed_at IS NOT DISTINCT FROM %s''',
+                        (binding['tw_card_id'],binding['tw_name'],binding['tw_set_code'],binding['tw_set_number'],
+                         logical,printing,binding['id'],binding['reviewed_at']))
+            if cur.rowcount != 1:
+                raise ValueError('Binding changed since promotion')
+        cur.execute('UPDATE card_promotions SET reversed_at=CURRENT_TIMESTAMP,reversed_by=%s WHERE id=%s', (actor,promotion_id))
+    return True

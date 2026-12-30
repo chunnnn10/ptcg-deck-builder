@@ -60,7 +60,8 @@ def tick(now=None):
                        config.AUTO_UPDATE_SCHEDULE_MINUTE)
     status = {'slot': slot}
     if config.ENABLE_CARD_DB_AUTO_UPDATE:
-        status['card_db'] = _dispatch('card_db', 'cards:all', slot, run_daily_sync)
+        status['card_db'] = _dispatch('card_db', 'cards:all', slot, lambda **kw: run_daily_sync(
+            skip_images=config.CARD_DB_AUTO_UPDATE_SKIP_IMAGES, **kw))
         if status['card_db'] not in jobs.SUCCESS:
             status['decks'] = 'blocked'
             if status['card_db'] not in jobs.ACTIVE:

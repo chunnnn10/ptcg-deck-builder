@@ -9,7 +9,9 @@ import re
 import os
 import json
 import time
-import hashlib
+import sqlite3
+from services.crawler import ledger, images
+from services.card_identity import hooks
 import logging
 import threading
 import queue
@@ -159,22 +161,11 @@ def _fetch(url: str, max_retries: int = 3, timeout: int = 15, session=None, *, s
 
 
 def _download_image(url: str, save_path: str) -> bool:
-    """下載圖片，回傳是否成功"""
-    os.makedirs(os.path.dirname(save_path), exist_ok=True)
-    if os.path.exists(save_path) and os.path.getsize(save_path) > 1000:
-        return True  # 已存在且有效
     try:
-        if not url.startswith("http"):
-            url = urljoin(JP_BASE_URL, url)
-        resp = update_http.request(url, headers=JP_HEADERS, timeout=30, stream=True)
-        if resp.status_code == 200:
-            with open(save_path, 'wb') as f:
-                for chunk in resp.iter_content(1024):
-                    f.write(chunk)
-            return True
-    except Exception as e:
-        logger.warning(f"Image download failed: {url} → {e}")
-    return False
+        return images.download(urljoin(JP_BASE_URL, url), save_path, JP_HEADERS, ('www.pokemon-card.com', 'pokemon-card.com'))
+    except Exception as exc:
+        logger.warning('JP image unavailable: %s', exc)
+        return False
 
 
 def _text(el: Optional[Tag], strip: bool = True) -> str:
@@ -531,10 +522,7 @@ def parse_detail_page(card_id: int, session=None) -> Optional[JPCardData]:
             card.sub_type = "Special" if "特殊" in name_and_skills else "Basic"
             card.element_type = ""
             card.skills = []
-    elif card.card_type == "Pokémon" and card.hp == 0 and not card.element_type:
-        # 無 HP、無屬性、非訓練家 → 可能是能量或特殊卡
-        has_battle_stats = soup.select_one("table") is not None
-        if not has_battle_stats:
+        elif not soup.select_one("table"):
             card.card_type = "Energy"
             card.sub_type = "Basic"
 
@@ -560,71 +548,108 @@ def _regulation_flag_for_mark(mark) -> str:
         return 'Standard' if m in {'F', 'G', 'H', 'I', 'J'} else 'Expanded'
 
 
-def save_card_to_db(card: JPCardData, skip_images: bool = False, conn=None) -> bool:
-    """將解析後的卡牌寫入 jp_cards 表 (UPSERT)。可傳入現有連線重用。"""
-    card_id_str = f"jp{card.card_id:06d}"
+def converge_official(conn, row, identity):
+    """Only a unique official owner may supersede an English fallback."""
+    from services.card_identity.hub import legacy_at_pivot
+    from services.card_identity.keys import make_jp_pivot_key
+    pivot = make_jp_pivot_key(row.get('set_code'), row.get('set_number'))
+    if not pivot:
+        return
+    owners = list(legacy_at_pivot(conn, 'jp_cards', row['set_code'], row['set_number']))
+    if sum(c.get('source_system') == 'official_jp' for c in owners) != 1:
+        return
+    cur = conn.cursor()
+    hub = CardIdentityHub(conn)
+    for old in owners:
+        if old.get('source_system') != 'limitless_jp':
+            continue
+        old_id = old['card_id']
+        cur.execute("""INSERT INTO card_redirects(source_id,target_id,reason) VALUES(%s,%s,'official_jp')
+            ON CONFLICT(source_id) DO UPDATE SET target_id=excluded.target_id""", (old_id, row['card_id']))
+        cur.execute("""UPDATE limitless_deck_cards SET local_jp_card_id=%s
+            WHERE language='jp' AND local_jp_card_id=%s""", (row['card_id'], old_id))
+        cur.execute('''UPDATE external_card_aliases SET printing_id=%s,logical_card_key=%s
+            WHERE printing_id=%s''', (identity['printing_id'], identity['logical_card_key'], 'jp:' + old_id))
+        hub.bind_alias('limitless_jp', pivot, **identity, locale='ja', display_name=row['name'],
+                       set_code=row['set_code'], set_number=row['set_number'])
 
-    # 圖片處理
-    img_filename = ""
-    if card.image_url and not skip_images:
-        ext = os.path.splitext(card.image_url.split("?")[0])[1] or ".jpg"
-        img_filename = f"{card_id_str}{ext}"
-        img_path = os.path.join(JP_IMAGE_DIR, img_filename)
-        _download_image(card.image_url, img_path)
-    elif card.image_url:
-        img_filename = os.path.basename(card.image_url.split("?")[0])
 
-    own_conn = conn is None
-    if own_conn:
-        conn = database.get_db_connection()
-        if not conn:
-            return False
-
+def sync_official(conn, row, *, summary=None):
+    from services.logic_extractor import adapter
+    if not row or row.get('source_system') != 'official_jp':
+        raise ValueError('Not an official JP card')
+    key = row['card_id']
+    hooks.enqueue(conn, 'jp', key, adapter.EXTRACTOR_VERSION + ':' + ledger.digest(row))
     try:
-        row = {**vars(card), 'card_id': card_id_str, 'image_file': img_filename,
-               'regulation_flags': _regulation_flag_for_mark(card.regulation_mark),
-               'skills_json': json.dumps(card.skills, ensure_ascii=False)}
-        lock_jp_pivot(conn, row)
-        write_jp_row(conn, row, source_system='official_jp')
-        # A failed optional hook must not abort the shared Postgres worker transaction.
-        try:
+        with _db.savepoint(conn):
+            result = upsert_gap_a_for_jp_card(conn, row)
+    except Exception as exc:
+        # The stale projection must disappear even if the extractor SQL itself failed.
+        adapter.invalidate(conn, key)
+        result = {'status': 'parse_failed', 'diagnostics': [str(exc)]}
+    if summary is not None:
+        for field in ('written', 'with_gap_a_predicates', 'skipped_empty'):
+            summary[field] += result.get(field, 0)
+
+    def project():
+        if result['status'] == 'parse_failed':
+            raise ValueError(str(result['diagnostics']))
+        identity = CardIdentityHub(conn).upsert_card_record(
+            {**row, 'processed_card_id': result.get('processed_card_id')}, region='jp', source_system='official_jp')
+        converge_official(conn, row, identity)
+    return hooks.deliver(conn, 'jp', key, project)
+
+
+def save_card_to_db(card: JPCardData, skip_images=False, conn=None) -> bool:
+    """A shared connection belongs to the caller. Standalone workers commit one pivot at a time."""
+    if not card.name.strip() or card.card_id <= 0:
+        raise ValueError('Invalid JP identity')
+    key = f'jp{card.card_id:06d}'
+    url = urljoin(JP_BASE_URL, card.image_url) if card.image_url else ''
+    local = ''
+    if url and not skip_images:
+        name = images.filename(key)
+        if _download_image(url, os.path.join(JP_IMAGE_DIR, name)):
+            local = name
+    row = {**vars(card), 'card_id': key, 'image_file': local, 'image_url': url,
+           'image_status': 'ready' if local else 'skipped' if skip_images else 'failed',
+           'regulation_flags': _regulation_flag_for_mark(card.regulation_mark)}
+
+    def write(db):
+        lock_jp_pivot(db, row)
+        write_jp_row(db, row, source_system='official_jp')
+        fresh = _db.one(db, 'SELECT * FROM jp_cards WHERE card_id=%s', key)
+        if isinstance(db, sqlite3.Connection):  # Offline, pre-008 import tools.
+            hooks.try_hub(db, lambda hub: hub.upsert_card_record(fresh, region='jp'))
+        else:
+            ledger.confirmed(db.cursor(), 'jp', row['set_code'], card.card_id, fresh)
+            db.cursor().execute("DELETE FROM crawler_retries WHERE source='jp' AND scope='range' AND item_id=%s",
+                                (str(card.card_id),))
+            sync_official(db, fresh)
+    try:
+        if conn is None:
+            with ledger.connection(write=True) as owned:
+                write(owned)
+        else:
             with _db.savepoint(conn):
-                result = upsert_gap_a_for_jp_card(conn, row)
-                if result.get('written'):
-                    row['processed_card_id'] = card_id_str
-        except Exception as e:
-            jp_log(f"Logic extractor hook skipped for card {card_id_str}: {e}")
-        try:
-            with _db.savepoint(conn):
-                if _db.has_table(conn, 'logical_cards'):
-                    CardIdentityHub(conn).upsert_card_record(row, region='jp', source_system='official_jp')
-        except Exception as e:
-            jp_log(f"Identity sync skipped for card {card_id_str}: {e}")
-        if own_conn:
-            conn.commit()
+                write(conn)
         return True
-    except Exception as e:
-        # 共享連線也必須 rollback：交易已進入 aborted 狀態，
-        # 不 rollback 會讓後續所有寫入靜默失敗，最終 worker 線程直接死亡。
-        try:
-            conn.rollback()
-        except Exception:
-            pass
-        jp_log(f"DB write error for card {card_id_str}: {e}")
-        return False
-    finally:
-        if own_conn:
-            conn.close()
+    except BaseException:
+        if local:
+            images.discard(JP_IMAGE_DIR, local)
+        raise
 
 
-# ==========================================
-# 批次爬取
-# ==========================================
 def crawl_card_range(start_id: int, end_id: int, num_workers: int = 30,
                      skip_images: bool = False, request_delay: float = 0.0):
     start_id = jobs.integer(start_id, 'start_id', 1, 999999)
     end_id = jobs.integer(end_id, 'end_id', start_id, min(999999, start_id + 99999))
-    return _crawl_id_list(range(start_id, end_id + 1), num_workers, skip_images, request_delay)
+    ids = range(start_id, end_id + 1)
+    have = ledger.existing('jp', ids, folder=None if skip_images else JP_IMAGE_DIR) if config.DATABASE_URL else set()
+    missing = [key for key in ids if str(key) not in have]
+    if not missing:
+        return jobs.result(unchanged=len(have), parsed=0, failed_ids=[], errors=0, total=len(have))
+    return _crawl_id_list(missing, num_workers, skip_images, request_delay, unchanged=len(have))
 
 
 def crawl_all(workers: int = 30, skip_images: bool = False):
@@ -638,7 +663,7 @@ def crawl_all(workers: int = 30, skip_images: bool = False):
 def test_crawl(count: int = 20, start_id: int = 50250):
     """測試爬取：少量 ID 以驗證解析邏輯"""
     jp_log(f"測試爬取 {count} 張卡牌，從 ID {start_id} 開始")
-    return crawl_card_range(start_id, start_id + count, num_workers=3, skip_images=False)
+    return _crawl_id_list(range(start_id, start_id + jobs.integer(count, 'count', 1, 200)), 3, True, dry_run=True)
 
 
 # ==========================================
@@ -679,7 +704,7 @@ def fetch_jp_expansion_meta(persist: bool = True) -> list[dict]:
 
     if not expansions:
         # Fallback
-        pattern2 = r'"value":"([^"]+)","label":"([^"]+)"'
+        pattern2 = r'"name"\s*:\s*"pg"\s*,\s*"value"\s*:\s*"([^"]+)"\s*,\s*(?:"group"\s*:\s*"[^"]*"\s*,\s*)?"label"\s*:\s*"([^"]+)"'
         for code, name in re.findall(pattern2, html):
             if code and code not in seen and len(name) > 2:
                 seen.add(code)
@@ -687,6 +712,8 @@ def fetch_jp_expansion_meta(persist: bool = True) -> list[dict]:
 
     jp_log(f"從 JP 搜尋頁找到 {len(expansions)} 個擴充包")
 
+    if persist and not expansions:
+        raise RuntimeError('No official JP pg entries')
     if persist and expansions:
         if _persist_jp_expansion_sets(expansions) != len(expansions):
             raise RuntimeError('Incomplete JP expansion persistence')
@@ -703,6 +730,7 @@ def _persist_jp_expansion_sets(expansions: list[dict]) -> int:
         jp_log("JP 擴充包寫入失敗：無資料庫連線")
         return 0
     written = 0
+    failed = {}
     try:
         cursor = conn.cursor()
         for idx, exp in sorted(enumerate(expansions), key=lambda pair: pair[1]['code']):
@@ -723,10 +751,10 @@ def _persist_jp_expansion_sets(expansions: list[dict]) -> int:
                     card_set_code = code.upper()
                 cursor.execute(
                     """INSERT INTO jp_expansion_sets (set_code, set_name, series, sort_order, last_updated,
-                                                      pg_id, card_set_code)
-                       VALUES (%s, %s, %s, %s, CURRENT_TIMESTAMP, %s, NULLIF(%s, ''))
+                                                      pg_id, card_set_code,checked_at)
+                       VALUES (%s, %s, %s, %s, CURRENT_TIMESTAMP, %s, NULLIF(%s, ''),CURRENT_TIMESTAMP)
                        ON CONFLICT (set_code) DO UPDATE
-                       SET set_name = EXCLUDED.set_name,
+                       SET checked_at=CURRENT_TIMESTAMP,set_name = EXCLUDED.set_name,
                            series = EXCLUDED.series,
                            sort_order = EXCLUDED.sort_order,
                            pg_id = EXCLUDED.pg_id,
@@ -738,22 +766,26 @@ def _persist_jp_expansion_sets(expansions: list[dict]) -> int:
                                  OR jp_expansion_sets.sort_order IS DISTINCT FROM EXCLUDED.sort_order
                                THEN CURRENT_TIMESTAMP
                                ELSE jp_expansion_sets.last_updated
-                           END""",
+                           END RETURNING set_code""",
                     (code, name, series, sort_order, code, card_set_code),
                 )
+                if not cursor.fetchone():
+                    raise RuntimeError('No row returned')
+                ledger.confirmed(cursor, 'meta', 'jp', code, exp)
                 written += 1
             except Exception as e:
+                failed[code] = str(e)
                 jp_log(f"JP 擴充包寫入失敗 {code}: {e}")
                 cursor.execute("ROLLBACK TO SAVEPOINT jp_set")
             cursor.execute("RELEASE SAVEPOINT jp_set")
+        for code, error in failed.items():
+            ledger.retry(cursor, 'meta', 'jp', code, error)
+        ledger.observe(cursor, 'jp', expansions, str(failed) if failed else '')
         conn.commit()
-    except Exception as e:
-        try:
-            conn.rollback()
-        except Exception:
-            pass
-        written = 0
-        jp_log(f"JP 擴充包批次寫入失敗: {e}")
+    except Exception as exc:
+        conn.rollback()
+        ledger.failures('meta', 'jp', {e['code']: exc for e in expansions})
+        raise
     finally:
         conn.close()
     if written:
@@ -762,39 +794,14 @@ def _persist_jp_expansion_sets(expansions: list[dict]) -> int:
 
 
 def detect_new_jp_expansion_codes(max_new: int = 3) -> list[str]:
-    """找出資料庫尚未收錄任何卡牌的 JP 擴充包代碼，用於增量更新。
-    max_new 限制本次要抓的新系列數量，避免一次跑太多。
-    """
-    conn = database.get_db_connection()
-    if not conn:
-        raise RuntimeError('JP detection unavailable')
-    try:
+    with ledger.connection() as conn:
         cursor = conn.cursor()
-        # 用官方列表出現次序 (sort_order 越細 = 越新) 排序；舊做法靠 last_updated，
-        # 但每次同步都會被批量標成同一時間，令偵測結果變成隨機舊系列。
-        # jp_expansion_sets.set_code 係 pg 數字（如 954），jp_cards.set_code 係 slug（如 M5），
-        # 必須經 card_set_code / set_name 對應，否則每日都會重複爬最新幾彈（死循環）。
         cursor.execute(build_detect_new_jp_expansions_sql(), (int(max_new),))
-        rows = cursor.fetchall()
-        return [r['set_code'] for r in rows if r.get('set_code')]
-    except Exception as e:
-        jp_log(f"偵測 JP 新系列失敗: {e}")
-        raise
-    finally:
-        conn.close()
+        return [r['set_code'] for r in cursor.fetchall()]
 
 
-def build_detect_new_jp_expansions_sql() -> str:
-    """偵測「未收錄任何卡牌」嘅 JP 系列 SQL（參數：LIMIT）。共用 database 嘅匹配條件。"""
-    return f"""
-            SELECT COALESCE(NULLIF(s.pg_id, ''), s.set_code) AS set_code
-            FROM jp_expansion_sets s
-            WHERE NOT EXISTS (
-                SELECT 1 FROM jp_cards c WHERE {database.JP_EXPANSION_CARD_MATCH_SQL}
-            )
-            ORDER BY COALESCE(s.sort_order, 999999) ASC, s.set_code ASC
-            LIMIT %s
-            """
+def build_detect_new_jp_expansions_sql():
+    return ledger.due_sql('jp')
 
 
 _JP_IMAGE_SET_SLUG_RE = re.compile(r"/card_images/(?:(?:large|small|middle)/)?([A-Za-z0-9][\w-]*)/\d{6}_")
@@ -852,114 +859,123 @@ def _persist_jp_card_set_code(pg_code: str, card_set_code: str) -> bool:
         conn.close()
 
 
-def crawl_expansion_card_ids(expansion_code: str, max_pages: int = 20,
-                             slug_counts: Optional[dict] = None) -> list[int]:
-    """
-    從搜尋結果頁解析指定擴充包的所有卡牌 ID。
-    URL 格式: index.php?pg={code}&regulation_sidebar_form=all&sm_and_keyword=true&page={n}
-    回傳 card_id 列表 (整數)。
-    slug_counts: 可選 dict，會累計卡圖路徑入面嘅擴充包 slug 出現次數（如 {"M5": 80}）。
-    """
-    card_ids = []
-    for page in range(1, max_pages + 1):
-        url = (f"https://www.pokemon-card.com/card-search/index.php"
-               f"?keyword=&se_ta=&regulation_sidebar_form=all"
-               f"&pg={expansion_code}&illust=&sm_and_keyword=true&page={page}")
-        soup = _fetch(url, strict=True)
-        if not soup:
-            break
-
-        # 解析卡牌圖片 URL，提取 card ID
-        # <img data-src="/assets/images/card_images/large/M5/050220_P_TOROPIUSU.jpg">
-        found_any = False
-        for img in soup.select("img[data-src], img[src]"):
-            src = img.get("data-src") or img.get("src") or ""
-            # 從路徑提取 6 位數字 ID: /large/XX/050220_...
-            match = re.search(r"/(\d{6})_", src)
-            if match:
-                card_id = int(match.group(1))
-                if card_id not in card_ids:
-                    card_ids.append(card_id)
-                    found_any = True
-                    if slug_counts is not None:
-                        slug = extract_set_slug_from_image_src(src)
-                        if slug:
-                            slug_counts[slug] = slug_counts.get(slug, 0) + 1
-
-        if not found_any:
-            break  # 沒有更多卡牌，結束分頁
-
-        jp_log(f"  擴充包 {expansion_code} 第 {page} 頁: 找到 {len(card_ids)} 個 ID")
-        time.sleep(0.1)
-
-    return card_ids
-
-
-def crawl_by_expansions(expansion_codes: list[str], num_workers: int = 30,
-                        skip_images: bool = False) -> dict:
-    """
-    按擴充包爬取：先從搜尋頁取得卡牌 ID 列表，再抓詳情頁。
-    比遍歷 ID 快得多（只爬有效的卡）。
-    """
-    with jp_update_lock:
-        JP_UPDATE_STATE.update(running=True, progress=0, completed_tasks=0, total_tasks=0)
+def crawl_expansion_card_ids(expansion_code, max_pages=20, slug_counts=None, *, scan=None):
+    """A 404, an unrecognised layout and repeated results are NOT end markers."""
+    scan = scan or ledger.Scan('jp', expansion_code)
+    start = scan.next_page
     try:
-        all_card_ids = []
-        for code in expansion_codes:
-            jp_log(f"正在掃描擴充包: {code}")
-            slug_counts: dict = {}
-            ids = crawl_expansion_card_ids(code, slug_counts=slug_counts)
-            jp_log(f"  擴充包 {code}: 共 {len(ids)} 張卡牌")
-            if not ids:
-                raise RuntimeError(f'Empty JP set {code}')
-            all_card_ids.extend(ids)
-            card_set_code = pick_card_set_code(slug_counts)
-            if card_set_code and not _persist_jp_card_set_code(code, card_set_code):
-                raise RuntimeError(f'Could not persist JP slug: {code}')
+        for page in range(start, start + max_pages):
+            url = (f'{JP_BASE_URL}/card-search/index.php?keyword=&se_ta=&regulation_sidebar_form=all'
+                   f'&pg={expansion_code}&illust=&sm_and_keyword=true&page={page}')
+            soup = _fetch(url, strict=True)
+            if not soup:
+                raise ValueError(f'No JP page {page}')
+            area = soup.select_one('#SearchResultListArea') or soup.select_one('.SearchResultList-box')
+            if not area:
+                raise ValueError('Missing JP result list')
+            label = _text(soup.select_one('.result-tag'))
+            marker = re.search(r'(\d+)ページ中\s*(\d+)ページ目', label)
+            if marker and int(marker[2]) != page:
+                raise ValueError('Wrong JP result page')
+            last = int(marker[1]) if marker else int(_text(soup.select_one('.AllNum')) or 0)
+            ids = []
+            for img in area.select('img[data-src], img[src]'):
+                src = img.get('data-src') or img.get('src') or ''
+                match = _JP_IMAGE_SET_SLUG_RE.search(src)
+                if not match:
+                    continue
+                slug = extract_set_slug_from_image_src(src)
+                raw = int(match[0][-7:-1])
+                link = img.find_parent('a')
+                detail = re.search(r'/card/(\d+)', link.get('href', '')) if link else None
+                if not raw or not slug or (detail and int(detail[1]) != raw):
+                    raise ValueError('Invalid JP card image identity')
+                if slug_counts is not None:
+                    slug_counts[slug] = slug_counts.get(slug, 0) + 1
+                ids.append(raw)
+            if not ids and page == 1 and not last and re.search(r'0件|該当.*(?:ない|ません)|見つかりません', soup.get_text()):
+                scan.finish()
+                break
+            scan.add(page, ids)
+            if last and page == last:
+                scan.finish()
+                break
+        else:
+            scan.state = 'truncated'
+    except Exception as exc:
+        scan.interrupt(exc)
+    return [int(i) for i in scan.ids]
 
-        # 去重
-        unique_ids = sorted(set(all_card_ids))
-        jp_log(f"所有擴充包共 {len(unique_ids)} 張不重複卡牌，開始爬取詳情...")
 
-        # 用現有的多線程爬取
-        return _crawl_id_list(unique_ids, num_workers=num_workers, skip_images=skip_images)
+def crawl_by_expansions(expansion_codes, num_workers=30, skip_images=False, request_delay=0):
+    num_workers = jobs.integer(num_workers, 'workers')
+    if not expansion_codes or not 0 <= request_delay <= 30:
+        raise ValueError('Invalid JP plan')
+    with jp_update_lock:
+        JP_UPDATE_STATE.update(running=True, progress=0, completed_tasks=0, total_tasks=0, logs=[])
+    try:
+        scans = []
+        for code in dict.fromkeys(expansion_codes):
+            jobs.checkpoint()
+            scan = ledger.resume('jp', code)
+            slugs = {}
+            crawl_expansion_card_ids(code, slug_counts=slugs, scan=scan)
+            slug = pick_card_set_code(slugs)
+            if slug and scan.state == 'listed' and not _persist_jp_card_set_code(code, slug):
+                scan.interrupt('Could not persist JP set slug')
+            scans.append(scan)
+        ids = sorted({i for scan in scans for i in scan.ids}, key=int)
+        have = ledger.existing('jp', ids, folder=None if skip_images else JP_IMAGE_DIR)
+        missing = [int(i) for i in ids if i not in have]
+        stage = _crawl_id_list(missing, num_workers, skip_images, request_delay, nested=True) if missing else {}
+        now = ledger.existing('jp', ids, folder=None if skip_images else JP_IMAGE_DIR)
+        pages, states = {}, {}
+        for scan in scans:
+            states[scan.code] = scan.save(set(scan.ids) - now)
+            if scan.state != 'listed':
+                pages[scan.code] = {'page': scan.next_page, 'status': scan.state, 'error': scan.error}
+        failed = sorted((set(ids) - now) | set(map(str, stage.get('failed_ids', []))))
+        return jobs.result(updated=stage.get('parsed', 0), unchanged=len(have), failed=len(pages)+len(failed),
+                           parsed=stage.get('parsed', 0), failed_ids=failed, failed_pages=pages, sets=states,
+                           truncated=any(s.state == 'truncated' for s in scans),
+                           errors=len(pages)+len(failed), pending=stage.get('pending_count', 0))
     finally:
         with jp_update_lock:
-            JP_UPDATE_STATE['running'] = False
+            JP_UPDATE_STATE.update(running=False, progress=100)
 
 
-def _crawl_id_list(card_ids, num_workers=30, skip_images=False, request_delay=0):
+def _crawl_id_list(card_ids, num_workers=30, skip_images=False, request_delay=0, *, dry_run=False, nested=False, unchanged=0):
     num_workers = jobs.integer(num_workers, 'workers')
     if not 0 <= request_delay <= 30 or not card_ids:
         raise ValueError('Invalid delay or empty JP plan')
     tasks = queue.Queue()
-    for card_id in card_ids:
-        tasks.put(card_id)
-    total = len(card_ids)
+    for key in dict.fromkeys(card_ids):
+        tasks.put(key)
+    total = tasks.qsize()
     with jp_update_lock:
-        JP_UPDATE_STATE.update(running=True, progress=0, completed_tasks=0, total_tasks=total, logs=[])
+        JP_UPDATE_STATE.update(completed_tasks=0, total_tasks=total)
+        if not nested:
+            JP_UPDATE_STATE.update(running=True, progress=0, logs=[])
 
     def worker(wid, tasks):
-        parsed = skipped = errors = 0
-        session = requests.Session()
-        try:
+        failed, committed = {}, []
+        with requests.Session() as session:
             while True:
-                card_id = tasks.get(timeout=2)
+                key = tasks.get(timeout=2)
                 try:
-                    if card_id is None:
+                    if key is None:
                         break
                     jobs.checkpoint()
                     try:
-                        card = parse_detail_page(card_id, session=session)
-                        if not card:
-                            skipped += 1
-                        elif save_card_to_db(card, skip_images=skip_images):  # owns and commits one pivot
-                            parsed += 1
-                        else:
-                            errors += 1
+                        card = parse_detail_page(key, session=session)
+                        if not card or getattr(card, 'card_id', key) != key:
+                            raise ValueError('Missing/wrong JP detail')
+                        if not dry_run and not save_card_to_db(card, skip_images=skip_images):
+                            raise RuntimeError('No JP commit confirmation')
+                        committed.append(key)
                     except Exception as exc:
-                        errors += 1
-                        jp_log(f'JP #{card_id} failed: {exc}')
+                        failed[key] = str(exc)
+                        jp_log(f'JP #{key} failed: {exc}')
                     with jp_update_lock:
                         JP_UPDATE_STATE['completed_tasks'] += 1
                         JP_UPDATE_STATE['progress'] = min(99, JP_UPDATE_STATE['completed_tasks'] * 100 // total)
@@ -967,20 +983,34 @@ def _crawl_id_list(card_ids, num_workers=30, skip_images=False, request_delay=0)
                         time.sleep(request_delay)
                 finally:
                     tasks.task_done()
-            return parsed, skipped, errors
-        finally:
-            session.close()
+        return failed, committed
 
     try:
         batches = jobs.drain(tasks, worker, num_workers)
-        parsed, skipped, errors = map(sum, zip(*batches))
-        with jp_update_lock:
-            JP_UPDATE_STATE['progress'] = 100
-        return jobs.result(updated=parsed, failed=errors + skipped, planned=total, total=total,
-                           parsed=parsed, errors=errors, skipped=skipped, message=f'JP: {parsed}/{total}')
+        failed = {k: v for errors, _ in batches for k, v in errors.items()}
+        committed = [k for _, keys in batches for k in keys]
+        pending = []
+        if not dry_run:
+            ledger.failures('jp', 'range', failed)
+            if committed:
+                with ledger.connection() as conn:
+                    cur = conn.cursor()
+                    cur.execute("""SELECT entity_id FROM identity_outbox WHERE stage='jp' AND done_at IS NULL
+                                   AND entity_id=ANY(%s)""", ([f'jp{k:06d}' for k in committed],))
+                    pending = [row['entity_id'] for row in cur.fetchall()]
+        parsed = len(committed)
+        return jobs.result(updated=0 if dry_run else parsed, unchanged=parsed if dry_run else unchanged,
+                           failed=len(failed), pending=len(pending), total=total, parsed=parsed,
+                           errors=len(failed), failed_ids=sorted(failed), failures=failed,
+                           pending_ids=pending, dry_run=dry_run, message=f'JP: {parsed}/{total}')
     finally:
-        with jp_update_lock:
-            JP_UPDATE_STATE['running'] = False
+        if not nested:
+            with jp_update_lock:
+                JP_UPDATE_STATE.update(running=False, progress=100)
+
+
+def repair_ids(card_ids, num_workers=5, skip_images=True):
+    return _crawl_id_list([jobs.integer(i, 'card_id', 1, 999999) for i in card_ids], num_workers, skip_images)
 
 
 def detect_max_card_id(sample_step: int = 500) -> int:

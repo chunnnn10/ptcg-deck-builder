@@ -124,7 +124,7 @@ def fetch_jp_sets() -> list[dict]:
             continue
         # 提取 set_code (最後一段)
         parts = href.strip('/').split('/')
-        if len(parts) < 3:
+        if len(parts) != 3:
             continue
         code = parts[-1].strip().upper()
 
@@ -415,7 +415,7 @@ def _record_limitless(conn, card: dict) -> None:
     if not official:
         fallback = {**card, 'card_id': (fallback or {}).get('card_id') or f'jp_{code}_{number}',
                     'card_type': card.get('card_type') or 'Pokémon', 'name': card.get('name') or '',
-                    'set_code': code, 'set_number': number, 'image_file': card.get('image_url', ''),
+                    'set_code': code, 'set_number': number, 'image_file': '', 'image_status': 'remote',
                     'chinese_name': card.get('chinese_name') or tw.get('name'),
                     'evolves_from': card.get('evolves_from') or tw.get('evolves_from'),
                     'regulation_flags': 'Standard' if card.get('standard_jp_legal') else 'Expanded'}
@@ -459,12 +459,15 @@ def save_to_jp_cards(card: dict, conn=None) -> bool:
         if not conn:
             return False
     try:
-        _record_limitless(conn, card)
-        conn.commit()
+        with _db.savepoint(conn):
+            _record_limitless(conn, card)
+        if own_conn:
+            conn.commit()
         return True
     except Exception as e:
         try:
-            conn.rollback()
+            if own_conn:
+                conn.rollback()
         except Exception:
             pass
         logger.error(f"DB write error for {card.get('name', '?')}: {e}")
@@ -534,22 +537,58 @@ def test_single(set_code: str, number, print_result: bool = True):
 # ==========================================
 # 批量爬取
 # ==========================================
+def enumerate_cards(code):
+    """Use actual same-set detail links, including noncontiguous and suffixed numbers."""
+    from urllib.parse import urljoin, urlsplit
+    if not re.fullmatch(r'[A-Z0-9_-]+', code):
+        raise ValueError('Invalid LJP code')
+    url = f'{JP_SETS_URL}/{code}'
+    seen, keys = set(), {}
+    while url:
+        jobs.checkpoint()
+        if url in seen or len(seen) >= 100:
+            raise ValueError('Repeated/truncated LJP listing')
+        seen.add(url)
+        html = _fetch(url)
+        if not html:
+            raise ValueError(f'Missing LJP listing {code}')
+        following = None
+        for a in BeautifulSoup(html, 'html.parser').select('a[href]'):
+            link = urljoin(url, a['href'])
+            parsed = urlsplit(link)
+            if parsed.scheme != 'https' or parsed.netloc != urlsplit(JP_SETS_URL).netloc:
+                continue
+            match = re.fullmatch(rf'/cards/jp/{re.escape(code)}/([A-Z0-9_-]+)/?', parsed.path, re.I)
+            if match:
+                keys[match[1]] = None
+            elif ('next' in (a.get('rel') or []) or 'next' in (a.get('class') or [])) and parsed.path.rstrip('/').upper() == f'/CARDS/JP/{code}':
+                following = link
+        url = following
+    if not keys or len(keys) > 5000:
+        raise ValueError(f'No valid LJP numbers for {code}')
+    return list(keys)
+
+
 def crawl_set(set_code: str, card_count: int, num_workers: int = 5,
               delay: float = 0.3, save: bool = True, *, nested=False):
     import queue
     num_workers = jobs.integer(num_workers, 'workers')
-    card_count = jobs.integer(card_count, 'card_count', 1, 5000)
+    if card_count is not None:
+        card_count = jobs.integer(card_count, 'card_count', 1, 5000)
     if not 0 <= delay <= 30:
         raise ValueError('delay must be 0..30 seconds')
     tasks = queue.Queue()
-    for n in range(1, card_count + 1):
-        tasks.put(n)
     set_code = set_code.upper()
+    numbers = enumerate_cards(set_code)
+    discrepancy = int(card_count is not None and len(numbers) != card_count)
+    for number in numbers:
+        tasks.put(number)
 
     def worker(wid, tasks):
         session = requests.Session()
         conn = None
-        ok = missing = errors = 0
+        ok = missing = 0
+        failed = {}
         try:
             session.headers.update(HEADERS)
             while True:
@@ -563,27 +602,31 @@ def crawl_set(set_code: str, card_count: int, num_workers: int = 5,
                         resp = update_http.request(url, session=session, timeout=15)
                         if resp.status_code == 404:
                             missing += 1
+                            failed[num] = "404"
                         else:
                             resp.raise_for_status()
                             card = parse_jp_card(resp.text, set_code, str(num))
                             if not card:
                                 raise ValueError('Missing card')
                             if save:
-                                card['set_total'] = str(card_count)
+                                card['set_total'] = str(card_count or len(numbers))
                                 if not _connection_usable(conn):
                                     conn = database.get_db_connection()
                                 if not conn or not save_to_jp_cards(card, conn=conn):
-                                    raise RuntimeError('Card was not committed')
+                                    raise RuntimeError('Card was not saved')
+                                from services.crawler import ledger
+                                ledger.confirmed(conn.cursor(), 'ljp', set_code, num, card)
+                                conn.commit()
                             ok += 1
                     except Exception as exc:
                         if conn:
                             conn.rollback()
-                        errors += 1
+                        failed[num] = str(exc)
                         _jp_log(f'Worker {wid} #{num}: {exc}')
                     time.sleep(delay)
                 finally:
                     tasks.task_done()
-            return ok, missing, errors
+            return ok, missing, failed
         finally:
             try:
                 if conn:
@@ -591,34 +634,49 @@ def crawl_set(set_code: str, card_count: int, num_workers: int = 5,
             finally:
                 session.close()
 
-    UPDATE_STATE.update(running=True, current_set=set_code)
+    if not nested:
+        UPDATE_STATE.update(running=True, current_set=set_code, total_sets=1, progress=0)
     try:
         batches = jobs.drain(tasks, worker, num_workers)
-        ok, missing, errors = map(sum, zip(*batches))
-        return jobs.result(updated=ok, failed=missing + errors, planned=card_count,
-                           ok=ok, error=errors, **{'404': missing})
+        ok = sum(b[0] for b in batches)
+        missing = sum(b[1] for b in batches)
+        failed = {k:v for _, _, failures in batches for k,v in failures.items()}
+        if save and failed:
+            from services.crawler import ledger
+            ledger.failures('ljp', set_code, failed)
+        return jobs.result(updated=ok, failed=len(failed)+discrepancy, failed_ids=list(failed),
+                           expected=card_count, enumerated=len(numbers), count_mismatch=bool(discrepancy),
+                           ok=ok, error=len(failed)-missing+discrepancy, **{'404': missing})
     finally:
         if not nested:
             UPDATE_STATE.update(running=False, progress=100)
 
 
-def crawl_all(workers=10, delay=0.3, sets=None):
+def crawl_sets(sets, workers=10, delay=0.3):
     workers = jobs.integer(workers, 'workers')
-    if not 0 <= delay <= 30:
-        raise ValueError('Invalid delay')
-    UPDATE_STATE.update(running=True, progress=0, logs=[], completed_sets=0)
+    if not sets or not 0 <= delay <= 30:
+        raise ValueError('Invalid LJP plan')
+    UPDATE_STATE.update(running=True, progress=0, logs=[], completed_sets=0, total_sets=len(sets))
     try:
-        sets = fetch_jp_sets() if sets is None else sets
-        if not sets:
-            raise ValueError('No JP expansion sets')
-        UPDATE_STATE['total_sets'] = len(sets)
         ok = missing = errors = 0
+        results = {}
         for i, item in enumerate(sets, 1):
-            stats = crawl_set(item['code'], item['card_count'], workers, delay, nested=True)
+            jobs.checkpoint()
+            code = item['code']
+            UPDATE_STATE['current_set'] = code
+            try:
+                stats = crawl_set(code, item['card_count'], workers, delay, nested=True)
+            except ValueError as exc:
+                stats = jobs.result(failed=1, message=str(exc), ok=0, error=1, **{'404': 0})
+            results[code] = stats
             ok += stats['ok']
             missing += stats['404']
             errors += stats['error']
             UPDATE_STATE.update(completed_sets=i, progress=i * 100 // len(sets))
-        return jobs.result(updated=ok, failed=errors+missing, ok=ok, error=errors, **{'404': missing})
+        return jobs.result(updated=ok, failed=errors+missing, sets=results, ok=ok, error=errors, **{'404': missing})
     finally:
         UPDATE_STATE['running'] = False
+
+
+def crawl_all(workers=10, delay=0.3):
+    return crawl_sets(fetch_jp_sets(), workers, delay)

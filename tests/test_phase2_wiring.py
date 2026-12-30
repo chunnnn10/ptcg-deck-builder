@@ -172,6 +172,7 @@ class WiringCase(unittest.TestCase):
         self.get = self.enterContext(patch.object(routes.requests, 'get', side_effect=AssertionError('HTTP')))
         self.session = self.enterContext(patch.object(routes.requests, 'Session')).return_value
         self.session.get.side_effect = AssertionError('HTTP')
+        routes._dex_cache.clear()
         routes.request.args, routes.request.json = {}, {}
 
     def seed(self, *cards, hub=False):
@@ -219,9 +220,9 @@ class WiringCase(unittest.TestCase):
         self.sql("INSERT INTO cards(card_id,name,source) VALUES ('prov_x',?,'provisional')", FIRE['name'])
         self.sql('INSERT INTO decks VALUES (?,?)', 'saved', '[{"card_id":"prov_x"}]')
         result = provisional.replace_if_official_match(FIRE['name'], '201')
-        self.assertEqual(result, {'replaced': 1, 'remapped': 1})
-        self.assertEqual(json.loads(self.scalar('SELECT content FROM decks')), [{'card_id': '201'}])
-        self.assertEqual(self.scalar("SELECT replaced_by FROM cards WHERE card_id='prov_x'"), '201')
+        self.assertEqual(result, {'replaced': 0, 'remapped': 0})
+        self.assertEqual(json.loads(self.scalar('SELECT content FROM decks')), [{'card_id': 'prov_x'}])
+        self.assertIsNone(self.scalar("SELECT replaced_by FROM cards WHERE card_id='prov_x'"))
 
     def crawl(self):
         data = dict.fromkeys('weakness_type weakness_value resistance_type resistance_value image_url_source '
@@ -438,7 +439,8 @@ class LegacyHooksTests(WiringCase):
         self.assertTrue(self.session.get.call_args.args[0].endswith('=12'))
         self.assertEqual(self.scalar('SELECT count FROM deck_search_index'), 4)
         self.sql('DELETE FROM id_mapping')
-        for variant, expected in [(11, '201'), (12, '101')]:
+        self.assertIsNone(resolver.resolve_variant(self.db.cursor(), 11)['local_card_id'])
+        for variant, expected in [(12, '101')]:
             hit = resolver.resolve_variant(self.db.cursor(), variant)
             self.assertEqual((hit['source'], hit['local_card_id']), ('identity_hub', expected))
         self.session.get.assert_called_once()
@@ -448,6 +450,8 @@ class LegacyHooksTests(WiringCase):
                                               'set_number': '4'}, region='prov')
         self.hub.bind_alias('ptcgtw_variant', 123, **ident)
         self.promote()
+        self.hub.upsert_card_record(FIRE)
+        self.assertTrue(self.hub.replace_provisional_identity('prov_x','201'))
         self.assertEqual(self.hub.resolve_to_logical(card_id='prov_x'), self.hub.resolve_to_logical(card_id='201'))
         self.assertEqual(self.hub.resolve_to_tw_printing(external_source='ptcgtw_variant', external_key=123)['card_id'],
                          '201')
@@ -468,8 +472,8 @@ class LegacyHooksTests(WiringCase):
         with patch.object(crawler, '_standard_marks', return_value=['G']):
             crawler.save_card_with_context(data, {'set_code': FIRE['set_code'], 'set_name': 'test', 'skip_images': True})
         self.assertEqual(self.hub.resolve_to_logical(card_id=temp_id), self.hub.resolve_to_logical(card_id='201'))
-        self.assertIsNone(self.hub.get_printing_for_card_id(temp_id))
-        self.assertEqual(json.loads(self.scalar('SELECT content FROM decks')), [{'card_id': '201'}])
+        self.assertEqual(self.hub.get_printing_for_card_id(temp_id)['source_system'], 'provisional')
+        self.assertEqual(json.loads(self.scalar('SELECT content FROM decks')), [{'card_id': temp_id}])
 
     def test_tw_crawler_upsert_and_ptcgsp_worker(self):
         self.crawl()
@@ -535,7 +539,7 @@ class RouteTests(WiringCase):
             self.assertEqual(routes.search_jp_cards()[0]['card_id'], 'jpSV3-066')
             routes.request.args = {'q': JP['name']}
             self.assertEqual(routes.search_cards()[0]['card_id'], DEX['id'])
-        self.assertEqual(self.scalar("SELECT COUNT(*) FROM card_printings WHERE source_system='tcgdex'"), 2)
+        self.assertEqual(self.scalar("SELECT COUNT(*) FROM card_printings WHERE source_system='tcgdex'"), 0)
         routes.request.json = {'ids': ['jpSV3-066']}
         self.assertEqual(routes.get_jp_cards_batch()[0]['name'], JP['name'])
         routes.request.json = {'ids': [DEX['id']]}

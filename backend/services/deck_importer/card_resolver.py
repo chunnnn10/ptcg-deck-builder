@@ -1,4 +1,5 @@
 import json
+import sqlite3
 import re
 import unicodedata
 from difflib import SequenceMatcher
@@ -166,10 +167,10 @@ def fetch_ptcgtw_card(variant_id, session=None):
 
 def _fetch_mapping(cursor, variant_id):
     cursor.execute("""
-        SELECT m.local_card_id, c.*
+        SELECT m.local_card_id,m.confidence AS mapping_confidence,m.source AS mapping_source,c.*
         FROM id_mapping m
         LEFT JOIN cards c ON c.card_id = m.local_card_id
-        WHERE m.external_variant_id = %s
+        WHERE m.external_variant_id = %s AND c.replaced_by IS NULL AND COALESCE(c.source,'official') <> 'replaced'
     """, (variant_id,))
     row = cursor.fetchone()
     if row and row.get("card_id"):
@@ -178,35 +179,14 @@ def _fetch_mapping(cursor, variant_id):
 
 
 def _find_by_set_number(cursor, set_code, set_no):
-    if not set_no:
+    from services.card_identity.keys import make_jp_pivot_key
+    key = make_jp_pivot_key(set_code, set_no)
+    if not key or key.endswith(':0'):
         return None
-    candidates = _set_number_candidates(set_no)
-    if not candidates:
-        return None
-    set_codes = [code for code in {
-        str(set_code or "").strip(),
-        str(set_code or "").strip().upper(),
-        str(set_no or "").split("/")[-1].strip() if "/" in str(set_no or "") else "",
-    } if code]
-    if set_codes:
-        cursor.execute("""
-            SELECT *
-            FROM cards
-            WHERE UPPER(set_code) = ANY(%s)
-              AND (
-                  set_number = ANY(%s)
-                  OR split_part(set_number, '/', 1) = ANY(%s)
-              )
-            ORDER BY
-              CASE WHEN image_file IS NULL OR image_file = '' THEN 1 ELSE 0 END,
-              CASE WHEN skills_json IS NULL THEN 1 ELSE 0 END,
-              card_id DESC
-            LIMIT 1
-        """, ([code.upper() for code in set_codes], candidates, candidates))
-        row = cursor.fetchone()
-        if row:
-            return row
-    return None
+    cursor.execute("""SELECT * FROM cards WHERE upper(trim(set_code))=upper(%s)
+                      AND COALESCE(source,'official')='official' AND replaced_by IS NULL""", (set_code,))
+    rows = [r for r in cursor.fetchall() if make_jp_pivot_key(r['set_code'], r['set_number']) == key]
+    return rows[0] if len(rows) == 1 else None
 
 
 def _candidate_names(ptcgtw_card):
@@ -232,68 +212,19 @@ def _candidate_names(ptcgtw_card):
 
 
 def _find_energy_by_name(cursor, ptcgtw_card):
-    names = _candidate_names(ptcgtw_card)
-    raw = " ".join(names)
-    if "エネルギー" not in raw and "能量" not in raw:
-        return None
-    cursor.execute(
-        """
-        SELECT *
-        FROM cards
-        WHERE card_type = 'Energy'
-          AND (
-                name = ANY(%s)
-             OR japanese_name = ANY(%s)
-          )
-        ORDER BY
-          CASE WHEN name = ANY(%s) THEN 0 ELSE 1 END,
-          CASE WHEN image_file IS NULL OR image_file = '' THEN 1 ELSE 0 END,
-          card_id DESC
-        LIMIT 1
-        """,
-        (names, names, names),
-    )
-    row = cursor.fetchone()
-    if row:
-        return row
-    for name in names:
-        if "能量" in name or "エネルギー" in name:
-            cursor.execute(
-                """
-                SELECT *
-                FROM cards
-                WHERE card_type = 'Energy'
-                  AND (name LIKE %s OR japanese_name LIKE %s)
-                ORDER BY CASE WHEN image_file IS NULL OR image_file = '' THEN 1 ELSE 0 END
-                LIMIT 1
-                """,
-                (f"%{name}%", f"%{name}%"),
-            )
-            row = cursor.fetchone()
-            if row:
-                return row
-    return None
+    if any('能量' in n or 'エネルギー' in n for n in _candidate_names(ptcgtw_card)):
+        return _find_exact_name(cursor, ptcgtw_card, energy=True)
 
 
-def _find_exact_name(cursor, ptcgtw_card):
+def _find_exact_name(cursor, ptcgtw_card, *, energy=False):
     names = _candidate_names(ptcgtw_card)
     if not names:
         return None
-    cursor.execute(
-        """
-        SELECT *
-        FROM cards
-        WHERE name = ANY(%s)
-           OR japanese_name = ANY(%s)
-        ORDER BY
-          CASE WHEN image_file IS NULL OR image_file = '' THEN 1 ELSE 0 END,
-          CASE WHEN skills_json IS NULL THEN 1 ELSE 0 END,
-          card_id DESC
-        LIMIT 1
-        """,
-        (names, names),
-    )
-    return cursor.fetchone()
+    extra = "AND card_type='Energy'" if energy else ''
+    cursor.execute(f"""SELECT * FROM cards WHERE (name=ANY(%s) OR japanese_name=ANY(%s))
+                    AND COALESCE(source,'official')='official' AND replaced_by IS NULL {extra}""", (names, names))
+    rows = cursor.fetchall()
+    return rows[0] if len(rows) == 1 else None
 
 
 def _find_by_name_skill(cursor, ptcgtw_card):
@@ -303,10 +234,10 @@ def _find_by_name_skill(cursor, ptcgtw_card):
     cursor.execute("""
         SELECT *
         FROM cards
-        WHERE name = %s
+        WHERE COALESCE(source,'official')='official' AND replaced_by IS NULL AND (name = %s
            OR replace(replace(replace(replace(replace(name, 'ex', ''), 'GX', ''), 'VSTAR', ''), 'VMAX', ''), 'V', '')
               = replace(replace(replace(replace(replace(%s, 'ex', ''), 'GX', ''), 'VSTAR', ''), 'VMAX', ''), 'V', '')
-        LIMIT 80
+        )
     """, (name_tw, name_tw))
     rows = cursor.fetchall()
     if not rows:
@@ -331,6 +262,8 @@ def _find_by_name_skill(cursor, ptcgtw_card):
             local_desc = row.get("description") or row.get("flavor_text") or ""
             score = _ratio(source_desc, local_desc)
             reason = "description_similarity"
+        if score == best_score:
+            best = None
         if score > best_score:
             best = row
             best_score = score
@@ -342,6 +275,33 @@ def _find_by_name_skill(cursor, ptcgtw_card):
 
 
 def upsert_mapping(cursor, variant_id, local_card_id, confidence="FALLBACK", score=100, source="name_skill_fallback", detail=None):
+    conn = cursor.connection
+    trusted = confidence == 'HIGH' and source in ('ptcgtw','set_number_fallback')
+    if not trusted:
+        confidence, score = 'LOW', min(score, 40)
+    if not isinstance(conn, sqlite3.Connection):
+        from services.card_locale_bindings import decide
+        from services.card_identity import CardIdentityHub
+        decision = decide(conn, 'ptcgtw_variant', variant_id, local_card_id,
+                          'approved' if trusted else 'candidate', 20 if trusted else 10,
+                          1 if trusted else .4, detail or {}, source)
+        if decision['target_id'] != local_card_id or decision['priority'] != (20 if trusted else 10):
+            return False
+        if trusted:
+            hub = CardIdentityHub(conn)
+            identity = local_identity(hub, local_card_id)
+            if not identity:
+                raise ValueError('Missing TW printing')
+            hub.bind_alias('ptcgtw_variant', variant_id, **identity, locale='zh-TW')
+        else:
+            cursor.execute("DELETE FROM external_card_aliases WHERE source='ptcgtw_variant' AND external_key=%s",
+                           (str(variant_id),))
+    elif trusted:
+        def seed(hub):
+            identity = local_identity(hub, local_card_id)
+            if identity:
+                hub.bind_alias('ptcgtw_variant', variant_id, **identity, locale='zh-TW')
+        try_hub(conn, seed)
     detail_json = json.dumps(detail or {}, ensure_ascii=False)
     cursor.execute("""
         INSERT INTO id_mapping (external_variant_id, local_card_id, confidence, score, match_detail, matched_at, source)
@@ -354,6 +314,7 @@ def upsert_mapping(cursor, variant_id, local_card_id, confidence="FALLBACK", sco
             matched_at = CURRENT_TIMESTAMP,
             source = EXCLUDED.source
     """, (variant_id, local_card_id, confidence, int(score), detail_json, source))
+    return True
 
 
 def normalized_id(value):
@@ -380,7 +341,7 @@ def prefetch_variants(values):
         cur.execute(f"""WITH wanted(vid) AS (VALUES {placeholders})
             SELECT vid FROM wanted WHERE NOT EXISTS (
               SELECT 1 FROM id_mapping m JOIN cards c ON c.card_id=m.local_card_id
-              WHERE m.external_variant_id=wanted.vid) ORDER BY vid""", tuple(ids))
+              WHERE m.external_variant_id=wanted.vid AND COALESCE(c.source,'official') <> 'replaced' AND c.replaced_by IS NULL) ORDER BY vid""", tuple(ids))
         missing = [r['vid'] for r in cur.fetchall() if not try_hub(conn, _hub_card, r['vid'])]
     finally:
         conn.close()
@@ -427,15 +388,7 @@ def resolve_variant(cursor, variant_id, session=None, write_mapping=True, *, pre
         return {'local_card_id': card['card_id'], 'card_row': card, 'source': 'identity_hub',
                 'ptcgtw_card': None, 'missing': None}
 
-    result = _resolve_legacy_variant(cursor, variant_id, prefetched, write_mapping)
-    if write_mapping and result['local_card_id']:
-        def remember(hub):
-            identity = local_identity(hub, result['local_card_id'])
-            if identity:
-                hub.bind_alias('ptcgtw_variant', variant_id, **identity, locale='zh-TW',
-                               confidence=0.4 if result['source'] == 'name_skill_fallback' else 1.0)
-        try_hub(conn, remember)
-    return result
+    return _resolve_legacy_variant(cursor, variant_id, prefetched, write_mapping)
 
 
 def _resolve_legacy_variant(cursor, variant_id, prefetched, write_mapping):
@@ -445,6 +398,7 @@ def _resolve_legacy_variant(cursor, variant_id, prefetched, write_mapping):
             "local_card_id": mapped["card_id"],
             "card_row": mapped,
             "source": "id_mapping",
+            "confidence": mapped.get("mapping_confidence") or "LOW",
             "ptcgtw_card": None,
             "missing": None,
         }
@@ -494,8 +448,8 @@ def _resolve_legacy_variant(cursor, variant_id, prefetched, write_mapping):
                 cursor,
                 variant_id,
                 energy_match["card_id"],
-                confidence="HIGH",
-                score=100,
+                confidence="LOW",
+                score=40,
                 source="energy_name",
                 detail={"name_jp": ptcgtw_card.get("name_jp"), "name_tw": ptcgtw_card.get("name_tw")},
             )
@@ -514,8 +468,8 @@ def _resolve_legacy_variant(cursor, variant_id, prefetched, write_mapping):
                 cursor,
                 variant_id,
                 exact_match["card_id"],
-                confidence="HIGH",
-                score=100,
+                confidence="LOW",
+                score=40,
                 source="exact_name",
                 detail={"name_jp": ptcgtw_card.get("name_jp"), "name_tw": ptcgtw_card.get("name_tw")},
             )
@@ -569,7 +523,7 @@ def card_row_to_payload(row, count=1, include_logic=False, logic_loader=None):
     cards = []
     base = dict(row)
     try:
-        base["skills"] = json.loads(base["skills_json"]) if base.get("skills_json") else []
+        base["skills"] = _safe_json(base.get("skills_json")) or []
     except Exception:
         base["skills"] = []
     if base.get("image_file"):

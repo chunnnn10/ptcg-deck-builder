@@ -139,6 +139,7 @@ class BackendTest(unittest.TestCase):
         regulation.invalidate_standard_marks()
         self.conn = Mock(closed=0)
         self.cur = self.conn.cursor.return_value
+        self.cur.connection = self.conn
         self.cur.fetchone.return_value = None
         self.cur.fetchall.return_value = []
         self.db = self.enterContext(patch.object(database, 'get_db_connection', return_value=self.conn))
@@ -167,6 +168,7 @@ class BackendTest(unittest.TestCase):
             self.assertIn('ORDER BY c.set_name, COUNT(*) DESC', sql)
 
     def test_jp_metadata_pg_and_crawl_slug(self):
+        self.cur.fetchone.return_value = {'set_code':'954'}
         html = (ROOT / '參考資料/JP/card-search-page-all.html').read_text(encoding='utf-8')
         with patch.object(requests, 'get', return_value=Mock(status_code=200, text=html)):
             sets = jp.fetch_jp_expansion_meta(persist=True)
@@ -174,10 +176,10 @@ class BackendTest(unittest.TestCase):
         inserts = {args[1][0]: args[1] for args in self.statements('INSERT INTO jp_expansion_sets')}
         self.assertEqual(inserts['954'][-2:], ('954', ''))
         self.assertEqual(inserts['SV-P'][-2:], ('SV-P', 'SV-P'))
-        page = Soup(''.join(f'<img data-src="/card_images/large/{slug}/{num}_P.jpg">'
-                            for slug, num in [('M5', '050220'), ('m5', '050221'), ('M-P', '050222')]), 'html.parser')
+        page = Soup('<span class="AllNum">1</span><div class="SearchResultList-box">' + ''.join(f'<img data-src="/card_images/large/{slug}/{num}_P.jpg">'
+                            for slug, num in [('M5', '050220'), ('m5', '050221'), ('M-P', '050222')])+'</div>', 'html.parser')
         with patch.object(jp, '_fetch', side_effect=[page, None]) as fetch, \
-             patch.object(jp, '_crawl_id_list') as crawl, patch.object(jp.time, 'sleep'):
+             patch.object(jp, '_crawl_id_list', return_value={'parsed': 3}) as crawl, patch.object(jp.time, 'sleep'):
             jp.crawl_by_expansions(['954'])
         self.assertIn('&pg=954&', fetch.call_args_list[0].args[0])
         self.assertEqual(crawl.call_args.args[0], [50220, 50221, 50222])
@@ -193,15 +195,21 @@ class BackendTest(unittest.TestCase):
               ('SV-P',NULL,NULL,'',2,NULL), ('951','951',NULL,'same',3,NULL), ('legacy','950',NULL,'',4,NULL);
             INSERT INTO jp_cards VALUES ('m5',''), ('sv-p','promos'), ('OTHER','same');
         ''')
-        self.assertEqual(jp.detect_new_jp_expansion_codes(), ['950'])
+        # The health view remains a coarse legacy indicator. The scheduler requires a PG manifest.
+        sql = jp.build_detect_new_jp_expansions_sql()
+        self.assertIn('crawler_manifests', sql)
+        self.assertIn('official_jp', sql)
         self.assertEqual([r['set_code'] for r in db.execute(data_health.build_jp_empty_sets_sql())], ['legacy'])
         jp._persist_jp_card_set_code('950', 'M4')
         db.execute("INSERT INTO jp_cards VALUES ('m4','')")
         self.assertEqual(db.execute(data_health.build_jp_empty_sets_sql()).fetchall(), [])
         with patch.object(auto, 'sync_expansion_meta', return_value=(0, 4)), \
              patch.object(auto, 'detect_new_tw_expansion_codes', return_value=[]), \
-             patch.object(auto.auto_update_runs, 'record_run'), patch.object(jp, 'crawl_by_expansions') as crawl:
-            self.assertEqual(auto.run_daily_sync()['skip_reason'], 'no_new_sets')
+             patch.object(jp, 'detect_new_jp_expansion_codes', return_value=[]), \
+             patch.object(auto.hooks, 'reconcile', return_value=auto.jobs.result()), \
+             patch.object(crawler, 'supplement_japanese') as enrich, patch.object(jp, 'crawl_by_expansions') as crawl:
+            self.assertEqual(auto.daily_stages()['skip_reason'], 'no_new_sets')
+            enrich.assert_called_once()
             crawl.assert_not_called()
 
     def test_limitless_owns_only_its_own_connections(self):
@@ -209,7 +217,7 @@ class BackendTest(unittest.TestCase):
         with self.assertLogs(ljp.logger, level='ERROR'):
             self.assertFalse(ljp.save_to_jp_cards({'name': 'test'}))
             self.assertFalse(ljp.save_to_jp_cards({}, conn=self.conn))
-        self.assertEqual(self.conn.rollback.call_count, 2)
+        self.conn.rollback.assert_called_once()  # never roll back a caller-owned connection
         self.conn.close.assert_called_once()
         self.db.assert_called_once()
 
@@ -217,6 +225,7 @@ class BackendTest(unittest.TestCase):
         session = Mock()
         session.get.return_value.status_code = 200
         with patch.object(requests, 'Session', return_value=session), \
+             patch.object(ljp, 'enumerate_cards', return_value=['1','3']), patch.object(crawler.ledger, 'failures'), \
              patch.object(ljp, 'parse_jp_card', side_effect=[{'name': 'one'}, {'name': 'two'}]), \
              patch.object(ljp, 'save_to_jp_cards', side_effect=[True, RuntimeError('failed')]) as save:
             stats = ljp.crawl_set('sv8', 2, num_workers=1, delay=0)
@@ -320,26 +329,15 @@ class BackendTest(unittest.TestCase):
         result = meta_field.classify_pokemon_lines([{'name': '含羞苞'}, {'name': 'Roserade'}])
         self.assertEqual((result['combo_key'], result['primary']['count']), ('roserade', 2))
 
-    def test_provisional_remaps_snapshots_roles_and_invalidates_vectors(self):
-        self.cur.fetchall.side_effect = [
-            [{'temp_card_id': 'prov_x', 'name': '皮 卡 丘'}, {'temp_card_id': 'prov_y', 'name': '不相關'}],
-            [{'id': 'w', 'content': '[{"id":"prov_x"}]'}],
-            [{'id': 'd', 'content': [{'local_card_id': 'prov_x'}]}],
-            [{'id': 'h', 'content_json': json.dumps({'cards': [{'card_id': 'prov_x', 'name': '皮卡丘'}], 'note': 'prov_x'})},
-             {'id': 'bad', 'content_json': '[prov_x'}, {'id': 'partial', 'content_json': '[{"id":"prov_xx"}]'}],
-            [{'deck_id': 'deck1'}],
-        ]
+    def test_provisional_name_only_keeps_snapshots_roles_and_vectors(self):
+        self.cur.fetchall.return_value = [{'temp_card_id': 'prov_x', 'name': '皮 卡 丘'}]
         result = provisional.replace_if_official_match('皮卡丘', '123')
-        self.assertEqual(result, {'replaced': 1, 'remapped': 3})
-        for table in ('provisional_cards', 'cards', 'limitless_deck_cards', 'card_role_tags'):
-            self.assertEqual(self.statements('UPDATE '+table)[0][1], ('123', 'prov_x'))
-        self.assertEqual(self.statements('DELETE FROM card_role_tags')[0][1], ('prov_x', '123'))
-        self.assertEqual(self.statements('DELETE FROM ai_embeddings')[0][1], ('prov_x', '123', ['deck1'], 'prov_x'))
-        updates = self.statements('UPDATE user_workspace_timeline')
-        self.assertEqual(len(updates), 1)
-        content, key = updates[0][1]
-        self.assertEqual(key, 'h')
-        self.assertEqual(json.loads(content), {'cards': [{'card_id': '123', 'name': '皮卡丘'}], 'note': 'prov_x'})
+        self.assertEqual(result, {'replaced': 0, 'remapped': 0})
+        self.assertFalse(self.statements('UPDATE') + self.statements('DELETE'))
+        old = {'cards': [{'card_id': 'prov_x', 'name': '皮卡丘'}], 'note': 'prov_x'}
+        projected, count = provisional._refresh(old, {'prov_x': {'card_id': '123', 'name': '皮卡丘'}})
+        self.assertEqual((count, projected['cards'][0]['card_id'], projected['note']), (1, '123', 'prov_x'))
+        self.assertEqual(old['cards'][0]['card_id'], 'prov_x')
         self.conn.commit.assert_called_once()
         self.conn.rollback.assert_not_called()
 
@@ -354,18 +352,16 @@ class BackendTest(unittest.TestCase):
         self.cur.fetchall.side_effect = [[{'name': '甲', 'temp_card_id': 'prov_a'}],
                                          [{'id': 'w', 'content': '[{"id":"prov_a"}]'}], [], []]
         result = provisional.replace_if_official_match('甲', '1')
-        self.assertEqual(result, {'replaced': 1, 'remapped': 1})
-        self.assertEqual(len(self.statements('ROLLBACK TO SAVEPOINT')), 2)
+        self.assertEqual(result, {'replaced': 0, 'remapped': 0})
+        self.assertFalse(self.statements('UPDATE user_workspace_timeline'))
         self.conn.commit.assert_called_once()
         self.conn.rollback.assert_not_called()
 
     def test_provisional_unexpected_error_is_atomic(self):
-        self.cur.fetchall.side_effect = [[{'name': '甲', 'temp_card_id': 'prov_a'}], [], [], []]
-        def execute(sql, params=None):
-            if 'UPDATE card_role_tags' in sql:
-                raise RuntimeError('unexpected write error')
-        self.cur.execute.side_effect = execute
-        self.assertEqual(provisional.replace_if_official_match('甲', '1')['replaced'], 0)
+        with patch.object(provisional._db, 'has_table', return_value=True), \
+             patch.object(provisional, 'promote', side_effect=RuntimeError('unexpected write error')):
+            with self.assertRaises(RuntimeError):
+                provisional.replace_if_official_match('甲', '1')
         self.conn.rollback.assert_called_once()
         self.conn.commit.assert_not_called()
         self.conn.close.assert_called_once()
@@ -482,7 +478,7 @@ class BackendTest(unittest.TestCase):
         self.assertEqual(Path(crawler._REFERENCE_HTML_PATH).resolve().parent, ROOT / '參考資料/HK')
         with patch.object(requests, 'get', side_effect=requests.ConnectionError('offline')) as get:
             expansions = crawler.fetch_expansion_meta()
-        get.assert_called_once()
+        self.assertEqual(get.call_count, 2)  # HK and TW independently
         self.assertEqual(expansions['M4']['name'], '擴充包「忍者飛旋」')
         self.assertGreater(len(expansions), 100)
 
@@ -490,13 +486,16 @@ class BackendTest(unittest.TestCase):
         cards = [{'uid': 'first', 'set_f': {'code': 'sv9'}, 'img_url_f': '/SV9_F_010.jpg'},
                  {'uid': 'wrong', 'set_f': {'code': 'SV2a'}, 'img_url_f': '/SV2a_F_011.jpg'},
                  {'uid': 'exact', 'set_f': {'code': 'SV2a'}, 'img_url_f': '/SV2a_F_010.jpg?rev=3'}]
-        for args, uid in [(('sv2A', '10/165'), 'exact'), (('sv2a', '012'), 'first'), ((), 'first')]:
+        for args, uid in [(('sv2A', '10/165'), 'exact'), (('sv2a', '012'), None), ((), None)]:
             summary, detail = Mock(status_code=200), Mock(status_code=200)
             summary.json.return_value = {'data': {'cards': cards}}
             detail.json.return_value = {'data': {'name_j': 'ピカチュウ'}}
             with patch.object(requests, 'get', side_effect=[summary, detail]) as get:
-                self.assertEqual(crawler.fetch_japanese_data('皮卡丘', *args), ('ピカチュウ', uid))
-                self.assertEqual(get.call_args.args[0], crawler.JP_API_DETAIL_URL + uid)
+                self.assertEqual(crawler.fetch_japanese_data('皮卡丘', *args), ('ピカチュウ', uid) if uid else (None,None))
+                if uid:
+                    self.assertEqual(get.call_args.args[0], crawler.JP_API_DETAIL_URL + uid)
+                else:
+                    get.assert_called_once()
 
     def test_japanese_worker_passes_printing_and_supports_old_tasks(self):
         tasks = Mock()
@@ -516,6 +515,9 @@ class BackendTest(unittest.TestCase):
 
     def test_detail_html_fields_and_defaults(self):
         html = '''<h1 class="pageHeader cardDetail">小火龍</h1>
+        <div class="cardImage"><img src="/tw/card-img/tw000001.png"></div>
+        <span class="number">60</span><span class="collectorNumber">01/50</span>
+        <div class="skillInformation"><div class="skill"><span class="skillName">火花</span></div></div>
         <div class="illustrator"><a> Artist One </a></div><div class="rarity"><img alt="SAR"></div>
         <div class="evolution"><ul class="evolutionStep first"><li class="step active"><a>小火龍</a></li>
         <li><ul class="evolutionStep second"><li class="step"><a>火恐龍</a></li></ul></li></ul></div>'''
@@ -524,8 +526,7 @@ class BackendTest(unittest.TestCase):
             self.assertEqual((result['rarity'], result['artist'], result['evolves_to']), ('SAR', 'Artist One', '火恐龍'))
             get.return_value.text = '<h1 class="pageHeader cardDetail">甲</h1>'
             empty = crawler.parse_detail_page('2')
-            for field in ('rarity', 'artist', 'evolves_to'):
-                self.assertEqual(empty[field], '')
+            self.assertIsNone(empty)  # a header alone is not proof of an official page
         self.assertEqual(crawler._detail_rarity(Soup('<span data-rarity="15"></span>', 'html.parser')), 'SAR')
         option = '<div class="rarityOption"><input name="rarity[]" value="14" checked><label>AR</label></div>'
         self.assertEqual(crawler._detail_rarity(Soup(option, 'html.parser')), 'AR')

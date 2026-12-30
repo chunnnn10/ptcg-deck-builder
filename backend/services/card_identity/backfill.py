@@ -28,11 +28,20 @@ def backfill_tw_cards(conn: _db.Connection, hub: CardIdentityHub) -> int:
         if card.get('replaced_by') or card.get('source') == 'replaced':
             continue
         provisional = raw.startswith('prov_') or card.get('source') == 'provisional'
+        if card.get('source') == 'variant':
+            hub.upsert_card_record(card, source_system='admin_variant')
+            count += 1
+            continue
         identity = hub.upsert_card_record(card, region='prov' if provisional else 'tw')
         if card.get('jp_id') and not provisional:
             jp_ids[text(card['jp_id'])].add(identity['logical_card_key'])
         count += 1
+    # Remove obsolete auto-claims as well as collisions, in this same transaction.
+    _db.execute(conn.cursor(), "DELETE FROM external_card_aliases WHERE source='ptcgsp' AND confidence<=0.5").close()
     for jp_id, keys in jp_ids.items():
+        if len(keys) > 1:
+            _db.execute(conn.cursor(), "DELETE FROM external_card_aliases WHERE source='ptcgsp' AND external_key=%s",
+                        (jp_id,)).close()
         if len(keys) == 1:
             hub.bind_alias('ptcgsp', jp_id, next(iter(keys)), locale='ja', confidence=0.5)
     hub.link_reviewed_bindings()
@@ -44,11 +53,14 @@ def backfill_jp_cards(conn: _db.Connection, hub: CardIdentityHub) -> int:
     if _db.has_table(conn, 'processed_cards'):
         processed = {text(row['card_id']) for row in _db.rows(conn, 'SELECT card_id FROM processed_cards')}
     count = 0
+    redirected = {r['source_id'] for r in _legacy(conn, 'card_redirects') if r['reason'] == 'official_jp'}
     for card in _legacy(conn, 'jp_cards'):
         raw = text(card['card_id'])
         source = card.get('source_system') or ('limitless_jp' if raw.startswith('jp_') else 'official_jp')
-        if source == 'official_jp' and raw in processed:
-            card['processed_card_id'] = raw
+        if raw in redirected:
+            continue
+        if source == 'official_jp':
+            card['processed_card_id'] = raw if raw in processed else None
         result = hub.upsert_card_record(card, region='jp', source_system=source)
         if source == 'tcgdex' and raw.startswith('jp'):
             hub.bind_alias('tcgdex', raw[2:], **result, locale='ja', display_name=card['name'],
@@ -75,7 +87,7 @@ def link_limitless_pair(hub: CardIdentityHub, row: dict) -> bool:
     return bool(hub.link_english_printing(jp_set_code=row['jp_set_code'], jp_set_number=row['jp_set_number'],
                                          en_set_code=row['en_set_code'], en_set_number=row['en_set_number'],
                                          jp_name=row.get('jp_name') or '', en_name=row['en_name'], tw_card_id=tw_id,
-                                         confidence=float(row.get('confidence') if row.get('confidence') is not None else 1)))
+                                         confidence=float(row.get('confidence') if row.get('confidence') is not None else .4)))
 
 
 def backfill_limitless_mappings(conn: _db.Connection, hub: CardIdentityHub) -> int:
@@ -102,16 +114,26 @@ def backfill_limitless_deck_pairs(conn: _db.Connection, hub: CardIdentityHub) ->
 
 def backfill_id_mapping(conn: _db.Connection, hub: CardIdentityHub) -> int:
     count = 0
+    decisions = {r['external_key']: r for r in _legacy(conn, 'mapping_decisions') if r['source']=='ptcgtw_variant'}
     for row in _legacy(conn, 'id_mapping'):
         raw = text(row.get('local_card_id'))
         variant = text(row.get('external_variant_id')).removeprefix('v_')
         if not raw or not variant:
             continue
+        decision = decisions.get(variant)
+        if decision and (decision['target_id'] != raw or decision['status'] != 'approved'):
+            continue
+        if not _db.one(conn, "SELECT 1 FROM cards WHERE card_id=%s AND COALESCE(source,'official')<>'replaced' AND replaced_by IS NULL", raw):
+            continue
         tw = hub.get_printing_for_card_id(raw)
         if not tw and raw.startswith('prov_'):
             tw = hub.resolve_to_tw_printing(external_source='provisional', external_key=raw)
         if tw:
-            confidence = {'HIGH': 1.0, 'MEDIUM': 0.75, 'LOW': 0.5, 'FALLBACK': 0.4}.get(row.get('confidence'), 1.0)
+            confidence = {'HIGH': 1.0, 'MEDIUM': 0.75, 'LOW': 0.5, 'FALLBACK': 0.4}.get(row.get('confidence'), .4)
+            if row.get('source') in ('energy_name','exact_name','name_skill_fallback'):
+                confidence = .4
+            if confidence < .95 and _db.one(conn, "SELECT 1 FROM external_card_aliases WHERE source='ptcgtw_variant' AND external_key=%s AND confidence>=.95", variant):
+                continue
             hub.bind_alias('ptcgtw_variant', variant, tw['logical_card_key'], tw['printing_id'],
                            locale='zh-TW', confidence=confidence)
             count += 1

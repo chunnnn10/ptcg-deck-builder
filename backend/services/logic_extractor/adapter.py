@@ -12,11 +12,12 @@ import json
 import re
 from typing import Any, Iterable
 
-from services.logic_extractor.extractor import extract_card_logic
+from services.logic_extractor.extractor import extract_card_logic, extract_card_logic_with_report
 from services.logic_extractor.schema import OPERATOR_TOKENS, Predicate, THRESHOLD_TYPES
 
 
-EXTRACTOR_VERSION = "gap_a_threshold_only"
+SCOPE = "gap_a_threshold_only"
+EXTRACTOR_VERSION = "gap_a_threshold_only:v2"
 SOURCE_LANGUAGE = "jp"
 
 
@@ -133,210 +134,107 @@ def logic_json_payload(predicates: list[dict[str, Any]]) -> dict[str, Any]:
     }
 
 
-def upsert_processed_card(
-    conn: Any,
-    *,
-    card_id: str,
-    card_name: str,
-    source_text: str,
-    predicates: list[dict[str, Any]],
-    source_card_id: str | None = None,
-    validation_errors: list[dict[str, Any]] | None = None,
-) -> None:
-    """Upsert one processed_cards row with Gap A-only predicates."""
-
-    normalized_text = normalize_source_text(source_text)
-    payload = logic_json_payload(predicates)
-    cursor = conn.cursor()
-    cursor.execute(
-        """
-        INSERT INTO processed_cards (
-            card_id, card_name, original_text, logic_json, status, attempts, last_updated,
-            predicates, confidence, extractor_version, source_language, source_card_id,
-            source_text_hash, validation_errors, last_verified_at
-        ) VALUES (
-            %s, %s, %s, %s, %s, %s, CURRENT_TIMESTAMP,
-            %s, %s, %s, %s, %s,
-            %s, %s, CURRENT_TIMESTAMP
-        )
-        ON CONFLICT (card_id) DO UPDATE SET
-            card_name = EXCLUDED.card_name,
-            original_text = EXCLUDED.original_text,
-            logic_json = EXCLUDED.logic_json,
-            status = EXCLUDED.status,
-            attempts = EXCLUDED.attempts,
-            last_updated = CURRENT_TIMESTAMP,
-            predicates = EXCLUDED.predicates,
-            confidence = EXCLUDED.confidence,
-            extractor_version = EXCLUDED.extractor_version,
-            source_language = EXCLUDED.source_language,
-            source_card_id = EXCLUDED.source_card_id,
-            source_text_hash = EXCLUDED.source_text_hash,
-            validation_errors = EXCLUDED.validation_errors,
-            last_verified_at = CURRENT_TIMESTAMP
-        """,
-        (
-            card_id,
-            card_name,
-            normalized_text,
-            json.dumps(payload, ensure_ascii=False),
-            "completed",
-            0,
-            _psycopg_json(predicates),
-            1.0,
-            EXTRACTOR_VERSION,
-            SOURCE_LANGUAGE,
-            source_card_id or card_id,
-            source_text_hash(normalized_text),
-            _psycopg_json(validation_errors or []),
-        ),
-    )
+def _extract(row):
+    text = ''
+    try:
+        skills = row.get('skills_json')
+        if isinstance(skills, str):
+            skills = json.loads(skills)
+        if skills is not None and (not isinstance(skills, list) or not all(isinstance(s, dict) for s in skills)):
+            raise ValueError('Invalid skills_json')
+        text = build_jp_source_text(row)
+        if row.get('source_system') != 'official_jp':
+            return text, 'unsupported', [], [{'code': 'not_official_jp'}]
+        report = extract_card_logic_with_report(text)
+        errors = report['validation_errors']
+        predicates = filter_gap_a_predicates(report['predicates'])
+        if errors:
+            return text, 'parse_failed', [], errors
+        return text, 'matched' if predicates else 'valid_empty', predicates, errors
+    except Exception as exc:
+        text = text or json.dumps([row.get('description'), row.get('skills_json')], sort_keys=True)
+        return text, 'parse_failed', [], [{'code': 'parse_failed', 'message': str(exc)}]
 
 
-def logic_schema_ready(conn: Any) -> bool:
-    """Return whether ``processed_cards`` has the Phase 0 logic columns."""
-
-    cursor = conn.cursor()
-    cursor.execute(
-        """
-        SELECT COUNT(*) AS count
-        FROM information_schema.columns
-        WHERE table_schema = 'public'
-          AND table_name = 'processed_cards'
-          AND column_name IN ('predicates', 'extractor_version', 'source_text_hash')
-        """
-    )
-    row = cursor.fetchone()
-    return int(row.get("count") or 0) == 3
-
-
-def upsert_gap_a_for_jp_card(
-    conn: Any,
-    row: dict[str, Any],
-    *,
-    skip_empty: bool = True,
-) -> dict[str, int | bool | str]:
-    """Extract and upsert Gap A predicates for one JP card row.
-
-    This is intended for crawler ingest hooks. It no-ops before
-    ``001_logic_layer.sql`` has been applied, so code deployment can safely
-    precede the DB migration.
-    """
-
-    summary = {
-        "schema_ready": False,
-        "extractor_version": EXTRACTOR_VERSION,
-        "scanned": 0,
-        "with_gap_a_predicates": 0,
-        "skipped_empty": 0,
-        "written": 0,
-    }
-    if not logic_schema_ready(conn):
-        return summary
-
-    summary["schema_ready"] = True
-    summary["scanned"] = 1
-    source_text = build_jp_source_text(row)
-    if not source_text:
-        summary["skipped_empty"] = 1
-        return summary
-
-    predicates = extract_gap_a_predicates(source_text)
-    if predicates:
-        summary["with_gap_a_predicates"] = 1
-    elif skip_empty:
-        summary["skipped_empty"] = 1
-        return summary
-
-    upsert_processed_card(
-        conn,
-        card_id=str(row.get("card_id") or ""),
-        card_name=str(row.get("name") or ""),
-        source_text=source_text,
-        predicates=predicates,
-        source_card_id=str(row.get("card_id") or ""),
-    )
-    summary["written"] = 1
-    return summary
+def invalidate(conn, card_id):
+    """Archive pre-008 Gap A payloads too. Never overwrite another rules owner's payload."""
+    cur = conn.cursor()
+    cur.execute('''SELECT * FROM processed_cards WHERE card_id=%s FOR UPDATE''', (card_id,))
+    old = cur.fetchone()
+    if old and old['extractor_version'] not in (SCOPE, EXTRACTOR_VERSION):
+        return False
+    if old:
+        cur.execute('''INSERT INTO card_logic_versions(card_id,source_hash,extractor_version,scope,status,
+            original_text,predicates,diagnostics) VALUES(%s,%s,%s,%s,'matched',%s,%s,%s)
+            ON CONFLICT DO NOTHING''', (card_id, old['source_text_hash'] or source_text_hash(old['original_text']),
+            old['extractor_version'], SCOPE, old['original_text'] or '', _psycopg_json(old['predicates']),
+            _psycopg_json(old['validation_errors'])))
+        cur.execute('DELETE FROM processed_cards WHERE card_id=%s', (card_id,))
+    cur.execute('''UPDATE card_logic_versions SET superseded_at=CURRENT_TIMESTAMP,status='stale'
+        WHERE card_id=%s AND scope=%s AND superseded_at IS NULL''', (card_id, SCOPE))
+    cur.execute('UPDATE logical_cards SET processed_card_id=NULL WHERE processed_card_id=%s', (card_id,))
+    return True
 
 
-def fetch_jp_card_sources(conn: Any, *, limit: int | None = None, offset: int = 0) -> list[dict[str, Any]]:
-    """Read JP card source rows. SELECT-only."""
+def upsert_gap_a_for_jp_card(conn, row, *, skip_empty=True):
+    """008 is mandatory. An empty result is a version, not permission to serve the previous one."""
+    from services.card_identity import _db
+    key = row['card_id']
+    text, status, predicates, errors = _extract(row)
+    sha = source_text_hash(text)
+    cur = conn.cursor()
+    current = _db.one(conn, '''SELECT * FROM card_logic_versions WHERE card_id=%s AND scope=%s
+        AND superseded_at IS NULL FOR UPDATE''', key, SCOPE)
+    same = current and (current['source_hash'], current['extractor_version'], current['status'],
+                         current['diagnostics']) == (sha, EXTRACTOR_VERSION, status, errors)
+    if not same:
+        invalidate(conn, key)
+        cur.execute('''UPDATE card_logic_versions SET superseded_at=CURRENT_TIMESTAMP WHERE card_id=%s
+            AND scope=%s AND superseded_at IS NULL''', (key, SCOPE))
+        cur.execute('''INSERT INTO card_logic_versions(card_id,source_hash,extractor_version,scope,status,
+            original_text,predicates,diagnostics) VALUES(%s,%s,%s,%s,%s,%s,%s,%s)''',
+            (key, sha, EXTRACTOR_VERSION, SCOPE, status, text, _psycopg_json(predicates), _psycopg_json(errors)))
+    written = 0
+    if status == 'matched':
+        cur.execute('''INSERT INTO processed_cards(card_id,card_name,original_text,logic_json,status,
+            predicates,confidence,extractor_version,source_language,source_card_id,source_text_hash,
+            validation_errors,last_verified_at) VALUES (%s,%s,%s,%s,'matched',%s,1,%s,'jp',%s,%s,%s,CURRENT_TIMESTAMP)
+            ON CONFLICT(card_id) DO NOTHING RETURNING card_id''', (key, row.get('name'), text,
+            json.dumps(logic_json_payload(predicates)), _psycopg_json(predicates), EXTRACTOR_VERSION, key, sha,
+            _psycopg_json(errors)))
+        written = int(bool(cur.fetchone()))
+    linked = _db.one(conn, 'SELECT card_id FROM processed_cards WHERE card_id=%s', key)
+    return dict(schema_ready=True, scanned=1, status=status, scope=SCOPE, source_hash=sha,
+                extractor_version=EXTRACTOR_VERSION, with_gap_a_predicates=int(bool(predicates)),
+                written=written, skipped_empty=int(status == 'valid_empty'), diagnostics=errors,
+                processed_card_id=key if linked else None)
 
-    cursor = conn.cursor(cursor_factory=_real_dict_cursor())
-    sql = """
-        SELECT card_id, name, description, skills_json
-        FROM jp_cards
-        WHERE COALESCE(description, '') <> ''
-           OR (
-                jsonb_typeof(skills_json) = 'array'
-                AND jsonb_array_length(skills_json) > 0
-           )
-        ORDER BY card_id
-        OFFSET %s
-    """
-    params: list[Any] = [offset]
-    if limit is not None:
-        sql += " LIMIT %s"
-        params.append(limit)
-    cursor.execute(sql, params)
-    return [dict(row) for row in cursor.fetchall()]
+
+def fetch_jp_card_sources(conn, *, limit=None, offset=0):
+    cur = conn.cursor(cursor_factory=_real_dict_cursor())
+    cur.execute("""SELECT * FROM jp_cards WHERE source_system='official_jp'
+                   ORDER BY card_id LIMIT %s OFFSET %s""", (limit, offset))
+    return list(cur.fetchall())
 
 
-def backfill_gap_a_threshold_only(
-    conn: Any,
-    *,
-    limit: int | None = None,
-    offset: int = 0,
-    dry_run: bool = True,
-    skip_empty: bool = True,
-) -> dict[str, int | bool | str]:
-    """Extract Gap A predicates from jp_cards and optionally upsert them.
-
-    ``dry_run=True`` performs only SELECT + local extraction. Set ``dry_run`` to
-    false only from server/admin runtime after the migration has been applied.
-    """
-
+def backfill_gap_a_threshold_only(conn, *, limit=None, offset=0, dry_run=True, skip_empty=True):
+    from services.crawler.jp_crawler import sync_official
+    from services.card_identity import _db
     rows = fetch_jp_card_sources(conn, limit=limit, offset=offset)
-    predicate_cache: dict[str, list[Predicate]] = {}
-    summary = {
-        "dry_run": dry_run,
-        "extractor_version": EXTRACTOR_VERSION,
-        "scanned": 0,
-        "with_gap_a_predicates": 0,
-        "skipped_empty": 0,
-        "written": 0,
-    }
-
+    summary = dict(dry_run=dry_run, extractor_version=EXTRACTOR_VERSION, scanned=len(rows),
+                   with_gap_a_predicates=0, skipped_empty=0, written=0, failed_ids=[])
     for row in rows:
-        summary["scanned"] += 1
-        source_text = build_jp_source_text(row)
-        if not source_text:
-            summary["skipped_empty"] += 1
-            continue
-
-        text_hash = source_text_hash(source_text)
-        if text_hash not in predicate_cache:
-            predicate_cache[text_hash] = extract_gap_a_predicates(source_text)
-        predicates = predicate_cache[text_hash]
-
-        if predicates:
-            summary["with_gap_a_predicates"] += 1
-        elif skip_empty:
-            summary["skipped_empty"] += 1
-            continue
-
         if dry_run:
-            continue
-
-        upsert_processed_card(
-            conn,
-            card_id=row["card_id"],
-            card_name=row.get("name") or "",
-            source_text=source_text,
-            predicates=predicates,
-            source_card_id=row["card_id"],
-        )
-        summary["written"] += 1
-
+            _, status, predicates, _ = _extract(row)
+            summary['with_gap_a_predicates'] += bool(predicates)
+            summary['skipped_empty'] += status == 'valid_empty'
+            if status == 'parse_failed':
+                summary['failed_ids'].append(row['card_id'])
+        else:
+            # Never publish an old OFFSET snapshot over a concurrent official write.
+            fresh = _db.one(conn, "SELECT * FROM jp_cards WHERE card_id=%s AND source_system='official_jp' FOR UPDATE",
+                            row['card_id'])
+            if not fresh or not sync_official(conn, fresh, summary=summary):
+                summary['failed_ids'].append(row['card_id'])
+    summary['success'] = not summary['failed_ids']
     return summary

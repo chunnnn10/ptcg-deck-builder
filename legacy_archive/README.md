@@ -4,12 +4,14 @@ This directory holds verified zero-reference legacy scripts, SQLite-era utilitie
 
 Every archived file preserves its original relative path under `legacy_archive/<original-path>` so historical logic remains inspectable without cluttering active code paths or production Docker builds (`Dockerfile.prod` only copies `backend/` and `frontend/`).
 
-## Archived Files (16)
+## Archived Files (18)
 
 All files below were verified to have **zero** runtime, CI, or Docker references across `backend/`, `frontend/`, `Dockerfile*`, `docker-compose*.yml`, and `.github/workflows/deploy.yml`.
 
 | Original Path | Category | Reason Archived |
 |---|---|---|
+| `backend/services/crawler/update_pokemon.py` | Wave 4.2 SQLite | Unreferenced HK scan; obsolete database path and unbounded queue. Do not execute. |
+| `backend/services/crawler/update_japanese_name.py` | Wave 4.2 SQLite | Unreferenced name-only PTCGSP writer. Use the printing-checked PostgreSQL supplement instead. |
 | `backend/services/crawler/crawler_app.py.bak` | Legacy SQLite crawler backup | Superseded by PostgreSQL `backend/services/crawler/crawler.py`; `.bak` leftover also risked being bundled into `Dockerfile.prod`. |
 | `tools/add_gold_energy.py` | Legacy SQLite script | Hardcoded `sqlite3` writer targeting retired `data/pokemon_card_database.db`. |
 | `tools/api_manager.py` | Legacy SQLite AI tool | Old AI Logic Factory client targeting `sqlite3` `data/ptcg_ai_tool.db` (`go-model.com` / `openrouter.ai`); replaced by `backend/services/ai_assistant/client.py`. |
@@ -42,7 +44,5 @@ The following 3 reference files contain valuable parsing logic under active revi
   - `參考資料/HK/擴充包彈窗完整HTML路徑.html` — Offline expansion modal HTML reference used as fallback in `backend/services/crawler/crawler.py`.
   - `參考資料/` HTML snapshots — Static HTML parser reference captures (non-executable).
 - **Deferred `backend/` legacy `.py` files (outside Phase 1B file ownership boundary)**:
-  - `backend/services/crawler/update_japanese_name.py`
-  - `backend/services/crawler/update_pokemon.py`
   - `backend/services/deck_importer/deck_importer.py`
   (Left untouched during Phase 1B to avoid colliding with parallel backend refactoring; can be archived once backend cleanup completes.)

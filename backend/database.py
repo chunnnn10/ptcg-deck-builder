@@ -151,7 +151,7 @@ def get_card_logic_batch(card_ids):
                  AND split_part(c.set_number, '/', 1) ~ '^[0-9]+$'
                  AND split_part(j.set_number, '/', 1) ~ '^[0-9]+$'
                  AND split_part(c.set_number, '/', 1)::int = split_part(j.set_number, '/', 1)::int
-                JOIN processed_cards pc ON pc.card_id = j.card_id
+                JOIN processed_cards pc ON pc.card_id = j.card_id AND j.source_system='official_jp'
                 WHERE c.card_id = ANY(%s)
             )
             SELECT matched_id, priority, {final_select}
@@ -533,12 +533,25 @@ def _verify(cursor, bundle):
     if {r['name']: r['checksum'] for r in cursor.fetchall()} != {k: v[0] for k, v in bundle.items()}:
         raise RuntimeError('Missing, modified or unknown migrations')
     for table, columns in {
+        'crawler_sources': 'source,checked_at,changed_at,last_complete_at,content_hash,entries',
+        'crawler_manifests': 'source,set_code,expected_count,ids,gaps,content_hash,state,next_page,retry_at',
+        'crawler_pages': 'source,set_code,page,ids,content_hash,checked_at',
+        'crawler_items': 'source,set_code,item_id,content_hash,checked_at',
+        'crawler_retries': 'source,scope,item_id,error,attempts',
+        'cards': 'image_url,image_status,artist',
+        'identity_outbox': 'stage,entity_id,input_version,payload,done_at',
+        'card_promotions': 'temp_id,official_id,before_state,after_state,evidence,reversed_at',
+        'card_redirects': 'source_id,target_id,reason',
+        'user_workspace': 'promotion_revision',
+        'card_logic_versions': 'card_id,source_hash,extractor_version,scope,status,diagnostics,superseded_at',
+        'mapping_decisions': 'source,external_key,target_id,priority,version,status',
+        'mapping_scan': 'variant_id,state,checked_at,retry_at',
         'rate_limit_events': 'action,ip,ts',
         'anon_quota': 'ip,day,count',
         'processed_cards': 'predicates,source_text_hash,extractor_version',
         'expansion_sets': 'set_code,set_name,series,sort_order,last_updated,checked_at',
         'jp_expansion_sets': 'set_code,set_name,series,sort_order,last_updated,pg_id,card_set_code',
-        'jp_cards': 'source_system,set_total',
+        'jp_cards': 'source_system,set_total,image_url,image_status,artist',
         'logical_cards': ('logical_card_key,card_supertype,card_subtype,canonical_jp_name,canonical_tw_name,'
                           'canonical_en_name,hp,element_type,stage,regulation_marks,rules_fingerprint,'
                           'processed_card_id,metadata_json,created_at,updated_at'),
@@ -561,10 +574,10 @@ def _verify(cursor, bundle):
         'update_host_limits': 'host,next_at,permits',
         'auto_update_runs': 'id,run_id,attempt,service,kind,success,message,started_at,finished_at,stats_json,failure_count',
         'imported_decks': 'card_list,updated_at',
-        'limitless_deck_cards': 'deck_id,mode,language',
+        'limitless_deck_cards': 'deck_id,mode,language,binding_source',
     }.items():
         cursor.execute(f'SELECT {columns} FROM {table} LIMIT 0')
-    for index in ('uq_update_job_slot','uq_update_job_idempotency','uq_deck_search_index_deck_card',
+    for index in ('uq_current_logic','uq_card_promotion','idx_identity_pending','uq_update_job_slot','uq_update_job_idempotency','uq_deck_search_index_deck_card',
                   'idx_update_job_active','idx_id_mapping_confidence','idx_jp_expansion_sets_card_set_code'):
         cursor.execute('SELECT 1 FROM pg_index WHERE indexrelid=%s::regclass AND indisvalid', (index,))
         if not cursor.fetchone():

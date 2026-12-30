@@ -15,12 +15,13 @@ import sys
 import os
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '../..'))
 from services import update_http, update_jobs as jobs
-from services.deck_importer.card_resolver import upsert_mapping
-import database
+from services.deck_importer.card_resolver import upsert_mapping, _find_by_set_number
+from services.crawler import ledger
 
 # ── ptcgtw API ──
 PTCGTW_CARD_API = "https://ptcgtw.shop/index_function/api/mysqli_api_2.php"
 API_PARAMS_TEMPLATE = "?type=%E5%96%AE%E5%8D%A1%E8%B3%87%E6%96%99&lan=0&format=json&variant_id="
+BATCH_DELAY = .3
 REQUEST_TIMEOUT = 15  # seconds
 
 # ── 掃描範圍 ──
@@ -37,6 +38,7 @@ class MappingState:
         self.matched = 0
         self.unmatched = 0
         self.errors = 0
+        self.failed_ids = []
         self.message = "就緒"
         self.start_time = None
         self._lock = threading.Lock()
@@ -75,8 +77,9 @@ class MappingState:
             self.unmatched += 1
             self.processed += 1
 
-    def increment_errors(self):
+    def increment_errors(self, vid):
         with self._lock:
+            self.failed_ids.append(vid)
             self.errors += 1
             self.processed += 1
 
@@ -98,6 +101,7 @@ class MappingState:
                 "matched": self.matched,
                 "unmatched": self.unmatched,
                 "errors": self.errors,
+                "failed_ids": self.failed_ids[:],
                 "message": self.message,
                 "elapsed": elapsed,
                 "progress": round(self.processed / self.total * 100, 1) if self.total > 0 else 0
@@ -112,63 +116,66 @@ mapping_state = MappingState()
 def fetch_ptcgtw_card(variant_id, session):
     """查詢單張 ptcgtw 卡牌資料"""
     url = f"{PTCGTW_CARD_API}{API_PARAMS_TEMPLATE}{variant_id}"
-    try:
-        resp = update_http.request(url, session=session, timeout=REQUEST_TIMEOUT)
-        if resp.status_code == 200:
-            data = resp.json()
-            if data.get("success") and data.get("data"):
-                card = data["data"]
-                return {
-                    "variant_id": card.get("variant_id"),
-                    "set_name": (card.get("set_name") or "").strip(),
-                    "set_no": (card.get("set_no") or "").strip(),
-                    "name_tw": (card.get("name_tw") or "").strip(),
-                    "rarity": (card.get("rarity") or "").strip(),
-                }
+    resp = update_http.request(url, session=session, timeout=REQUEST_TIMEOUT, attempts=3)
+    if resp.status_code == 404:
         return None
-    except Exception:
+    resp.raise_for_status()
+    payload = resp.json()
+    if not isinstance(payload, dict) or payload.get('success') is not True:
+        raise ValueError('Unconfirmed mapping response')
+    card = payload.get('data')
+    if not card:
         return None
+    if not isinstance(card, dict) or int(card.get('variant_id', variant_id)) != variant_id:
+        raise ValueError('Wrong mapping response')
+    return card
 
 
-# ── 本地匹配 ──
 def match_local_card(cursor, set_name, set_no):
-    """用 set_code + set_number 在本地 cards 表中查詢"""
-    if not set_name or not set_no:
-        return None
-    cursor.execute(
-        "SELECT card_id FROM cards WHERE set_code = %s AND set_number = %s LIMIT 1",
-        (set_name, set_no)
-    )
-    row = cursor.fetchone()
-    return row["card_id"] if row else None
+    match = _find_by_set_number(cursor, set_name, set_no)
+    return match['card_id'] if match else None
+
+
+def _checkpoint(cur, vid, state, seconds, error=None):
+    cur.execute("""INSERT INTO mapping_scan(variant_id,state,retry_at,error)
+        VALUES(%s,%s,CURRENT_TIMESTAMP+interval '1 second'*%s,%s) ON CONFLICT(variant_id) DO UPDATE SET
+        state=excluded.state,retry_at=excluded.retry_at,error=excluded.error,checked_at=CURRENT_TIMESTAMP""",
+        (vid,state,seconds,error))
 
 
 def scan_id_range(start_id, end_id, worker_id, state):
+    with ledger.connection() as conn:
+        cur = conn.cursor()
+        cur.execute("""SELECT variant_id FROM mapping_scan WHERE variant_id BETWEEN %s AND %s
+            AND retry_at>CURRENT_TIMESTAMP""", (start_id, end_id))
+        skip = {r['variant_id'] for r in cur.fetchall()}
     session = requests.Session()
     try:
         for vid in range(start_id, end_id + 1):
-            jobs.checkpoint()
-            card = fetch_ptcgtw_card(vid, session)
-            if not card:
-                state.increment_unmatched()
+            if vid in skip:
                 continue
-            conn = database.get_db_connection()
-            if not conn:
-                raise RuntimeError('Mapping DB unavailable')
+            jobs.checkpoint()
             try:
-                cursor = conn.cursor()
-                local_id = match_local_card(cursor, card['set_name'], card['set_no'])
+                card = fetch_ptcgtw_card(vid, session)
+                with ledger.connection(write=True) as conn:
+                    cur = conn.cursor()
+                    local_id = card and match_local_card(cur, card.get('set_code') or card.get('set_name'), card.get('set_no'))
+                    if local_id:
+                        local_id = upsert_mapping(cur, vid, local_id, 'HIGH', 100, 'ptcgtw', card)
+                    status = 'matched' if local_id else 'unmatched' if card else 'no_data'
+                    _checkpoint(cur, vid, status, 30*86400 if local_id else 86400)
+                    cur.execute("DELETE FROM crawler_retries WHERE source='mapping' AND item_id=%s", (str(vid),))
                 if local_id:
-                    upsert_mapping(cursor, vid, local_id, 'HIGH', 100, 'ptcgtw', card)
-                    conn.commit()
                     state.increment_matched()
                 else:
                     state.increment_unmatched()
-            except Exception:
-                conn.rollback()
-                state.increment_errors()
-            finally:
-                conn.close()
+            except Exception as exc:
+                state.increment_errors(vid)
+                with ledger.connection(write=True) as conn:
+                    _checkpoint(conn.cursor(), vid, 'failed', 300, str(exc)[:500])
+                    ledger.retry(conn.cursor(), 'mapping', 'ptcgtw', vid, exc)
+            time.sleep(BATCH_DELAY)
+        return len(skip)
     finally:
         session.close()
 
@@ -183,11 +190,11 @@ def mapping_stage(worker_count):
         with ThreadPoolExecutor(max_workers=worker_count) as pool:
             futures = [jobs.submit(pool, scan_id_range, MIN_VARIANT_ID + i * total // worker_count,
                        MIN_VARIANT_ID + (i+1) * total // worker_count - 1, i+1, state) for i in range(worker_count)]
-            for future in as_completed(futures):
-                future.result()
+            skipped = sum(future.result() for future in as_completed(futures))
+            state.processed += skipped
     finally:
         state.finish()
-    return jobs.result(updated=state.matched, failed=state.errors, quarantined=state.unmatched,
+    return jobs.result(updated=state.matched, failed=state.errors, unchanged=skipped, quarantined=state.unmatched,
                        planned=total, message=state.message, report=state.to_dict())
 
 

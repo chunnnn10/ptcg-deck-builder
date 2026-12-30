@@ -214,7 +214,7 @@ def _matching_tournament_ids_for_card_query(cursor, like: str, limit: int = 5000
         SELECT DISTINCT d.tournament_id
         FROM limitless_decks d
         JOIN limitless_deck_cards c ON c.deck_id = d.deck_id
-        LEFT JOIN cards tw ON tw.card_id = c.local_tw_card_id
+        LEFT JOIN cards tw ON tw.card_id = c.local_tw_card_id AND tw.replaced_by IS NULL AND COALESCE(tw.source,'official')<>'replaced'
         WHERE d.tournament_id IS NOT NULL
           AND (
             c.card_name ILIKE %s OR c.set_code ILIKE %s
@@ -537,7 +537,7 @@ def _lookup_tw_names(cursor, tw_names, card_type):
         f"""
         SELECT *
         FROM cards
-        WHERE name = ANY(%s)
+        WHERE COALESCE(source,'official')='official' AND replaced_by IS NULL AND name = ANY(%s)
           {extra}
         ORDER BY
             {_TW_CARD_ORDER_SQL}
@@ -549,6 +549,10 @@ def _lookup_tw_names(cursor, tw_names, card_type):
 
 
 def find_local_jp_card(cursor, set_code: str | None, set_number: str | None, card_name: str | None = None) -> str | None:
+    import sqlite3
+    priority = "CASE WHEN source_system='official_jp' THEN 0 ELSE 1 END,"
+    if isinstance(cursor.connection, sqlite3.Connection) and 'source_system' not in _db.columns(cursor.connection, 'jp_cards'):
+        priority = ''
     candidates = set_number_candidates(set_number)
     if set_code and candidates:
         placeholders = ",".join(["%s"] * len(candidates))
@@ -560,7 +564,7 @@ def find_local_jp_card(cursor, set_code: str | None, set_number: str | None, car
                 set_number IN ({placeholders})
                 OR split_part(set_number, '/', 1) IN ({placeholders})
               )
-            ORDER BY card_id DESC
+            ORDER BY {priority} card_id DESC
             LIMIT 1
             """,
             [set_code] + candidates + candidates,
@@ -571,10 +575,10 @@ def find_local_jp_card(cursor, set_code: str | None, set_number: str | None, car
     name = str(card_name or "").strip()
     if name:
         cursor.execute(
-            """
+            f"""
             SELECT card_id FROM jp_cards
             WHERE name = %s
-            ORDER BY
+            ORDER BY {priority}
                 CASE WHEN COALESCE(image_file, '') <> '' THEN 0 ELSE 1 END,
                 card_id DESC
             LIMIT 1
@@ -608,7 +612,7 @@ def find_local_tw_card_row(cursor, set_code: str | None, set_number: str | None)
         f"""
         SELECT *
         FROM cards
-        WHERE LOWER(set_code) = LOWER(%s)
+        WHERE COALESCE(source,'official')='official' AND replaced_by IS NULL AND LOWER(set_code) = LOWER(%s)
           AND (
             set_number IN ({placeholders})
             OR split_part(set_number, '/', 1) IN ({placeholders})
@@ -653,7 +657,7 @@ def find_local_tw_card_row_by_name(cursor, card_name: str | None, section: str |
             f"""
             SELECT *
             FROM cards
-            WHERE card_type = 'Energy'
+            WHERE COALESCE(source,'official')='official' AND replaced_by IS NULL AND card_type = 'Energy'
               AND (
                     name = %s
                  OR name LIKE %s
@@ -677,7 +681,7 @@ def find_local_tw_card_row_by_name(cursor, card_name: str | None, section: str |
         f"""
         SELECT *
         FROM cards
-        WHERE (japanese_name = ANY(%s) OR name = ANY(%s))
+        WHERE COALESCE(source,'official')='official' AND replaced_by IS NULL AND (japanese_name = ANY(%s) OR name = ANY(%s))
           {type_filter}
         ORDER BY
             {_TW_CARD_ORDER_SQL}
@@ -714,7 +718,7 @@ def find_local_tw_card_row_by_name(cursor, card_name: str | None, section: str |
             f"""
             SELECT *
             FROM cards
-            WHERE name = ANY(%s)
+            WHERE COALESCE(source,'official')='official' AND replaced_by IS NULL AND name = ANY(%s)
               {extra}
             ORDER BY
                 {_TW_CARD_ORDER_SQL}
@@ -751,21 +755,41 @@ def _hub_tw_row(cursor, card: dict) -> dict | None:
     return try_hub(getattr(cursor, 'connection', None), lookup)
 
 
+def _review(cursor, card):
+    from services.card_locale_bindings import source_key, get_binding
+    if card.get('binding_source', 'limitless') != 'limitless':
+        return None
+    key = source_key(card.get('language'), card.get('set_code') or card.get('jp_set_code'),
+                     card.get('set_number') or card.get('jp_set_number'))
+    return get_binding(cursor, key) if key else None
+
+
+def rejected(cursor, card):
+    return (_review(cursor, card) or {}).get('status') == 'rejected'
+
+
 def resolve_local_tw_card_row(cursor, card: dict | None, use_tcgdex: bool = True) -> dict | None:
-    """local_tw_card_id → Hub → set/number → 按名 →（use_tcgdex 時）tcgdex 名稱搜尋。"""
+    """Reviewed decisions supersede both the old denormalised ID and automatic matches."""
     card = card or {}
-    tw_id = card.get("local_tw_card_id") or card.get("tw_card_id")
-    if tw_id:
-        cursor.execute("SELECT * FROM cards WHERE card_id = %s", (tw_id,))
-        row = cursor.fetchone()
-        if row:
-            return row
+    decision = _review(cursor, card) or {}
+    if decision.get('status') == 'rejected':
+        return None
+    if decision.get('status') == 'approved':
+        return _db.one(cursor.connection, """SELECT * FROM cards WHERE card_id=%s AND replaced_by IS NULL
+                       AND COALESCE(source,'official')='official'""", decision['tw_card_id'])
     row = _hub_tw_row(cursor, card)
     if row:
         return row
-    row = find_local_tw_card_row(cursor, card.get("set_code") or card.get("jp_set_code"), card.get("set_number") or card.get("jp_set_number"))
+    row = find_local_tw_card_row(cursor, card.get('set_code') or card.get('jp_set_code'),
+                                 card.get('set_number') or card.get('jp_set_number'))
     if row:
         return row
+    tw_id = card.get('local_tw_card_id') or card.get('tw_card_id')
+    if tw_id:
+        cursor.execute("SELECT * FROM cards WHERE card_id=%s AND replaced_by IS NULL AND COALESCE(source,'official')<>'replaced'", (tw_id,))
+        row = cursor.fetchone()
+        if row:
+            return row
     return find_local_tw_card_row_by_name(
         cursor,
         card.get("card_name") or card.get("jp_card_name") or card.get("jp_name"),
@@ -777,7 +801,7 @@ def resolve_local_tw_card_row(cursor, card: dict | None, use_tcgdex: bool = True
 def persist_local_tw_binding(cursor, card: dict | None, tw_card_id: str | None) -> None:
     card = card or {}
     row_id = card.get("id")
-    if not row_id or not tw_card_id:
+    if not row_id or not tw_card_id or rejected(cursor, card):
         return
     if card.get("local_tw_card_id") == tw_card_id:
         return
@@ -802,7 +826,7 @@ def find_local_tw_candidates(cursor, set_code: str | None, set_number: str | Non
             f"""
             SELECT card_id, name, image_file, set_code, set_number
             FROM cards
-            WHERE LOWER(set_code) = LOWER(%s)
+            WHERE COALESCE(source,'official')='official' AND replaced_by IS NULL AND LOWER(set_code) = LOWER(%s)
               AND (
                 set_number IN ({placeholders})
                 OR split_part(set_number, '/', 1) IN ({placeholders})
@@ -850,6 +874,8 @@ def prefetch_tcgdex(cards, *, by_id=False):
 
 
 def prefetched_match(cursor, card):
+    if rejected(cursor, card):
+        return None
     return _lookup_tw_names(cursor, card.get('_tw_names'),
                             _preferred_card_type(card.get('section'), card.get('card_name') or ''))
 
@@ -895,7 +921,7 @@ def save_decklist(cursor, deck_id: str, parsed: dict) -> None:
         local_tw_card_id = find_local_tw_card(
             cursor, card.get("set_code"), card.get("set_number"), card.get("card_name"), card.get("section"),
             language=language, use_tcgdex=False,
-        ) or (prefetched_match(cursor, card) or {}).get('card_id')
+        ) or (prefetched_match(cursor, dict(card, language=language)) or {}).get('card_id')
         cursor.execute(
             """
             INSERT INTO limitless_deck_cards (
@@ -1210,7 +1236,7 @@ def list_tournament_decks(tournament_id: str, q: str = "") -> dict:
                             """
                             SELECT DISTINCT c.deck_id
                             FROM limitless_deck_cards c
-                            LEFT JOIN cards tw ON tw.card_id = c.local_tw_card_id
+                            LEFT JOIN cards tw ON tw.card_id = c.local_tw_card_id AND tw.replaced_by IS NULL AND COALESCE(tw.source,'official')<>'replaced'
                             WHERE c.deck_id = ANY(%s::text[])
                               AND (
                                 c.card_name ILIKE %s OR c.set_code ILIKE %s
@@ -1268,7 +1294,7 @@ def list_decks(q: str = "", page: int = 1, sort: str = "date", region: str = "",
                     OR t.title ILIKE %s OR d.tags::text ILIKE %s
                     OR EXISTS (
                         SELECT 1 FROM limitless_deck_cards c
-                        LEFT JOIN cards tw ON tw.card_id = c.local_tw_card_id
+                        LEFT JOIN cards tw ON tw.card_id = c.local_tw_card_id AND tw.replaced_by IS NULL AND COALESCE(tw.source,'official')<>'replaced'
                         WHERE c.deck_id = d.deck_id
                           AND (
                             c.card_name ILIKE %s OR c.set_code ILIKE %s
@@ -1346,8 +1372,6 @@ def _tw_card_from_limitless_card(cursor, card: dict, use_tcgdex: bool = True) ->
     row = resolve_local_tw_card_row(cursor, card, use_tcgdex=False)
     if not row and use_tcgdex:
         row = prefetched_match(cursor, card)
-    if row:
-        persist_local_tw_binding(cursor, card, row.get("card_id"))
     candidates = find_local_tw_candidates(
         cursor,
         card.get("set_code") or card.get("jp_set_code"),
@@ -1564,6 +1588,8 @@ def _find_tw_by_tcgdex(jp_card: dict) -> dict | None:
 
 def _tw_import_card(cursor, joined_row: dict, use_tcgdex: bool = True) -> dict | None:
     """匯入用嘅對卡：joined query 已對到就直接用，缺先走完整匹配鏈 + tcgdex fallback。"""
+    if rejected(cursor, joined_row):
+        return None
     if joined_row.get("tw_card_id"):
         # LEFT JOIN 已帶齊 cards 欄位，唔使再逐張 SELECT
         return _tw_card_from_joined_row(joined_row, include_debug=True)
@@ -1606,7 +1632,7 @@ def import_deck(deck_id: str, language: str = "tw", mode: str = "normal", *, use
                        tw.set_number AS tw_set_number,
                        tw.skills_json AS tw_skills_json
                 FROM limitless_deck_cards c
-                LEFT JOIN cards tw ON tw.card_id = c.local_tw_card_id
+                LEFT JOIN cards tw ON tw.card_id = c.local_tw_card_id AND tw.replaced_by IS NULL AND COALESCE(tw.source,'official')<>'replaced'
                 WHERE c.deck_id = %s AND c.language = 'jp' AND c.mode = %s
                 ORDER BY c.line_order
                 """,
@@ -1626,7 +1652,7 @@ def import_deck(deck_id: str, language: str = "tw", mode: str = "normal", *, use
             seen_logic_ids = set()
             for row in joined_rows:
                 tw_card = _tw_import_card(cursor, row, use_tcgdex=use_tcgdex)
-                if use_tcgdex and not (tw_card and tw_card.get("card_id")):
+                if use_tcgdex and not (tw_card and tw_card.get("card_id")) and not rejected(cursor, row):
                     tw_card = row.get('_tw_remote')
                     # tcgdex 對到而 cards 表真係有呢張卡，先寫入綁定；
                     # 純 tcgdex payload（cards 表冇）唔寫，避免 JOIN 唔到的死綁定
@@ -1799,7 +1825,7 @@ def get_deck_cards(deck_id: str, language: str = "tw", mode: str = "normal", inc
                    tw.skills_json AS tw_skills_json
             FROM limitless_deck_cards c
             LEFT JOIN jp_cards jp ON jp.card_id = c.local_jp_card_id
-            LEFT JOIN cards tw ON tw.card_id = c.local_tw_card_id
+            LEFT JOIN cards tw ON tw.card_id = c.local_tw_card_id AND tw.replaced_by IS NULL AND COALESCE(tw.source,'official')<>'replaced'
             WHERE c.deck_id = %s AND c.language = %s AND c.mode = %s
             ORDER BY c.line_order
             """,
@@ -1825,7 +1851,9 @@ def get_deck_cards(deck_id: str, language: str = "tw", mode: str = "normal", inc
                     tw_card = _tw_detail_card(cursor, card, use_tcgdex=use_tcgdex)
                 else:
                     # The slim view bypasses the detail resolver. Keep it read-only and offline.
-                    if not card.get('tw_card_id'):
+                    if rejected(cursor, card):
+                        card['tw_card_id'] = card['local_tw_card_id'] = None
+                    elif not card.get('tw_card_id'):
                         local = _hub_tw_row(cursor, card)
                         if local:
                             card.update({'tw_' + key: local.get(key) for key in (
@@ -1875,7 +1903,7 @@ def get_deck_detail(deck_id: str, *, use_tcgdex: bool = True) -> dict:
                    tw.image_file AS tw_image_file
             FROM limitless_deck_cards c
             LEFT JOIN jp_cards jp ON jp.card_id = c.local_jp_card_id
-            LEFT JOIN cards tw ON tw.card_id = c.local_tw_card_id
+            LEFT JOIN cards tw ON tw.card_id = c.local_tw_card_id AND tw.replaced_by IS NULL AND COALESCE(tw.source,'official')<>'replaced'
             WHERE c.deck_id = %s
             ORDER BY c.language, c.mode, c.line_order
             """,
@@ -1905,8 +1933,6 @@ def get_deck_detail(deck_id: str, *, use_tcgdex: bool = True) -> dict:
         for jp_card in jp_rows:
             cards["tw"][jp_card["mode"]].append(_tw_detail_card(cursor, jp_card, use_tcgdex=use_tcgdex))
             jp_card.pop('_tw_names', None)
-        conn.commit()
-
         cursor.execute(
             """
             SELECT * FROM limitless_card_mapping

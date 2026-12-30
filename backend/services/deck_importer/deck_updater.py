@@ -22,6 +22,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), '../..'))
 import config
 import database
 from services.card_identity import _db
+from services.crawler import ledger
 from services.deck_importer.card_resolver import resolve_variant, normalized_id, prefetch_variants
 from services.deck_importer.search_index import write_search_index_rows
 from services import update_http, update_jobs as jobs
@@ -79,6 +80,7 @@ class UpdateState:
         self.message = "就緒"
         self.start_time = None
         self.failed_pages = []
+        self.failed_ids = []
         self._lock = threading.Lock()
 
     def reset(self, mode, total_pages, total_details=0):
@@ -98,6 +100,7 @@ class UpdateState:
             self.message = "啟動中..."
             self.start_time = time.time()
             self.failed_pages = []
+            self.failed_ids = []
 
     def update(self, **kwargs):
         with self._lock:
@@ -111,11 +114,10 @@ class UpdateState:
                 if hasattr(self, k):
                     setattr(self, k, getattr(self, k) + v)
 
-    def add_failed_page(self, page_label):
+    def add_failed_page(self, page_label, ids=()):
         with self._lock:
             self.failed_pages.append(page_label)
-            if len(self.failed_pages) > 100:
-                self.failed_pages = self.failed_pages[-100:]
+            self.failed_ids.extend(ids)
 
     def finish(self, message=None):
         with self._lock:
@@ -147,6 +149,7 @@ class UpdateState:
                 "details_done": self.details_done,
                 "details_failed": self.details_failed,
                 "failed_pages": list(self.failed_pages),
+                "failed_ids": list(self.failed_ids),
                 "message": self.message,
                 "elapsed": elapsed,
                 "progress": progress,
@@ -347,34 +350,50 @@ def crawl_list_page(source_path, page_num, code_collector=None, *, state=None):
     label = f'{source_path}#{page_num}'
     url = f'{BASE_URL}/{source_path}?path={source_path}&page={page_num}'
     decks = {}
-    conn = None
+    accepted, failed = {}, {}
     try:
         resp = _fetch_with_retry('GET', url)
         if resp is not None:
             decks = {d['code']: d for d in parse_deck_articles(resp.text) if d.get('code')}
         if not decks:
             raise ValueError(f'Empty or unavailable list: {label}')
-        conn = database.get_db_connection()
-        cursor = conn.cursor()
-        inserted = 0
-        for code in sorted(decks):
-            row = upsert_deck_from_list(cursor, decks[code], source_path.lower())
-            inserted += int(row['inserted'])
-        conn.commit()
+        with ledger.connection(write=True) as conn:
+            cur = conn.cursor()
+            cur.execute("""SELECT item_id,content_hash FROM crawler_items i JOIN imported_decks d ON d.deck_code=i.item_id
+                WHERE i.source='shop' AND i.set_code=%s AND item_id=ANY(%s)""", (label, list(decks)))
+            previous = {r['item_id']: r['content_hash'] for r in cur.fetchall()}
+            for code in sorted(decks):
+                try:
+                    with _db.savepoint(conn):
+                        if previous.get(code) == ledger.digest(decks[code]):
+                            inserted = False
+                        else:
+                            row = upsert_deck_from_list(cur, decks[code], source_path.lower())
+                            inserted = row['inserted']
+                        ledger.confirmed(cur, 'shop', label, code, decks[code])
+                    accepted[code] = inserted
+                except Exception as exc:
+                    ledger.retry(cur, 'shop', label, code, exc)
+                    failed[code] = str(exc)
+            if failed:
+                ledger.retry(cur, 'shop:page', source_path, page_num, ','.join(failed))
+            else:
+                cur.execute("DELETE FROM crawler_retries WHERE source='shop:page' AND scope=%s AND item_id=%s",
+                            (source_path, str(page_num)))
     except Exception as exc:
-        if conn:
-            conn.rollback()
-        state.add_failed_page(label)
-        state.increment(pages_done=1, decks_failed=len(decks) or 1)
+        accepted.clear()
+        failed = dict.fromkeys(decks, str(exc))
+        ledger.failures('shop', label, failed)
+        ledger.failures('shop:page', source_path, {page_num: exc})
         state.update(message=str(exc))
-        return len(decks), 0, len(decks) or 1
-    finally:
-        if conn:
-            conn.close()
+    if failed or not decks:
+        state.add_failed_page(label, failed)
     if code_collector is not None:
-        code_collector.extend(decks)
-    state.increment(pages_done=1, decks_found=len(decks), decks_new=inserted)
-    return len(decks), inserted, 0
+        code_collector.extend(accepted)
+    inserted = sum(accepted.values())
+    errors = len(failed) or int(not decks)
+    state.increment(pages_done=1, decks_found=len(accepted), decks_new=inserted, decks_failed=errors)
+    return len(decks), inserted, errors
 
 
 # ── 詳情 API（增量） ──
@@ -564,9 +583,7 @@ def _execute(pages, worker_count, state, explicit_codes=None):
             except Exception:
                 failed += 1
             else:
-                if errors or not found or found != len(futures[future]):
-                    failed += errors or 1
-                    continue
+                failed += errors or int(not found or found != len(futures[future]))
                 inserted += new
                 collector.update(futures[future])
     # The same deck may straddle moving page boundaries. Its list and its detail
@@ -674,7 +691,7 @@ def shop_stage(mode, worker_count, *, pages_per_source=None, pages_per_run=10, m
         stats = jobs.result(failed=1, message=str(exc))
     finally:
         state.finish(stats['message'] if stats else 'Interrupted')
-    return {**state.to_dict(), **stats, 'mode': mode, 'cursors': cursors}
+    return {**state.to_dict(), **stats, 'mode': mode, 'cursors': cursors if stats['success'] else {}}
 
 
 def start_shop(mode, worker_count=3, *, background=True, pages_per_source=None, pages_per_run=10,

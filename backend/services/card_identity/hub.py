@@ -183,6 +183,8 @@ class CardIdentityHub:
             name = text(card.get('name'))
             locale = 'en' if source == 'limitless_jp' else _LOCALES[region]
             external = make_jp_pivot_key(code, number) if source.startswith('limitless_') else raw
+            if source == 'admin_variant':
+                return {'logical_card_key': key, 'printing_id': pid}
             if external:
                 self.bind_alias(_SOURCES.get(source, source), external, key, pid, locale=locale,
                                 display_name=name, set_code=code, set_number=number)
@@ -220,11 +222,14 @@ class CardIdentityHub:
                                   ELSE COALESCE(NULLIF(logical_cards.canonical_jp_name,''),excluded.canonical_jp_name) END,
               canonical_tw_name=COALESCE(NULLIF(logical_cards.canonical_tw_name,''),excluded.canonical_tw_name),
               canonical_en_name=COALESCE(NULLIF(logical_cards.canonical_en_name,''),excluded.canonical_en_name),
-              processed_card_id=COALESCE(logical_cards.processed_card_id, excluded.processed_card_id),
+              processed_card_id=COALESCE(excluded.processed_card_id,logical_cards.processed_card_id),
               updated_at=CURRENT_TIMESTAMP''', key, kind, label, jp, tw, en, integer(card.get('hp')) or None,
                     types[0] if types else basic.element.title() if basic else '', label if kind == 'pokemon' else '',
                     fingerprint, card.get('processed_card_id'), json.dumps(decoded(card.get('metadata_json')) or {}),
                     source == 'official_jp')
+        if source == 'official_jp' and 'processed_card_id' in card and not card['processed_card_id']:
+            self._write('UPDATE logical_cards SET processed_card_id=NULL WHERE logical_card_key=%s AND processed_card_id=%s',
+                        key, text(card.get('card_id')))
         self._add_marks(key, marks(card))
 
     def _add_marks(self, key: str, observed: list[str]) -> None:
@@ -400,9 +405,11 @@ class CardIdentityHub:
         choose arbitrarily between two rule sets.
         """
         alias = self._alias(external_source, text(external_key)) if external_source and external_key is not None else None
+        if external_source == 'ptcgtw_variant' and alias and float(alias.get('confidence') or 0) < .95:
+            return None
         pivot = make_jp_pivot_key(jp_set_code, jp_set_number)
         review = bindings.source_key('jp', jp_set_code, jp_set_number)
-        if not alias and external_source in ('limitless_jp', 'limitless_en') and ':' in text(external_key):
+        if external_source in ('limitless_jp', 'limitless_en') and ':' in text(external_key):
             code, num = text(external_key).split(':', 1)
             if external_source == 'limitless_jp':
                 pivot = make_jp_pivot_key(code, num)
@@ -436,9 +443,9 @@ class CardIdentityHub:
         if pivot:
             # A partial backfill can make a shared name look unique. Prefer the
             # exact legacy JP number over a name-only hit for different rules.
-            legacy = next(legacy_at_pivot(self.conn, 'cards', *pivot.split(':', 1)), None)
-            if legacy:
-                return legacy
+            legacy = list(legacy_at_pivot(self.conn, 'cards', *pivot.split(':', 1)))
+            if len(legacy) == 1:
+                return legacy[0]
         if not key and (jp_name or en_name):
             key = self.resolve_to_logical(jp_name=jp_name, en_name=en_name)
             if key:
@@ -539,6 +546,6 @@ class CardIdentityHub:
             tw = self._tw(key, pid=pid)
             self._write('''UPDATE card_locale_bindings SET tw_card_id=%s, tw_name=%s, tw_set_code=%s,
                             tw_set_number=%s, logical_card_key=%s, printing_id=%s, updated_at=CURRENT_TIMESTAMP
-                            WHERE tw_card_id=%s OR (printing_id=%s AND COALESCE(tw_card_id,'')='')''',
+                            WHERE tw_card_id=%s OR (source_lang='prov' AND printing_id=%s AND COALESCE(tw_card_id,'')='')''',
                         official_card_id, tw['name'], tw['set_code'], tw['set_number'], key, pid, provisional_card_id, pid)
         return True

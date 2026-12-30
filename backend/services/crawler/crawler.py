@@ -13,7 +13,10 @@ from urllib.parse import urljoin, urlparse, parse_qs, urlencode, urlunparse
 import config
 import database
 from services.card_identity import _db
-from services.card_identity.hooks import try_hub
+import sqlite3
+from services.card_identity import CardIdentityHub, hooks
+from services.card_identity.keys import make_jp_pivot_key
+from services.crawler import ledger, images
 from services.regulation import standard_marks as _standard_marks
 
 # ==========================================
@@ -177,25 +180,11 @@ def determine_card_type(sub_type_text, hp):
 
 def download_image(url, filename):
     try:
-        if not url: return ""
-        if not url.startswith("http"): url = urljoin(config.BASE_URL, url)
-        if not os.path.exists(config.IMAGE_FOLDER): os.makedirs(config.IMAGE_FOLDER)
-        
-        # 檢查檔案是否已存在，若存在且大小正常則跳過
-        file_path = os.path.join(config.IMAGE_FOLDER, filename)
-        if os.path.exists(file_path) and os.path.getsize(file_path) > 1000:
-            return filename
-
-        response = update_http.request(url, headers=config.HEADERS, stream=True, timeout=15)
-        if response.status_code == 200:
-            file_path = os.path.join(config.IMAGE_FOLDER, filename)
-            with open(file_path, 'wb') as f:
-                for chunk in response.iter_content(1024):
-                    f.write(chunk)
-            return filename
-    except Exception as e:
-        log_update(f"圖片下載錯誤 {filename}: {e}")
-    return ""
+        images.download(url, os.path.join(config.IMAGE_FOLDER, filename), config.HEADERS, _crawler_allowed_hosts())
+        return filename
+    except Exception as exc:
+        log_update(f'Image failed: {exc}')
+        return ''
 
 # ==========================================
 # 參考 HTML 檔路徑 (fallback)
@@ -257,102 +246,79 @@ def _parse_expansion_modal(soup):
     return expansions
 
 
+class ExpansionMap(dict):
+    """Compatible selector result, with explicit live-source/persistence diagnostics."""
+    def __init__(self):
+        super().__init__()
+        self.errors = {}
+        self.failed_ids = []
+
+
 def fetch_expansion_meta(*, live_only=False):
-    """
-    從 HK 官網動態抓取 #productSelectorModal 中的完整擴充包列表。
-    若即時抓取失敗，fallback 到參考 HTML 檔案。
-    回傳 dict: { code: {'name': ..., 'series': ...} }
-    """
-    log_update("正在同步官方擴充包列表 (HK)...")
-    soup = None
-
-    # 1) 嘗試即時抓取 HK 站
-    url = "https://asia.pokemon-card.com/hk/card-search/list/"
-    try:
-        response = update_http.request(url, headers=config.HEADERS, timeout=6, attempts=1, budget=8)
-        if response.status_code == 200:
+    snapshots, result = {}, ExpansionMap()
+    for source in ('hk', 'tw'):
+        url = f'https://asia.pokemon-card.com/{source}/card-search/list/'
+        try:
+            response = update_http.request(url, headers=config.HEADERS, timeout=6, attempts=1, budget=8)
+            if response.status_code != 200:
+                raise ValueError(f'HTTP {response.status_code}')
             soup = BeautifulSoup(response.text, 'html.parser')
-            log_update("成功連線至 HK 官網")
-        else:
-            log_update(f"HK 官網回應異常: {response.status_code}")
-    except Exception as e:
-        log_update(f"HK 官網連線失敗: {e}")
-
-    # 2) 解析 modal
-    expansion_list = _parse_expansion_modal(soup) if soup else []
-
-    # 3) Fallback：若即時抓取結果為空，使用參考 HTML
-    if not expansion_list and not live_only:
-        log_update("即時抓取擴充包列表為空，嘗試讀取參考 HTML...")
-        try:
-            if os.path.exists(_REFERENCE_HTML_PATH):
-                with open(_REFERENCE_HTML_PATH, 'r', encoding='utf-8') as f:
-                    ref_soup = BeautifulSoup(f.read(), 'html.parser')
-                expansion_list = _parse_expansion_modal(ref_soup)
-                log_update(f"已從參考 HTML 載入 {len(expansion_list)} 個擴充包")
-            else:
-                log_update(f"參考 HTML 不存在: {_REFERENCE_HTML_PATH}")
-        except Exception as e:
-            log_update(f"參考 HTML 讀取失敗: {e}")
-
-    # 4) Fallback 2：仍為空則嘗試 TW 站舊方法
-    if not expansion_list:
-        log_update("HK modal 解析失敗，嘗試 TW 站舊方法...")
-        try:
-            tw_url = "https://asia.pokemon-card.com/tw/card-search/list/"
-            resp = update_http.request(tw_url, headers=config.HEADERS, timeout=6, attempts=1, budget=8)
-            if resp.status_code == 200:
-                tw_soup = BeautifulSoup(resp.text, 'html.parser')
-                for inp in tw_soup.find_all('input', class_='expansionCode'):
-                    code = inp.get('value', '').strip()
-                    label_id = inp.get('id')
-                    label_tag = tw_soup.find('label', attrs={'for': label_id})
-                    name = label_tag.get_text(strip=True) if label_tag else code
+            rows = _parse_expansion_modal(soup)
+            if not rows and source == 'tw':
+                for inp in soup.select('input.expansionCode'):
+                    code = (inp.get('value') or '').strip()
+                    label = soup.find('label', attrs={'for': inp.get('id')})
                     if code:
-                        expansion_list.append({'code': code, 'name': name, 'series': ''})
-        except Exception as e:
-            log_update(f"TW 站 fallback 也失敗: {e}")
-
-    # 5) 寫入資料庫
-    if not expansion_list:
-        log_update("無法取得任何擴充包列表！")
-        return {}
-
-    conn = database.get_db_connection()
-    if not conn:
-        return {}
-
+                        rows.append(dict(code=code, name=label.get_text(strip=True) if label else code))
+            if not rows:
+                raise ValueError('Missing expansion list')
+            snapshots[source] = rows
+        except Exception as exc:
+            result.errors[source] = str(exc)
+            snapshots[source] = []
+    merged = {}
+    for rows in snapshots.values():
+        for exp in rows:
+            merged.setdefault(exp['code'], exp)
+    if not merged and not live_only and os.path.exists(_REFERENCE_HTML_PATH):
+        # Never publish an offline snapshot as a fresh live observation.
+        with open(_REFERENCE_HTML_PATH, encoding='utf-8') as f:
+            for exp in _parse_expansion_modal(BeautifulSoup(f.read(), 'html.parser')):
+                result[exp['code']] = {'name': exp['name'], 'series': exp.get('series', '')}
+    accepted = {}
     try:
-        cursor = conn.cursor()
-        expansion_map = {}
-        for idx, exp in sorted(enumerate(expansion_list), key=lambda pair: pair[1]['code']):
-            code, name, series = exp['code'], exp['name'], exp.get('series', '')
-            sort_order = exp.get('sort_order', idx)
-            cursor.execute(
-                """INSERT INTO expansion_sets (set_code, set_name, series, sort_order, last_updated, checked_at)
-                   VALUES (%s, %s, %s, %s, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
-                   ON CONFLICT (set_code) DO UPDATE
-                   SET checked_at = CURRENT_TIMESTAMP, set_name = EXCLUDED.set_name,
-                       series = EXCLUDED.series,
-                       sort_order = EXCLUDED.sort_order,
-                       last_updated = CASE
-                           WHEN expansion_sets.set_name IS DISTINCT FROM EXCLUDED.set_name
-                             OR expansion_sets.series IS DISTINCT FROM EXCLUDED.series
-                             OR expansion_sets.sort_order IS DISTINCT FROM EXCLUDED.sort_order
-                           THEN CURRENT_TIMESTAMP
-                           ELSE expansion_sets.last_updated
-                       END""",
-                (code, name, series, sort_order)
-            )
-            expansion_map[code] = {'name': name, 'series': series}
-        conn.commit()
-        log_update(f"已同步 {len(expansion_map)} 個擴充包資訊 (含系列分組)")
-        return {exp['code']: expansion_map[exp['code']] for exp in expansion_list}
-    except Exception:
-        conn.rollback()
+        with ledger.connection(write=True) as conn:
+            cur = conn.cursor()
+            for index, (code, exp) in sorted(enumerate(merged.items()), key=lambda pair: pair[1][0]):
+                try:
+                    with _db.savepoint(conn):
+                        name, series = exp['name'], exp.get('series', '')
+                        cur.execute('''INSERT INTO expansion_sets AS s(set_code,set_name,series,sort_order,checked_at)
+                            VALUES(%s,%s,%s,%s,CURRENT_TIMESTAMP) ON CONFLICT(set_code) DO UPDATE SET
+                            checked_at=CURRENT_TIMESTAMP,set_name=excluded.set_name,series=excluded.series,
+                            sort_order=excluded.sort_order,last_updated=CASE WHEN (s.set_name,s.series,s.sort_order)
+                                IS DISTINCT FROM (excluded.set_name,excluded.series,excluded.sort_order)
+                                THEN CURRENT_TIMESTAMP ELSE s.last_updated END RETURNING set_code''',
+                                    (code, name, series, exp.get('sort_order', index)))
+                        if not cur.fetchone():
+                            raise RuntimeError('No TW meta row returned')
+                        ledger.confirmed(cur, 'meta', 'tw', code, exp)
+                    accepted[code] = dict(name=name, series=series)
+                except Exception as exc:
+                    ledger.retry(cur, 'meta', 'tw', code, exc)
+                    result.errors['set:' + code] = str(exc)
+                    result.failed_ids.append(code)
+            for source, rows in snapshots.items():
+                error = result.errors.get(source, '')
+                if any(e['code'] not in accepted for e in rows):
+                    error = 'Incomplete persistence'
+                ledger.observe(cur, source, rows, error)
+    except Exception as exc:
+        ledger.failures('meta', 'tw', dict.fromkeys(merged, exc))
         raise
-    finally:
-        conn.close()
+    result.update((code, accepted[code]) for code in merged if code in accepted)
+    return result
+
 
 # HK/TW rarity[] values. Only use filters explicitly selected for this card;
 # the first option of an unfiltered search page says nothing about rarity.
@@ -401,9 +367,11 @@ def parse_detail_page(card_id):
     1. 訓練家/競技場卡不再被誤判為 Pokémon Basic
     2. 精準提取 flavor_text、pokedex_number、height、weight
     """
+    if not re.fullmatch(r'[1-9][0-9]{0,8}', str(card_id)):
+        return None
     url = f"https://asia.pokemon-card.com/tw/card-search/detail/{card_id}/"
     try:
-        response = update_http.request(url, headers=config.HEADERS, timeout=15)
+        response = update_http.request(url, headers=config.HEADERS, timeout=15, allow_redirects=False)
         if response.status_code != 200: return None
         soup = BeautifulSoup(response.text, 'html.parser')
 
@@ -415,6 +383,8 @@ def parse_detail_page(card_id):
         super_type = ""
 
         header = soup.select_one('h1.pageHeader.cardDetail')
+        if not header:
+            return None
         if header:
             stage_el = header.select_one('span.evolveMarker')
             if stage_el:
@@ -444,6 +414,10 @@ def parse_detail_page(card_id):
         # ── Image ──
         img_div = soup.find('div', class_='cardImage')
         img_url = img_div.find('img')['src'] if (img_div and img_div.find('img')) else ''
+
+        if not _valid_title(name) or not img_url:
+            return None
+        _validate_image_identity(urljoin(url, img_url), card_id)
 
         # ── HP & Element Type ──
         hp = 0
@@ -729,7 +703,7 @@ def parse_detail_page(card_id):
                     flavor_text = text
 
         illustrator = soup.select_one('.illustrator a') or soup.select_one('.illustrator, .artist')
-        return {
+        parsed = {
             'card_id': str(card_id), 'name': name, 'card_type': card_type,
             'sub_type': sub_type, 'super_type': super_type,
             'image_url_source': img_url, 'hp': hp, 'element_type': element_type,
@@ -746,6 +720,8 @@ def parse_detail_page(card_id):
             'pokedex_number': pokedex_number, 'pokedex_category': pokedex_category,
             'height': height, 'weight': weight, 'flavor_text': flavor_text
         }
+        validate_card({**parsed, 'set_code': 'detail'}, official=True)
+        return parsed
     except Exception as e:
         log_update(f"解析錯誤 ID {card_id}: {e}")
         return None
@@ -804,145 +780,161 @@ def cleanup_placeholder_cards():
         conn.close()
 
 
-def _sync_tw_identity(conn, card_id, artist=''):
-    """Read the final UPSERT values (including retained rarity and JP metadata)."""
-    def sync(hub):
-        card = _db.one(conn, 'SELECT * FROM cards WHERE card_id=%s', str(card_id))
-        if not card or card.get('source') in ('provisional', 'replaced') or card.get('replaced_by'):
-            return
-        identity = hub.upsert_card_record({**card, 'artist': artist}, region='tw')
-        uid = str(card.get('jp_id') or '').strip()
-        if not uid:
-            return
-        # PTCGSP sometimes returns its first name hit for several different rules.
-        # As in backfill, don't let the last worker claim an ambiguous ID.
+def _valid_title(name):
+    return bool(isinstance(name, str) and name.strip() and len(name) <= 180 and
+                not re.search(r'unknown|maintenance|維護|系統繁忙|not found|錯誤|^未知$', name.strip(), re.I))
+
+
+def _skills(value):
+    if isinstance(value, str):
+        value = json.loads(value or '[]')
+    if value is None:
+        return []
+    if not isinstance(value, list) or not all(isinstance(s, dict) and any(
+            str(s.get(k) or '').strip() for k in ('name', 'damage', 'text', 'effect')) for s in value):
+        raise ValueError('Malformed card skills')
+    return value
+
+
+def validate_card(card, *, official=False, previous=None):
+    kind = card.get('card_type')
+    if not _valid_title(card.get('name')) or kind not in ('Pokémon', 'Energy', 'Trainer'):
+        raise ValueError('Invalid card title/type')
+    skills = _skills(card.get('skills', card.get('skills_json')))
+    hp = int(card.get('hp') or 0)
+    if not 0 <= hp <= 9999 or (kind == 'Pokémon' and (not hp or not card.get('element_type') or not skills)):
+        raise ValueError('Incomplete Pokémon')
+    if kind == 'Trainer' and not (card.get('description') or skills):
+        raise ValueError('Missing Trainer rules')
+    if kind == 'Energy' and not card.get('sub_type'):
+        raise ValueError('Missing Energy subtype')
+    if official:
+        if card.get('source') not in ('official', None):
+            raise ValueError('Untrusted official source')
+        number = str(card.get('set_number') or '').strip()
+        if not re.fullmatch(r'[1-9][0-9]{0,8}', str(card['card_id'])) or not number or not card.get('set_code'):
+            raise ValueError('Missing official printing')
+        if not re.search(r'\d', number) or 'unknown' in number.lower():
+            raise ValueError('Invalid collector number')
+        if previous:
+            if previous.get('source') not in ('official', None) or previous.get('replaced_by'):
+                raise ValueError('Cannot overwrite another source')
+            if (previous['card_type'] != kind or (previous.get('skills_json') and not skills)
+                    or (previous.get('description') and not card.get('description'))
+                    or (previous.get('hp') and not hp)):
+                raise ValueError('Card quality regression')
+            if previous.get('set_code') not in ('', None, 'CUSTOM') and previous.get('set_number'):
+                if make_jp_pivot_key(previous['set_code'], previous['set_number']) != make_jp_pivot_key(card['set_code'], number):
+                    raise ValueError('Official printing changed')
+    return skills
+
+
+def sync_identity(conn, card_id, old_uid=None, artist=''):
+    card = _db.one(conn, 'SELECT * FROM cards WHERE card_id=%s FOR UPDATE', str(card_id))
+    if not card or card.get('source') == 'replaced' or card.get('replaced_by'):
+        return
+    hub = CardIdentityHub(conn)
+    if card.get('source') in ('provisional', 'variant'):
+        hub.upsert_card_record(card, region='prov' if card['source'] == 'provisional' else 'tw',
+                               source_system='provisional' if card['source'] == 'provisional' else 'admin_variant')
+        return
+    if artist:
+        card['artist'] = artist
+    uid = str(card.get('jp_id') or '').strip()
+    for claim in sorted(set(filter(None, (uid, old_uid)))):
+        if not isinstance(conn, sqlite3.Connection):
+            conn.cursor().execute('SELECT pg_advisory_xact_lock(hashtext(%s))', ('ptcgsp:' + claim,))
+        _db.execute(conn.cursor(), "DELETE FROM external_card_aliases WHERE source='ptcgsp' AND external_key=%s",
+                    (claim,)).close()
+    identity = hub.upsert_card_record(card, region='tw')
+    if uid:
         keys = list(_db.rows(conn, '''SELECT DISTINCT p.logical_card_key FROM cards c
-            JOIN card_printings p ON p.legacy_card_id=c.card_id AND p.source_system='official_tw'
-            WHERE c.jp_id=%s LIMIT 2''', uid))
-        if len(keys) > 1:
-            _db.execute(conn.cursor(), "DELETE FROM external_card_aliases WHERE source='ptcgsp' AND external_key=%s",
-                        (uid,)).close()
-        else:
+            LEFT JOIN card_printings p ON p.legacy_card_id=c.card_id AND p.source_system='official_tw'
+            WHERE c.jp_id=%s AND COALESCE(c.source,'official')='official' AND c.replaced_by IS NULL LIMIT 2''', uid))
+        if len(keys) == 1 and keys[0]['logical_card_key'] == identity['logical_card_key']:
             hub.bind_alias('ptcgsp', uid, **identity, locale='ja', confidence=0.5,
                            display_name=card.get('japanese_name') or '')
 
-    try_hub(conn, sync)
+
+def _sync_tw_identity(conn, card_id, artist='', old_uid=None):
+    if isinstance(conn, sqlite3.Connection):
+        return hooks.try_hub(conn, lambda _: sync_identity(conn, card_id, old_uid, artist))
+    hooks.enqueue(conn, 'tw', card_id, ledger.digest([card_id, old_uid, artist]), {'old_uid': old_uid})
+    return hooks.deliver(conn, 'tw', card_id, lambda: sync_identity(conn, card_id, old_uid, artist))
 
 
-def save_card_with_context(data, context):
-    """使用 PostgreSQL UPSERT (ON CONFLICT) 寫入卡片"""
-    source_url = data['image_url_source']
-    img_filename = f"{data['card_id']}_no_image.png"
-    if source_url:
-        img_filename = os.path.basename(urlparse(source_url).path)
+_TW_FIELDS = '''card_id image_file card_type name sub_type hp element_type weakness_type weakness_value
+    resistance_type resistance_value retreat_cost skills_json rarity evolution_stage evolves_from set_code
+    set_name set_number japanese_name jp_id regulation_flags regulation_mark description flavor_text
+    pokedex_number pokedex_category height weight source image_url image_status artist'''.split()
 
-    if context.get('skip_images'):
-        img_filename_to_save = img_filename
-    else:
-        download_res = download_image(source_url, img_filename)
-        img_filename_to_save = download_res if download_res else ''
 
-    skills_json = json.dumps(data['skills'], ensure_ascii=False)
+def write_card(conn, data, *, official=False, require_existing=False):
+    """Single allowlisted writer for official, admin and provisional projections. No commit here."""
+    row = dict(data)
+    key = str(row['card_id'])
+    cur = conn.cursor()
+    previous = _db.one(conn, 'SELECT * FROM cards WHERE card_id=%s FOR UPDATE', key)
+    if require_existing and (not previous or previous.get('source') != 'official'):
+        raise ValueError('Missing official card')
+    if previous and not official:
+        raise ValueError('Card ID already exists')
+    row['skills_json'] = json.dumps(validate_card(row, official=official, previous=previous), ensure_ascii=False)
+    row['hp'] = int(row.get('hp') or 0)
+    row['card_id'] = key
+    if official:
+        row['source'] = 'official'
+        mark = (row.get('regulation_mark') or '').strip().upper()
+        row['regulation_flags'] = _regulation_flag_for_mark(cur, mark)
+        for field in ('image_file', 'image_url', 'artist', 'rarity', 'regulation_flags', 'regulation_mark'):
+            row[field] = row.get(field) or (previous or {}).get(field) or ''
+    fields = [f for f in _TW_FIELDS if f in row]
+    if isinstance(conn, sqlite3.Connection):
+        fields = [f for f in fields if f in _db.columns(conn, 'cards')]
+    updates = ','.join(f'{f}=excluded.{f}' for f in fields if f not in ('card_id','jp_id','japanese_name'))
+    conflict = (f"ON CONFLICT(card_id) DO UPDATE SET {updates} WHERE cards.source='official' AND cards.replaced_by IS NULL"
+                if official else '')
+    saved = _db.one(conn, f"""INSERT INTO cards({','.join(fields)}) VALUES({','.join(['%s']*len(fields))})
+                            {conflict} RETURNING *""", *(row[f] for f in fields))
+    if not saved:
+        raise RuntimeError('No card returned')
+    if official and not isinstance(conn, sqlite3.Connection):
+        ledger.confirmed(cur, 'tw', row['set_code'], key, saved)
+        cur.execute("DELETE FROM crawler_retries WHERE source='tw' AND scope='refresh' AND item_id=%s", (key,))
+        hooks.enqueue(conn, 'promotion', key, ledger.digest(saved))
+    _sync_tw_identity(conn, key, row.get('artist'), (previous or {}).get('jp_id'))
+    return saved, 'updated' if previous else 'inserted'
 
-    conn = database.get_db_connection()
-    if not conn:
-        raise RuntimeError('TW database unavailable')
 
+def save_card_with_context(data, context, *, returning=False):
+    if not data or str(data['card_id']) != str(context.get('id', data['card_id'])):
+        raise ValueError('Wrong TW card ID')
+    row = {**data, 'set_code': context['set_code'], 'set_name': context['set_name']}
+    validate_card(row, official=True)
+    url = data.get('image_url_source') or ''
+    if url:
+        url = urljoin('https://asia.pokemon-card.com/', url)
+        _validate_image_identity(url, row['card_id'])
+    local = ''
+    if url and not context.get('skip_images'):
+        local = download_image(url, images.filename(str(row['card_id'])))
+    row.update(image_file=local, image_url=url,
+               image_status='ready' if local else 'skipped' if context.get('skip_images') else 'failed')
     try:
-        cursor = conn.cursor()
-
-        # 保留舊的日文資料
-        cursor.execute(
-            "SELECT japanese_name, jp_id FROM cards WHERE card_id = %s",
-            (data['card_id'],)
-        )
-        existing_row = cursor.fetchone()
-        jp_name = existing_row['japanese_name'] if existing_row else None
-        jp_id = existing_row['jp_id'] if existing_row else None
-
-        # 賽制標記必須依「卡牌自己的賽季字母」判定，唔可以跟爬取目標賽制，
-        # 否則同一次 reg=[1,2] 掃描會將所有卡一律標成 Standard。
-        regulation_mark = (data.get('regulation_mark') or '').strip().upper()
-        reg_flag = _regulation_flag_for_mark(cursor, regulation_mark)
-        description = data.get('description', '')
-
-        cursor.execute("""
-            INSERT INTO cards (
-                card_id, image_file, card_type, name, sub_type,
-                hp, element_type, weakness_type, weakness_value,
-                resistance_type, resistance_value, retreat_cost,
-                skills_json, rarity, processing_status,
-                evolution_stage, evolves_from, set_code, set_name, set_number,
-                japanese_name, jp_id, regulation_flags, regulation_mark,
-                description,
-                flavor_text, pokedex_number, pokedex_category, height, weight
-            ) VALUES (
-                %s, %s, %s, %s, %s, %s, %s, %s, %s,
-                %s, %s, %s, %s, %s, 0,
-                %s, %s, %s, %s, %s,
-                %s, %s, %s, %s,
-                %s,
-                %s, %s, %s, %s, %s
-            )
-            ON CONFLICT (card_id) DO UPDATE SET
-                image_file = EXCLUDED.image_file,
-                card_type = EXCLUDED.card_type,
-                name = EXCLUDED.name,
-                sub_type = EXCLUDED.sub_type,
-                hp = EXCLUDED.hp,
-                element_type = EXCLUDED.element_type,
-                weakness_type = EXCLUDED.weakness_type,
-                weakness_value = EXCLUDED.weakness_value,
-                resistance_type = EXCLUDED.resistance_type,
-                resistance_value = EXCLUDED.resistance_value,
-                retreat_cost = EXCLUDED.retreat_cost,
-                skills_json = EXCLUDED.skills_json,
-                rarity = COALESCE(NULLIF(EXCLUDED.rarity, ''), cards.rarity),
-                evolution_stage = EXCLUDED.evolution_stage,
-                evolves_from = EXCLUDED.evolves_from,
-                set_code = EXCLUDED.set_code,
-                set_name = EXCLUDED.set_name,
-                set_number = EXCLUDED.set_number,
-                regulation_flags = EXCLUDED.regulation_flags,
-                regulation_mark = EXCLUDED.regulation_mark,
-                description = EXCLUDED.description,
-                flavor_text = EXCLUDED.flavor_text,
-                pokedex_number = EXCLUDED.pokedex_number,
-                pokedex_category = EXCLUDED.pokedex_category,
-                height = EXCLUDED.height,
-                weight = EXCLUDED.weight
-        """, (
-            data['card_id'], img_filename_to_save, data['card_type'], data['name'], data['sub_type'],
-            data['hp'], data['element_type'], data['weakness_type'], data['weakness_value'],
-            data['resistance_type'], data['resistance_value'], data['retreat_cost'],
-            skills_json, data['rarity'],
-            data['evolution_stage'], data['evolves_from'],
-            context['set_code'], context['set_name'], data['set_number'],
-            jp_name, jp_id, reg_flag, regulation_mark,
-            description,
-            data.get('flavor_text', ''), data.get('pokedex_number', ''),
-            data.get('pokedex_category', ''), data.get('height', ''), data.get('weight', '')
-        ))
-        _sync_tw_identity(conn, data['card_id'], data.get('artist'))
-        conn.commit()
-        try:
-            from services.provisional_cards import replace_if_official_match
-            replace_if_official_match(data.get('name'), data.get('card_id'))
-        except Exception as exc:
-            print(f">>> [Crawler] provisional replace skipped: {exc}", flush=True)
-
-        # 唔再級聯寫入進化鏈佔位卡。
-        # 原本做法會為每個進化前寶可夢寫一張 card_id 非純數字嘅假卡，
-        # 喺多 worker 併發下仲會因「存在檢查」競態而穩定產生幽靈卡，
-        # 污染搜尋、系列統計同 AI 對應。真實卡本身已有 evolves_from 文字欄位，
-        # 前端進化鏈顯示靠佢就夠，毋須假卡。
-        return 'updated' if existing_row else 'inserted'
-    except Exception as e:
-        conn.rollback()
-        log_update(f"DB寫入失敗 {data['name']}: {e}")
+        with ledger.connection(write=True) as conn:
+            saved, outcome = write_card(conn, row, official=True, require_existing=context.get('require_existing'))
+    except BaseException:
+        images.discard(config.IMAGE_FOLDER, local)
         raise
-    finally:
-        conn.close()
+    return saved if returning else outcome
+
+
+def _validate_image_identity(url, key):
+    parsed = urlparse(url)
+    match = re.fullmatch(r'/(?:tw|hk)/card-img/(?:tw|hk)(\d+)\.(?:png|jpe?g|webp)', parsed.path, re.I)
+    if (parsed.scheme != 'https' or parsed.netloc != 'asia.pokemon-card.com' or not match
+            or int(match[1]) != int(key)):
+        raise ValueError('Wrong official image source or ID')
 
 
 def _consume(q, process):
@@ -957,10 +949,13 @@ def _consume(q, process):
                 break
             jobs.checkpoint()
             try:
-                outcomes.append(process(task) or 'failed')
+                outcome = process(task) or 'failed'
             except Exception as exc:
-                outcomes.append('failed')
+                outcome = 'failed'
                 log_update(f'Worker error: {exc}')
+            outcomes.append(outcome)
+            if isinstance(task, dict):
+                task['outcome'] = outcome
             with update_lock:
                 UPDATE_STATE['completed_tasks'] += 1
                 total = UPDATE_STATE['total_tasks']
@@ -974,13 +969,14 @@ def _consume(q, process):
 def worker_robot(worker_id, q):
     def process(task):
         card = parse_detail_page(task['id'])
-        return save_card_with_context(card, task) if card else 'failed'
+        return save_card_with_context(card, task) if card else 'quarantined'
     return _consume(q, process)
 
 
 def _ptcgsp_match(cards_summary, set_code, set_number):
     code = str(set_code or '').strip().upper()
     number = str(set_number or '').split('/', 1)[0].strip()
+    matches = {}
     if code and number:
         for item in cards_summary:
             if not isinstance(item, dict):
@@ -994,8 +990,8 @@ def _ptcgsp_match(cards_summary, set_code, set_number):
             match = re.search(r'(\d+)\.(?:jpe?g|png|webp)$', filename, re.I)
             printed = match.group(1) if match else str(item.get('set_number') or '').split('/', 1)[0].strip()
             if printed == number or (printed.isdecimal() and number.isdecimal() and int(printed) == int(number)):
-                return item
-    return cards_summary[0]
+                matches[str(item['uid'])] = item
+    return next(iter(matches.values())) if len(matches) == 1 else None
 
 
 def fetch_japanese_data(chinese_name, set_code=None, set_number=None):
@@ -1010,7 +1006,7 @@ def fetch_japanese_data(chinese_name, set_code=None, set_number=None):
         
         if not cards_summary: return None, None
         
-        uid = _ptcgsp_match(cards_summary, set_code, set_number).get('uid')
+        uid = (_ptcgsp_match(cards_summary, set_code, set_number) or {}).get('uid')
         if not uid: return None, None
         
         resp_detail = update_http.request(f"{JP_API_DETAIL_URL}{uid}", headers=JP_HEADERS, timeout=10)
@@ -1027,25 +1023,39 @@ def jp_worker_robot(worker_id, q):
     def process(task):
         card_id, name, *printing = task
         jp_name, jp_id = fetch_japanese_data(name, *printing)
-        if not (jp_name or jp_id):
-            return 'failed'
-        conn = database.get_db_connection()
-        if not conn:
-            raise RuntimeError('DB unavailable')
-        try:
-            conn.cursor().execute('UPDATE cards SET japanese_name=%s, jp_id=%s WHERE card_id=%s',
-                                  (jp_name, jp_id, card_id))
-            _sync_tw_identity(conn, card_id)
-            conn.commit()
-            return 'updated'
-        finally:
-            conn.close()
+        if not jp_name or not jp_id or len(printing) != 2:
+            ledger.failures('ptcgsp', 'missing', {card_id: 'No unique matching printing'})
+            return 'quarantined'
+        with ledger.connection(write=True) as conn:
+            cur = conn.cursor()
+            row = _db.one(conn, 'SELECT * FROM cards WHERE card_id=%s FOR UPDATE', card_id)
+            if (not row or row.get('source') not in ('official', None) or row.get('replaced_by')
+                    or make_jp_pivot_key(row['set_code'], row['set_number']) != make_jp_pivot_key(*printing)):
+                raise ValueError('PTCGSP stale target')
+            cur.execute('UPDATE cards SET japanese_name=%s,jp_id=%s WHERE card_id=%s', (jp_name, jp_id, card_id))
+            _sync_tw_identity(conn, card_id, old_uid=row.get('jp_id'))
+            if not isinstance(conn, sqlite3.Connection):
+                ledger.confirmed(cur, 'ptcgsp', 'missing', card_id, [jp_name, jp_id])
+        return 'updated'
     return _consume(q, process)
 
 
-# ==========================================
-# 主流程控制
-# ==========================================
+def supplement_japanese(limit=500):
+    with ledger.connection() as conn:
+        cur = conn.cursor()
+        cur.execute("""SELECT c.card_id,name,set_code,set_number FROM cards c
+            LEFT JOIN crawler_retries r ON r.source='ptcgsp' AND scope='missing' AND item_id=c.card_id
+            WHERE c.source='official' AND c.replaced_by IS NULL AND c.card_id ~ '^[0-9]+$'
+            AND (COALESCE(trim(japanese_name),'')='' OR COALESCE(trim(jp_id),'')='')
+            ORDER BY r.updated_at NULLS FIRST,c.card_id LIMIT %s""", (limit,))
+        rows = cur.fetchall()
+    tasks = queue.Queue()
+    for r in rows:
+        tasks.put((r['card_id'], r['name'], r['set_code'], r['set_number']))
+    results = [v for batch in jobs.drain(tasks, jp_worker_robot, 5) for v in batch] if rows else []
+    return jobs.result(updated=results.count('updated'), failed=results.count('failed'),
+                       quarantined=results.count('quarantined'), planned=len(rows))
+
 
 def construct_filtered_url(base_url, page_no, expansion_code, regulation):
     try:
@@ -1098,57 +1108,23 @@ def _extract_list_ids(list_url):
     return ids
 
 
-def collect_official_ids(base_list_url, expansion_code, regulations):
-    """只掃官方列表頁，收集 card_id，唔打詳情。
-
-    防重複掃描：當已指定 expansion_code 時，官方列表本身已鎖定單一擴充包，
-    regulation 篩選對同一系列幾乎無差別，逐個 regulation 掃會令請求量翻倍。
-    故此在指定 expansion_code 時只掃一次；只在冇 expansion_code（自定義/no filter）
-    時才逐個 regulation 掃。
-    """
-    found = []
-    seen = set()
-
-    if expansion_code:
-        regs = [None]
-    else:
-        # 去除重複且保留次序
-        deduped = []
-        for r in (regulations or [None]):
-            if r not in deduped:
-                deduped.append(r)
-        regs = deduped or [None]
-
-    for reg in regs:
-        first_url = construct_filtered_url(base_list_url, 1, expansion_code, reg)
-        pages = _detect_total_pages(first_url)
-        for page in range(1, pages + 1):
-            list_url = construct_filtered_url(base_list_url, page, expansion_code, reg)
-            for card_id in _extract_list_ids(list_url):
-                if card_id in seen:
-                    continue
-                seen.add(card_id)
-                found.append(card_id)
-    return found
-
-
-def _existing_card_ids(card_ids):
-    if not card_ids:
-        return set()
-    conn = database.get_db_connection()
-    if not conn:
-        raise RuntimeError('TW database unavailable')
-    have = set()
+def collect_official_ids(base_list_url, expansion_code, regulations, *, scan=None):
+    scan = scan or ledger.Scan('tw', expansion_code)
     try:
-        cursor = conn.cursor()
-        for start in range(0, len(card_ids), 500):
-            chunk = card_ids[start:start + 500]
-            cursor.execute("SELECT card_id FROM cards WHERE card_id = ANY(%s)", (chunk,))
-            for row in cursor.fetchall():
-                have.add(str(row['card_id'] if isinstance(row, dict) else row[0]))
-    finally:
-        conn.close()
-    return have
+        regs = [None] if expansion_code else list(dict.fromkeys(regulations or [None]))
+        for reg in regs:
+            pages = _detect_total_pages(construct_filtered_url(base_list_url, 1, expansion_code, reg))
+            for page in range(scan.next_page if expansion_code else 1, pages + 1):
+                url = construct_filtered_url(base_list_url, page, expansion_code, reg)
+                scan.add(scan.next_page, _extract_list_ids(url))
+        scan.finish()
+    except Exception as exc:
+        scan.interrupt(exc)
+    return scan.ids
+
+
+def _existing_card_ids(card_ids, set_code=None, *, skip_images=True):
+    return ledger.existing('tw', card_ids, code=set_code, folder=None if skip_images else config.IMAGE_FOLDER)
 
 
 def run_update_process(*args, **kwargs):
@@ -1162,178 +1138,64 @@ def run_update_process(*args, **kwargs):
 
 
 def _run_update_process(target_expansion_codes=None, target_regulations=None,
-                      update_japanese=True, skip_images=True,
-                      custom_url=None, custom_set_code=None, custom_set_name=None):
-    """
-    Args:
-        target_expansion_codes (list): 例如 ['M3', 'AS6b']。如果為 None，則不限制（不建議）。
-        target_regulations (list): 例如 [1, 2]。1=標準, 2=開放。
-        custom_url (str): 自定義列表 URL（舊版更新方法）。若提供且未指定 expansion_codes，
-            直接以該 URL 為基礎逐頁爬取，不自動覆寫 expansionCodes，可用於更新尚未建檔的系列。
-        custom_set_code (str): 自定義模式寫入 cards.set_code 的代碼（預設 'CUSTOM'）。
-        custom_set_name (str): 自定義模式寫入 cards.set_name 的名稱（預設 'Custom URL Import'）。
-    """
-    global UPDATE_STATE
-    outcomes = []
-
-    # 1. 確保擁有最新的擴充包代碼對照表
-    expansion_map = fetch_expansion_meta(live_only=True)
-    if not expansion_map and not custom_url:
+                        update_japanese=True, skip_images=True, custom_url=None,
+                        custom_set_code=None, custom_set_name=None, *, repair_ids=None):
+    if custom_url and (target_expansion_codes or not validate_fetch_url(custom_url)[0]):
+        raise ValueError('Invalid custom URL plan')
+    meta = {} if custom_url else fetch_expansion_meta(live_only=True)
+    if not custom_url and not meta:
         raise RuntimeError('TW expansion detection unavailable')
-
-    # 決定 base URL
-    if custom_url:
-        # 防禦性檢查：即使呼叫端未驗證，這裡也必須通過 SSRF 白名單驗證
-        ok, err = validate_fetch_url(custom_url)
-        if not ok:
-            log_update(f"⛔ 拒絕不安全的自定義 URL：{err}")
-            with update_lock:
-                UPDATE_STATE['running'] = False
-                UPDATE_STATE['message'] = f'自定義 URL 不安全：{err}'
-            return
-        base_list_url = custom_url
-        log_update(f"🔗 自定義 URL 模式：{custom_url}")
-    else:
-        base_list_url = config.DEFAULT_LIST_URL
-
-    # 自定義 URL 模式且未指定 expansion_codes：直接逐頁抓該 URL 的所有卡牌
-    use_custom_mode = bool(custom_url) and not target_expansion_codes
-    if use_custom_mode:
-        custom_code = (custom_set_code or 'CUSTOM').strip() or 'CUSTOM'
-        custom_name = (custom_set_name or 'Custom URL Import').strip() or 'Custom URL Import'
-        target_expansion_codes = [None]  # placeholder，循環只跑一次
-        target_regulations = [None]  # 不覆寫 regulation
-        exp_name = custom_name
-        log_update(f"📄 自定義系列 code={custom_code}, name={custom_name}")
-    else:
-        custom_code = custom_set_code or ''
-
-    # 如果沒有指定且非自定義模式，預設只更新前 1 個系列
-    if not use_custom_mode and not target_expansion_codes:
-        log_update("未指定擴充包，將僅更新擴充包列表中前 1 個系列...")
-        target_expansion_codes = list(expansion_map.keys())[:1]
-
-    if not target_regulations:
-        target_regulations = [1, 2]  # 預設跑雙賽制掃描
-
-    with update_lock:
-        UPDATE_STATE['running'] = True
-        UPDATE_STATE['progress'] = 0
-        UPDATE_STATE['logs'] = []
-        UPDATE_STATE['message'] = "初始化任務..."
-        UPDATE_STATE['total_tasks'] = 0
-        UPDATE_STATE['completed_tasks'] = 0
-
-    log_update(f"🎯 目標系列: {target_expansion_codes}")
-    log_update(f"⚖️ 目標賽制: {target_regulations}")
-
-    task_queue = queue.Queue()
-    found_ids_in_batch = set()
-
-    # ==========================
-    # 階段一：掃描列表
-    # ==========================
-
-    for exp_code in target_expansion_codes:
-        if use_custom_mode:
-            exp_info = {}
-            exp_name = custom_name
-            effective_code = custom_code
-        else:
-            exp_info = expansion_map.get(exp_code, {})
-            exp_info_obj = exp_info if isinstance(exp_info, dict) else {}
-            exp_name = exp_info_obj.get('name', 'Unknown Set')
-            effective_code = exp_code
-
+    codes = [custom_set_code or 'CUSTOM'] if custom_url else list(dict.fromkeys(target_expansion_codes or []))
+    if not codes or (repair_ids and (len(codes) != 1 or custom_url)):
+        raise ValueError('Provide set(s); repair requires exactly one official set')
+    tasks, scans, payloads, pages, conflicts = queue.Queue(), [], {}, {}, set()
+    unchanged = set()
+    for code in codes:
         jobs.checkpoint()
-        scan_exp_code = None if use_custom_mode else exp_code
-        log_update(f"對照官方列表: [{effective_code}] {exp_name}")
-        official_ids = collect_official_ids(base_list_url, scan_exp_code, target_regulations)
-        local_ids = _existing_card_ids(official_ids)
-        missing_ids = [card_id for card_id in official_ids if card_id not in local_ids]
-        log_update(
-            f"[{effective_code}] 官方 {len(official_ids)} 張，本地已有 {len(local_ids)} 張，缺 {len(missing_ids)} 張"
-        )
-        if not official_ids:
-            outcomes.append('failed')
-            log_update(f"[{effective_code}] 官方列表係空")
-            continue
-        outcomes.extend(['unchanged'] * len(local_ids))
-        if not missing_ids:
-            log_update(f"[{effective_code}] 數量齊，唔打詳情、唔下載圖")
-            continue
-        task_template = {
-            'set_code': effective_code,
-            'set_name': exp_name,
-            'regulation': (target_regulations[0] if target_regulations else 1) or 1,
-            'skip_images': skip_images,
-        }
-        for card_id in missing_ids:
-            if card_id in found_ids_in_batch:
-                continue
-            found_ids_in_batch.add(card_id)
-            payload = dict(task_template)
-            payload['id'] = card_id
-            task_queue.put(payload)
-            with update_lock:
-                UPDATE_STATE['total_tasks'] += 1
-
-    log_update(f"掃描完成，共發現 {task_queue.qsize()} 張卡片需處理。")
-
-    # ==========================
-    # 階段二：詳情下載與 DB 更新
-    # ==========================
-    if not task_queue.empty():
-        for batch in jobs.drain(task_queue, worker_robot, 5):
-            outcomes.extend(batch)
-
-    if update_japanese:
-        jp_queue = queue.Queue()
-        conn = database.get_db_connection()
-        if not conn:
-            raise RuntimeError('JP supplement DB unavailable')
-        try:
-            cursor = conn.cursor()
-            cursor.execute("SELECT card_id, name, set_code, set_number FROM cards WHERE japanese_name IS NULL OR japanese_name = ''")
-            jp_missing = cursor.fetchall()
-        finally:
-            conn.close()
-        with update_lock:
-            UPDATE_STATE['total_tasks'] += len(jp_missing)
-        for row in jp_missing:
-            jp_queue.put((row['card_id'], row['name'], row.get('set_code'), row.get('set_number')))
-        if jp_missing:
-            for batch in jobs.drain(jp_queue, jp_worker_robot, 5):
-                outcomes.extend(batch)
-    else:
-        log_update("已略過日文補完。")
-
-    # 清走舊有嘅進化鏈假卡（card_id 非純數字嘅級聯殘留）
-    try:
-        cleanup_placeholder_cards()
-    except Exception as e:
-        log_update(f"清理假卡時出錯（非致命）: {e}")
-
-    # 更新 server_meta.json（供 /api/admin/check_version 比對版本用）。
-    # 失敗唔可以影響爬取結果，故整個流程包喺 try/except 內。
-    try:
-        conn = database.get_db_connection()
-        if conn:
-            try:
-                cur = conn.cursor()
-                cur.execute("SELECT COUNT(*) AS total FROM cards")
-                row = cur.fetchone()
-                total_cards = int(row['total']) if row else 0
-            finally:
-                conn.close()
-            save_local_meta(total_cards)
-            log_update(f"已更新 server_meta.json，總卡數 {total_cards}")
-    except Exception as e:
-        log_update(f"更新 server_meta.json 時出錯（非致命）: {e}")
-
-    failed = outcomes.count('failed') or int(not outcomes)
-    message = f'任務結束：{failed} 失敗' if failed else '任務完成'
+        if not custom_url and code not in meta:
+            raise ValueError(f'Unknown TW expansion: {code}')
+        scan = ledger.Scan('custom', code) if custom_url else ledger.resume('tw', code)
+        scans.append(scan)
+        ids = collect_official_ids(custom_url or config.DEFAULT_LIST_URL, None if custom_url else code,
+                                   [None] if custom_url else target_regulations, scan=scan)
+        if scan.state != 'listed':
+            pages[code] = {'page': scan.next_page, 'status': scan.state, 'error': scan.error}
+        local = _existing_card_ids(ids, code, skip_images=skip_images)
+        if repair_ids:
+            if not set(map(str, repair_ids)).issubset(ids):
+                raise ValueError('Repair ID not on the official set list')
+            ids = list(dict.fromkeys(map(str, repair_ids)))
+            local = set()
+        for key in ids:
+            if key in payloads or key in unchanged:
+                conflicts.add(key)
+            elif key in local:
+                unchanged.add(key)
+            else:
+                payloads[key] = dict(id=key, set_code=code, set_name=custom_set_name or meta.get(code, {}).get('name') or code,
+                                     skip_images=skip_images)
+    for key in conflicts:
+        payloads.pop(key, None)
+        unchanged.discard(key)
+    for task in payloads.values():
+        tasks.put(task)
     with update_lock:
-        UPDATE_STATE.update(progress=100, message=message)
+        UPDATE_STATE['total_tasks'] = len(payloads)
+    outcomes = [v for b in jobs.drain(tasks, worker_robot, 5) for v in b] if payloads else []
+    failed = {k: v.get('outcome', 'failed') for k, v in payloads.items()
+              if v.get('outcome') not in ('inserted', 'updated')}
+    failed.update(dict.fromkeys(conflicts, 'Ambiguous series'))
+    for scan in scans:
+        have = _existing_card_ids(scan.ids, scan.code, skip_images=skip_images)
+        gaps = (set(scan.ids) - have) | (set(scan.ids) & set(failed))
+        scan.save(gaps)
+        ledger.failures(scan.source, scan.code, {k: failed.get(k, 'Missing image or card') for k in gaps})
+    post = hooks.reconcile(stages=['tw', 'promotion'], ids=payloads, limit=max(1, len(payloads)*2)) if payloads else jobs.result()
+    supplement = supplement_japanese() if update_japanese else jobs.result()
+    errors = getattr(meta, 'errors', {})
+    with update_lock:
+        UPDATE_STATE.update(progress=100)
     return jobs.result(inserted=outcomes.count('inserted'), updated=outcomes.count('updated'),
-                       unchanged=outcomes.count('unchanged'), failed=failed, message=message)
+                       unchanged=len(unchanged), failed=outcomes.count('failed')+len(pages)+len(errors),
+                       quarantined=outcomes.count('quarantined')+len(conflicts), pending=post['failed_count'],
+                       failed_ids=failed, failed_pages=pages, errors=errors, postprocess=post, supplement=supplement)

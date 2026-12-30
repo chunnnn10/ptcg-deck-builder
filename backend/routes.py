@@ -1,5 +1,8 @@
 import json
 import random
+import threading
+import time
+from collections import OrderedDict
 import secrets
 import string
 import math
@@ -131,6 +134,28 @@ def _fetch_ptcgtw_set_info(variant_id: int) -> dict | None:
     return None
 
 
+# Ephemeral search/variant roundtrips only. A GET never publishes an identity.
+_dex_cache = OrderedDict()
+_dex_lock = threading.Lock()
+
+
+def _cache_dex(cards, locale):
+    with _dex_lock:
+        for card in cards:
+            if card.get('id'):
+                key = locale + ':' + str(card['id'])
+                _dex_cache[key] = (time.monotonic()+300, card)
+                _dex_cache.move_to_end(key)
+        while len(_dex_cache) > 512:
+            _dex_cache.popitem(last=False)
+
+
+def _dex_hits(keys=None):
+    with _dex_lock:
+        return [v for k, (expiry, v) in reversed(_dex_cache.items())
+                if expiry > time.monotonic() and (k in keys if keys is not None else k.startswith('ja:'))]
+
+
 def _tcgdex_search_cross_lang(query: str, source_lang: str, target_lang: str,
                                limit: int = 10) -> list[dict]:
     """用 TCGDex 做跨語言卡牌搜尋。
@@ -143,7 +168,7 @@ def _tcgdex_search_cross_lang(query: str, source_lang: str, target_lang: str,
         tcgdex_cards = bridge.search_and_get_target_only(
             query, source_lang, target_lang, limit=limit
         )
-        _record_tcgdex_results(tcgdex_cards, target_lang)
+        _cache_dex(tcgdex_cards, target_lang)
         results = []
         for tc in tcgdex_cards:
             converted = _tcgdex_to_local_card(tc, count=1)
@@ -484,6 +509,8 @@ def card_image_url_for(card_data, folder_prefix):
             return f"https://asia.pokemon-card.com/tw/card-img/{image_file}"
         return f"/{folder_prefix}/{image_file}"
 
+    if card_data.get('image_url'):
+        return card_data['image_url']
     if folder_prefix == 'images':
         filename = official_tw_image_filename(card_data.get('card_id') or card_data.get('id'))
         if filename:
@@ -593,7 +620,7 @@ def batch_logic_payloads(cursor, card_rows_or_ids):
              AND split_part(c.set_number, '/', 1) ~ '^[0-9]+$'
              AND split_part(j.set_number, '/', 1) ~ '^[0-9]+$'
              AND split_part(c.set_number, '/', 1)::int = split_part(j.set_number, '/', 1)::int
-            JOIN processed_cards pc ON pc.card_id = j.card_id
+            JOIN processed_cards pc ON pc.card_id = j.card_id AND j.source_system='official_jp'
             WHERE c.card_id = ANY(%s)
         )
         SELECT lookup_id, processed_card_id, priority, {final_select}
@@ -770,7 +797,13 @@ def _cached_tcgdex_rows(conn, ids, lang):
             rows.append(row)
         return rows
 
-    return try_hub(conn, load) or []
+    persisted = try_hub(conn, load) or []
+    for card in _dex_hits(keys):
+        row = tcgdex_card_to_jp_row(card) if lang == 'jp' else _tcgdex_to_local_card(card)[0]
+        if row and not any(r['card_id'] == row['card_id'] for r in persisted):
+            url = tcgdex_image_url(card.get('image'))
+            persisted.append(dict(row, image_file=url, image_url=url, language=lang))
+    return persisted
 
 
 def save_tcgdex_jp_card(card):
@@ -1777,7 +1810,7 @@ def get_card_variants(card_id):
 
         # 取得來源卡片的 set_code + set_number
         cursor.execute(
-            f"SELECT card_id, name, image_file, set_code, set_number FROM {source_table} WHERE card_id = %s",
+            f"SELECT * FROM {source_table} WHERE card_id = %s",
             (card_id,)
         )
         source_row = cursor.fetchone()
@@ -1803,22 +1836,30 @@ def get_card_variants(card_id):
         other_lang = 'tw' if source_table == 'jp_cards' else 'jp'
         other_img_prefix = 'images' if other_lang == 'tw' else 'images_jp'
 
+        if src_lang == 'jp':
+            from services.card_locale_bindings import get_binding, source_key
+            decision = get_binding(cursor, source_key('jp', sc, sn))
+            if decision and decision['status'] == 'rejected':
+                conn.close()
+                return jsonify(result)
         other_row = _hub_variant_row(conn, source_row, other_lang)
         if not other_row and sc and sn:
             other_table = 'cards' if other_lang == 'tw' else 'jp_cards'
             other_row = fetch_variant_by_set(cursor, other_table, sc, sn)
-        # Release the read transaction before HTTP or a separate TCGDex cache write.
+        # Release the read transaction before HTTP or reading the ephemeral cache.
         conn.close()
         conn = None
         if not other_row and sc and sn:
             if other_lang == 'jp':
-                card = find_japanese_card(sc, sn) or fetch_tcgdex_card_by_set('ja', sc, sn)
+                cached = [c for c in _dex_hits() if make_jp_pivot_key((c.get('set') or {}).get('id'), c.get('localId')) == make_jp_pivot_key(sc, sn)]
+                card = cached[0] if len(cached) == 1 else find_japanese_card(sc, sn) or fetch_tcgdex_card_by_set('ja', sc, sn)
                 if card:
-                    other_row = save_tcgdex_jp_card(card)
+                    _cache_dex([card], 'ja')
+                    other_row = tcgdex_card_to_jp_row(card)
             else:
                 card = find_chinese_card(sc, sn)
                 if card:
-                    _record_tcgdex_results([card], 'zh-tw')
+                    _cache_dex([card], 'zh-tw')
                     other_row = {'card_id': card.get('id', ''), 'name': card.get('name', ''),
                                  'image_file': tcgdex_image_url(card.get('image'))}
         if other_row:
@@ -1837,63 +1878,29 @@ def get_card_variants(card_id):
 
 
 @main_bp.route('/api/card/refresh/<card_id>', methods=['POST'])
-@login_required
+@admin_required
 @_write_route('cards.refresh_card_detail', 'cards:tw')
 def refresh_card_detail(card_id):
-    """Refresh one Traditional Chinese card detail from the official page."""
-    card_id = str(card_id or '').strip()
-    if not card_id or card_id.startswith('jp'):
-        return jsonify({'success': False, 'error': 'Only Traditional Chinese cards can be refreshed'}), 400
-
-    conn = database.get_db_connection()
-    if not conn:
-        return jsonify({'success': False, 'error': 'DB Connection Failed'}), 500
-
+    from services.crawler import ledger
+    if not re.fullmatch(r'[1-9][0-9]{0,8}', card_id):
+        return jsonify({'success': False, 'error': 'Invalid official ID'}), 400
     try:
-        cursor = conn.cursor()
-        cursor.execute(
-            "SELECT set_code, set_name, regulation_flags FROM cards WHERE card_id = %s",
-            (card_id,)
-        )
-        existing = cursor.fetchone()
-        conn.close()
-
+        with ledger.connection() as conn:
+            existing = _db.one(conn, """SELECT set_code,set_name FROM cards WHERE card_id=%s
+                AND source='official' AND replaced_by IS NULL AND COALESCE(set_code,'') NOT IN ('','CUSTOM')""", card_id)
+        if not existing:
+            return jsonify({'success': False, 'error': 'Official printing not found'}), 404
         parsed = crawler.parse_detail_page(card_id)
         if not parsed:
-            return jsonify({'success': False, 'error': 'Unable to refresh card detail'}), 404
-
-        regulation = 1
-        if existing and str(existing.get('regulation_flags') or '').lower() == 'expanded':
-            regulation = 2
-
-        crawler.save_card_with_context(parsed, {
-            'set_code': existing.get('set_code') if existing else '',
-            'set_name': existing.get('set_name') if existing else '',
-            'regulation': regulation,
-            'skip_images': True,
-        })
-
-        conn = database.get_db_connection()
-        if not conn:
-            return jsonify({'success': False, 'error': 'DB Connection Failed'}), 500
-        cursor = conn.cursor()
-        cursor.execute("SELECT * FROM cards WHERE card_id = %s", (card_id,))
-        row = cursor.fetchone()
-        conn.close()
-        if not row:
-            return jsonify({'success': False, 'error': 'Card not found after refresh'}), 404
-
-        card_data = card_payload_from_row(row, 'images')
-        card_data['language'] = 'tw'
-        return jsonify({'success': True, 'card': card_data})
-
-    except Exception as e:
-        print(f"Error: {e}")
-        try:
-            conn.close()
-        except Exception:
-            pass
-        return jsonify({'success': False, 'error': '伺服器內部錯誤，請稍後再試'}), 500
+            return jsonify({'success': False, 'error': 'Invalid official page'}), 422
+        row = crawler.save_card_with_context(parsed, dict(existing, id=card_id, require_existing=True,
+                                                          skip_images=True), returning=True)
+        if not isinstance(row, dict) or row.get('card_id') != card_id:
+            raise RuntimeError('No confirmed write')
+        return jsonify({'success': True, 'card': dict(card_payload_from_row(row, 'images'), language='tw')})
+    except Exception as exc:
+        ledger.failures('tw', 'refresh', {card_id: exc})
+        return jsonify({'success': False, 'error': '無法更新卡牌'}), 500
 
 
 @main_bp.route('/api/deck/save', methods=['POST'])
@@ -1945,11 +1952,20 @@ def get_deck(deck_id):
     if not row['is_public'] and not is_owner:
         return jsonify({'success': False, 'error': 'Deck not found'}), 404
 
+    from services.provisional_cards import resolve_snapshot
+    from services.crawler import ledger
+    deck = json.loads(row['content'])
+    policy = request.args.get('redirect_policy', 'original')
+    if policy != 'original':
+        if policy != 'current':
+            return jsonify({'success': False, 'error': 'Invalid redirect policy'}), 400
+        with ledger.connection() as conn:
+            deck = resolve_snapshot(conn, deck, policy=policy)
     return jsonify({
         'success': True,
         'id': row['id'],
         'name': row['name'],
-        'deck': json.loads(row['content']),
+        'deck': deck,
         'is_public': bool(row['is_public']),
         'owner_id': owner_id
     })
@@ -1982,62 +1998,20 @@ def get_public_decks():
 @admin_required  # [新增] 權限檢查
 @_write_route('cards.add_card', 'cards:tw')
 def add_card():
-    conn = None
+    from services.provisional_cards import add_with_image
+    from services.crawler.images import MAX_BYTES
     try:
-        if 'image' not in request.files: return jsonify({'success': False, 'error': 'No image file uploaded'}), 400
-        file = request.files['image']
-        card_id = request.form.get('card_id', '').strip()
-        if file.filename == '' or not card_id: return jsonify({'success': False, 'error': 'Missing filename or card_id'}), 400
-        
-        ext = os.path.splitext(file.filename)[1]
-        if not ext: ext = ".png"
-        new_filename = secure_filename(f"{card_id}{ext}")
-        save_path = os.path.join(config.IMAGE_FOLDER, new_filename)
-        os.makedirs(config.IMAGE_FOLDER, exist_ok=True)
-        file.save(save_path)
-        
-        mode = request.form.get('mode')
-        conn = database.get_db_connection()
-        cursor = conn.cursor()
-        
-        if mode == 'variant':
-            source_id = request.form.get('source_card_id')
-            if not source_id: return jsonify({'success': False, 'error': 'Missing source card id'}), 400
-            cursor.execute("SELECT * FROM cards WHERE card_id = %s LIMIT 1", (source_id,))
-            source_card = cursor.fetchone()
-            if not source_card: return jsonify({'success': False, 'error': 'Source card not found'}), 404
-            sql = "INSERT INTO cards (name, card_id, image_file, hp, element_type, card_type, sub_type, skills_json) VALUES (%s, %s, %s, %s, %s, %s, %s, %s)"
-            cursor.execute(sql, (source_card['name'], card_id, new_filename, source_card['hp'], source_card['element_type'], source_card['card_type'], source_card['sub_type'], source_card['skills_json']))
-        else:
-            name = request.form.get('name')
-            hp = request.form.get('hp')
-            element_type = request.form.get('element_type')
-            card_type = request.form.get('card_type')
-            sub_type = request.form.get('sub_type')
-            
-            skills_data_str = request.form.get('skills_data')
-            if skills_data_str:
-                skills_json = skills_data_str 
-            else:
-                skill_text = request.form.get('skill_text', '')
-                skills_json = json.dumps([{"name": "效果", "text": skill_text}], ensure_ascii=False)
-            
-            sql = "INSERT INTO cards (name, card_id, image_file, hp, element_type, card_type, sub_type, skills_json) VALUES (%s, %s, %s, %s, %s, %s, %s, %s)"
-            cursor.execute(sql, (name, card_id, new_filename, hp, element_type, card_type, sub_type, skills_json))
-        
-        conn.commit()
-        return jsonify({'success': True, 'message': 'Card added successfully', 'image_url': f"/images/{new_filename}"})
-    except Exception as e:
-        print(f"Error: {e}")
-        return jsonify({'success': False, 'error': '伺服器內部錯誤，請稍後再試'}), 500
+        image = request.files.get('image')
+        if not image or not image.filename:
+            raise ValueError('Missing image')
+        filename = add_with_image(request.form, image.read(MAX_BYTES+1), getattr(current_user, 'username', ''))
+        return jsonify({'success': True, 'image_file': filename, 'card_id': request.form['card_id']})
+    except (ValueError, TypeError) as exc:
+        return jsonify({'success': False, 'error': str(exc)}), 400
+    except Exception:
+        logging.exception('Card insert failed')
+        return jsonify({'success': False, 'error': '無法新增卡牌'}), 500
 
-    finally:
-        if conn:
-            conn.close()
-
-# ==========================================
-# [修改] 更新功能 API - 需要 Admin 權限
-# ==========================================
 
 @main_bp.route('/api/admin/check_version', methods=['GET'])
 @admin_required  # [新增] 權限檢查
@@ -2124,18 +2098,73 @@ def jp_expansion_list():
 @_job_errors
 def start_jp_update():
     data = _payload()
-    codes = _codes(data.get('expansions', []))
-    workers = jobs.integer(data.get('workers', 30), 'workers')
-    skip = _parse_bool_flag(data.get('skip_images'))
-    if not codes:
-        start = jobs.integer(data.get('start_id', 1), 'start_id', 1, 999999)
-        end = jobs.integer(data.get('end_id', 52000), 'end_id', start, min(999999, start + 99999))
+    workers, delay = _crawl_limits(data, 30)
+    if set(data).difference(('mode','expansions','targets','workers','delay','start_id','end_id','skip_images')):
+        raise ValueError('Unknown JP plan field')
+    fields = set(data) & {'targets','expansions'}
+    limits = set(data) & {'start_id','end_id'}
+    mode = data.get('mode', 'sets' if fields else 'range')
+    plan = dict(mode=mode, workers=workers, delay=delay, skip_images=_parse_bool_flag(data.get('skip_images')))
+    if mode == 'sets' and len(fields) == 1 and not limits:
+        codes = _codes(data[fields.pop()])
+        if not codes or any(not re.fullmatch(r'[A-Za-z0-9_-]+', c) for c in codes):
+            raise ValueError('Missing/invalid JP sets')
+        plan['expansions'] = codes
+    elif mode == 'range' and not fields and len(limits) == 2:
+        start = jobs.integer(data['start_id'], 'start_id', 1, 999999)
+        plan.update(start_id=start, end_id=jobs.integer(data['end_id'], 'end_id', start, min(999999, start+99999)))
+    else:
+        raise ValueError('Specify either JP sets or a bounded range')
 
     def work():
-        if codes:
-            return jp_crawler.crawl_by_expansions(codes, num_workers=workers, skip_images=skip)
-        return jp_crawler.crawl_card_range(start, end, num_workers=workers, skip_images=skip)
-    return _accepted(jobs.run('cards.jp', 'cards:jp', work, params=data, background=True, **_claim()), crawler=True)
+        if mode == 'sets':
+            return jp_crawler.crawl_by_expansions(codes, workers, plan['skip_images'], delay)
+        return jp_crawler.crawl_card_range(start, plan['end_id'], workers, plan['skip_images'], delay)
+    return _planned('cards.jp', plan, work)
+
+
+def _crawl_limits(data, default):
+    workers = jobs.integer(data.get('workers', default), 'workers')
+    delay = float(data.get('delay', .3))
+    if not math.isfinite(delay) or not 0 <= delay <= 30 or isinstance(data.get('delay'), bool):
+        raise ValueError('Invalid delay')
+    return workers, delay
+
+
+def _planned(pipeline, plan, work):
+    run = jobs.run(pipeline, 'cards:jp', work, params=plan, background=True, **_claim())
+    return jsonify({'success': True, 'status': 'success', 'job_status': 'queued', 'run_id': run,
+                    'msg': '更新任務已啟動', 'plan': plan}), 202
+
+
+@main_bp.route('/api/admin/cards/repair', methods=['POST'])
+@admin_required
+@_job_errors
+def repair_cards():
+    from services.card_identity import hooks
+    data = _payload()
+    mode = data.get('mode')
+    scope = 'cards:tw'
+    if mode == 'postprocess':
+        work = hooks.reconcile
+    elif mode == 'ptcgsp':
+        work = crawler.supplement_japanese
+    elif mode == 'ids' and isinstance(data.get('ids'), list) and 0 < len(data['ids']) <= 500:
+        ids = [jobs.integer(v, 'card_id', 1, 999999) for v in data['ids']]
+        skip = _parse_bool_flag(data.get('skip_images', True))
+        if data.get('source') == 'jp':
+            scope = 'cards:jp'
+            def work():
+                return jp_crawler.repair_ids(ids, skip_images=skip)
+        elif data.get('source') == 'tw':
+            codes = _codes([data.get('set_code')])
+            def work():
+                return crawler.run_update_process(codes, skip_images=skip, repair_ids=ids, update_japanese=False)
+        else:
+            raise ValueError('Invalid source')
+    else:
+        raise ValueError('Invalid repair plan')
+    return _accepted(jobs.run('cards.repair', scope, work, params=data, background=True, **_claim()))
 
 
 from services.crawler import limitless_jp_crawler as ljp
@@ -2189,22 +2218,33 @@ def limitless_jp_sets():
 @_job_errors
 def limitless_jp_start():
     data = _payload()
-    workers = jobs.integer(data.get('workers', 5), 'workers')
-    delay = float(data.get('delay', 0.3))
-    if not math.isfinite(delay) or not 0 <= delay <= 30:
-        raise ValueError('Invalid delay')
-    codes = _codes(data.get('targets', []))
-    target = data.get('target')
-    if not codes and target != 'all':
-        codes = _codes([target])
-    counts = data.get('card_counts', {})
-    if not isinstance(counts, dict):
-        raise ValueError('Invalid card_counts')
-    sets = [{'code': code, 'card_count': jobs.integer(counts.get(code, data.get('card_count', 999)),
-                                                     'card_count', 1, 5000)} for code in codes]
-    return _accepted(jobs.run('cards.limitless_jp', 'cards:jp',
-        lambda: ljp.crawl_all(workers=workers, delay=delay, sets=sets or None),
-        params=data, background=True, **_claim()), crawler=True)
+    workers, delay = _crawl_limits(data, 5)
+    fields = set(data).difference(('mode','workers','delay'))
+    mode = data.get('mode', 'all' if data.get('target') == 'all' else 'sets')
+    plan = dict(mode=mode, workers=workers, delay=delay)
+    if mode == 'all' and (not fields or fields == {'target'} and data['target'] == 'all'):
+        return _planned('cards.limitless_jp', plan, lambda: ljp.crawl_all(workers, delay))
+    if mode != 'sets':
+        raise ValueError('Invalid or mixed LJP modes')
+    if 'targets' in fields and fields <= {'targets','card_counts'}:
+        codes, counts = _codes(data['targets']), data.get('card_counts', {})
+    elif 'target' in fields and fields <= {'target','card_count'}:
+        codes = _codes([data['target']])
+        counts = {codes[0]: data['card_count']} if 'card_count' in fields else {}
+    else:
+        raise ValueError('Specify LJP targets')
+    if not codes or not isinstance(counts, dict) or set(counts).difference(codes):
+        raise ValueError('Invalid card_counts or targets')
+    sets = []
+    for item in codes:
+        code, sep, number = item.partition(':')
+        if (not re.fullmatch('[A-Za-z0-9_-]+', code) or code.lower() == 'all' or (sep and item in counts)
+                or any(s['code'] == code.upper() for s in sets)):
+            raise ValueError('Invalid or duplicate set')
+        count = number if sep else counts.get(item)
+        sets.append({'code': code.upper(), 'card_count': jobs.integer(count,'card_count',1,5000) if count is not None else None})
+    plan['sets'] = sets
+    return _planned('cards.limitless_jp', plan, lambda: ljp.crawl_sets(sets, workers, delay))
 
 
 @main_bp.route('/api/limitless-jp/status', methods=['GET'])
@@ -2296,8 +2336,8 @@ def _expansion_snapshot():
 
 def _refresh_tw():
     expansions = crawler.fetch_expansion_meta()
-    if not expansions:
-        raise RuntimeError('No TW expansion metadata')
+    if not expansions or getattr(expansions, 'errors', None):
+        raise RuntimeError('Incomplete TW expansion metadata')
     return jobs.result(updated=len(expansions))
 
 
@@ -2737,11 +2777,12 @@ def extract_provisional_card():
         return jsonify({'success': False, 'error': '請上傳卡圖'}), 400
     approve = str(request.form.get('approve', '0')).lower() in ('1', 'true', 'yes')
     results = []
+    from services.crawler import images
     for image in files:
-        raw = image.read()
+        raw = image.read(images.MAX_BYTES+1)
         item = {'filename': image.filename or 'card.png', 'success': False}
-        if not raw:
-            item['error'] = '圖片是空的'
+        if not raw or len(raw)>images.MAX_BYTES:
+            item['error'] = '圖片大小不符合限制'
             results.append(item)
             continue
         mime = image.mimetype or 'image/jpeg'
@@ -2754,18 +2795,18 @@ def extract_provisional_card():
             continue
         saved = None
         if approve:
-            ext = os.path.splitext(secure_filename(image.filename or 'card.png'))[1] or '.png'
-            temp_name = f"prov_{uuid.uuid4().hex[:10]}{ext}"
-            os.makedirs(config.IMAGE_FOLDER, exist_ok=True)
-            with open(os.path.join(config.IMAGE_FOLDER, temp_name), 'wb') as handle:
-                handle.write(raw)
-            saved = save_provisional(
-                parsed,
-                temp_name,
-                created_by=getattr(current_user, 'username', None),
-                approve=True,
-            )
+            temp_name = images.filename('prov')
+            try:
+                crawler.validate_card(parsed)
+                images.publish(raw, os.path.join(config.IMAGE_FOLDER, temp_name))
+                saved = save_provisional(parsed, temp_name, created_by=getattr(current_user, 'username', None), approve=True)
+            except Exception:
+                images.discard(config.IMAGE_FOLDER, temp_name)
+                item['error'] = '無法儲存卡牌'
+                results.append(item)
+                continue
             saved['image_url'] = f"/images/{temp_name}"
+
         item.update({'success': True, 'card': saved, 'parsed': parsed})
         results.append(item)
     first = next((row for row in results if row.get('success')), results[0])
@@ -2834,9 +2875,12 @@ def list_card_bindings():
 def review_card_binding():
     from services.card_locale_bindings import review_binding
     payload = request.get_json(silent=True) or {}
+    if (not isinstance(payload, dict) or payload.get('action') not in ('approve', 'reject')
+            or not re.fullmatch(r'[1-9][0-9]{0,17}', str(payload.get('id')))):
+        return jsonify({'success': False, 'message': 'Invalid review action or id'}), 400
     ok, message = review_binding(
-        int(payload.get('id') or 0),
-        action=str(payload.get('action') or 'approve'),
+        int(payload['id']),
+        action=payload['action'],
         tw_card_id=payload.get('tw_card_id'),
         reviewer=getattr(current_user, 'username', '') or '',
     )
@@ -3990,7 +4034,7 @@ def run_gap_a_logic_backfill():
             conn.rollback()
         else:
             conn.commit()
-        return jsonify({'success': True, 'summary': summary})
+        return jsonify({'success': summary.get('success', True), 'summary': summary})
     except Exception as e:
         conn.rollback()
         print(f"Gap A logic backfill error: {e}")
