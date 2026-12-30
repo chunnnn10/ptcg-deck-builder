@@ -28,8 +28,21 @@ function useSimulation(deck, isStandardMode) {
         prizeStats: []
     });
 
+    const normalizeCardType = (cardType) => String(cardType || '')
+        .normalize('NFD')
+        .replace(/[\u0300-\u036f]/g, '')
+        .toLowerCase();
+
+    const isPokemonCardType = (cardType) => {
+        const raw = String(cardType || '').toLowerCase();
+        const normalized = normalizeCardType(raw);
+        if (normalized.includes('tool')) return false;
+        return raw.includes('pokémon') || normalized.includes('pokemon') || raw.includes('寶可夢');
+    };
+
     const isBasicPokemon = (card) => {
         if (!card) return false;
+        if (card.card_type && !isPokemonCardType(card.card_type)) return false;
         if (card.sub_type && (card.sub_type.includes('Basic') || card.sub_type.includes('基礎'))) return true;
         const name = card.name || "";
         if (name.includes('VMAX') || name.includes('VSTAR') || name.includes('V-UNION') || name.includes('進化')) return false;
@@ -88,10 +101,11 @@ function useSimulation(deck, isStandardMode) {
         } else {
             currentDeck.sort((a, b) => {
                 const getType = (c) => {
-                    const t = (c.card_type || '').toLowerCase();
-                    if (t.includes('pokemon')) return 1;
+                    const cardType = c && c.card_type;
+                    if (isPokemonCardType(cardType)) return 1;
+                    const t = normalizeCardType(cardType);
                     if (t.includes('energy')) return 3;
-                    return 2; 
+                    return 2;
                 };
                 return getType(a) - getType(b);
             });

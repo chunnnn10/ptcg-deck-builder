@@ -41,7 +41,9 @@ rsync -avz --delete \
   ./ user@YOUR_VPS:/opt/ptcg/
 ```
 
-For Windows, you can use `deploy/sync-code-to-vps.bat`. It syncs code only, excludes `data/` and local secrets, then rebuilds `ptcg-web` on the VPS.
+For automated deployments, `.github/workflows/deploy.yml` is the canonical deployment workflow (configured via GitHub Actions Secrets: `VPS_HOST`, `VPS_PORT`, `VPS_USER`, `VPS_PATH`, `VPS_SSH_KEY`).
+
+For legacy manual Windows syncs (deprecated), `deploy/sync-code-to-vps.bat` / `deploy/sync-code-to-vps.ps1` requires setting `VPS_HOST` and `VPS_USER` (and optionally `VPS_PORT`, `VPS_PATH`) in your environment first; it syncs code only, excludes `data/` and local secrets, then rebuilds `ptcg-web` on the VPS.
 
 On the VPS:
 

@@ -329,75 +329,14 @@ def _tcgdex_image_url(image_value: str | None) -> str:
     return f"{image_value.rstrip('/')}/high.webp"
 
 
-ENERGY_NAME_MAP = {
-    "基本草エネルギー": "基本草能量",
-    "草エネルギー": "基本草能量",
-    "Grass Energy": "基本草能量",
-    "Basic Grass Energy": "基本草能量",
-    "基本草能量": "基本草能量",
-    "草能量": "基本草能量",
-    "基本炎エネルギー": "基本火能量",
-    "炎エネルギー": "基本火能量",
-    "Fire Energy": "基本火能量",
-    "Basic Fire Energy": "基本火能量",
-    "基本火能量": "基本火能量",
-    "火能量": "基本火能量",
-    "基本水エネルギー": "基本水能量",
-    "水エネルギー": "基本水能量",
-    "Water Energy": "基本水能量",
-    "Basic Water Energy": "基本水能量",
-    "基本水能量": "基本水能量",
-    "水能量": "基本水能量",
-    "基本雷エネルギー": "基本雷能量",
-    "雷エネルギー": "基本雷能量",
-    "Lightning Energy": "基本雷能量",
-    "Basic Lightning Energy": "基本雷能量",
-    "基本雷能量": "基本雷能量",
-    "雷能量": "基本雷能量",
-    "基本超エネルギー": "基本超能量",
-    "超エネルギー": "基本超能量",
-    "Psychic Energy": "基本超能量",
-    "Basic Psychic Energy": "基本超能量",
-    "基本超能量": "基本超能量",
-    "超能量": "基本超能量",
-    "基本闘エネルギー": "基本鬥能量",
-    "闘エネルギー": "基本鬥能量",
-    "Fighting Energy": "基本鬥能量",
-    "Basic Fighting Energy": "基本鬥能量",
-    "基本鬥能量": "基本鬥能量",
-    "鬥能量": "基本鬥能量",
-    "基本悪エネルギー": "基本惡能量",
-    "悪エネルギー": "基本惡能量",
-    "Darkness Energy": "基本惡能量",
-    "Basic Darkness Energy": "基本惡能量",
-    "基本惡能量": "基本惡能量",
-    "惡能量": "基本惡能量",
-    "基本鋼エネルギー": "基本鋼能量",
-    "鋼エネルギー": "基本鋼能量",
-    "Metal Energy": "基本鋼能量",
-    "Basic Metal Energy": "基本鋼能量",
-    "基本鋼能量": "基本鋼能量",
-    "鋼能量": "基本鋼能量",
-}
-
-# Limitless 日／英名 → 繁中官名。set code 對唔上時用呢張表。
-JP_TW_NAME_MAP = {
-    "ポケモンセンターのお姉さん": "寶可夢中心的姐姐",
-    "クラッシュハンマー": "粉碎之錘",
-    "Crushing Hammer": "粉碎之錘",
-    "粉碎之錘": "粉碎之錘",
-    "アンフェアスタンプ": "不公印章",
-    "Unfair Stamp": "不公印章",
-    "不公印章": "不公印章",
-    "不公平印章": "不公印章",
-    "危ない廃墟": "險惡廢墟",
-    "Risky Ruins": "險惡廢墟",
-    "險惡廢墟": "險惡廢墟",
-    "危険な廃墟": "險惡廢墟",
-    "特殊レッドカード": "特殊紅牌",
-    "Special Red Card": "特殊紅牌",
-    "Ace Spec Red Card": "特殊紅牌",
-}
+# JP/EN → 繁中卡名覆寫表（ENERGY_NAME_MAP / JP_TW_NAME_MAP）統一由
+# services.card_name_overrides 提供（單一真相源，同 deck_importer/card_resolver.py 共用）。
+# 保留同名 module 屬性以維持向後相容。
+from services.card_name_overrides import (  # noqa: E402
+    ENERGY_NAME_MAP,
+    JP_TW_NAME_MAP,
+    tw_name_candidates,
+)
 
 _SECTION_TO_CARD_TYPE = {
     "pokemon": "Pokémon",
@@ -706,13 +645,18 @@ def find_local_tw_card_row(cursor, set_code: str | None, set_number: str | None)
     return cursor.fetchone()
 
 
-def find_local_tw_card_row_by_name(cursor, card_name: str | None, section: str | None = None) -> dict | None:
+def find_local_tw_card_row_by_name(cursor, card_name: str | None, section: str | None = None,
+                                   use_tcgdex: bool = True) -> dict | None:
     """Match a Traditional Chinese card when JP/EN set codes do not line up.
 
     Order:
     1. basic energy aliases (超エネルギー / 超能量 / Psychic Energy)
     2. cards.japanese_name or cards.name exact
     3. jp_cards.name -> jp_cards.chinese_name -> cards.name
+    4. (use_tcgdex=True only) api.tcgdex.net name search fallback
+
+    use_tcgdex=False guarantees ZERO network calls (pure local SQL), e.g. rematcher
+    with tcgdex disabled. Default True preserves the previous behaviour for callers.
     """
     raw_name = str(card_name or "").strip()
     if not raw_name:
@@ -722,7 +666,8 @@ def find_local_tw_card_row_by_name(cursor, card_name: str | None, section: str |
     mapped_tw = JP_TW_NAME_MAP.get(raw_name) or ENERGY_NAME_MAP.get(raw_name)
     names = _unique_names(raw_name, mapped_tw, ENERGY_NAME_MAP.get(raw_name))
     mapping_names = _tw_names_from_limitless_mapping(cursor, raw_name)
-    names = _unique_names(*names, *mapping_names)
+    # 正名嘅歷史寫法（例如「寶可夢中心的姐姐」↔「寶可夢中心的大姐姐」）一併納入
+    names = tw_name_candidates(*names, *mapping_names)
 
     energy_name = ENERGY_NAME_MAP.get(raw_name)
     if energy_name or card_type == "Energy":
@@ -781,7 +726,7 @@ def find_local_tw_card_row_by_name(cursor, card_name: str | None, section: str |
         (names,),
     )
     chinese_names = _unique_names(*[r.get("chinese_name") for r in cursor.fetchall()])
-    lookup_names = _unique_names(*chinese_names, mapped_tw)
+    lookup_names = tw_name_candidates(*chinese_names, mapped_tw)
     if lookup_names:
         params = [lookup_names]
         extra = ""
@@ -803,10 +748,13 @@ def find_local_tw_card_row_by_name(cursor, card_name: str | None, section: str |
         row = cursor.fetchone()
         if row:
             return row
+    if not use_tcgdex:
+        return None
     return _find_tw_row_via_tcgdex_name(cursor, raw_name, card_type)
 
 
-def resolve_local_tw_card_row(cursor, card: dict | None) -> dict | None:
+def resolve_local_tw_card_row(cursor, card: dict | None, use_tcgdex: bool = True) -> dict | None:
+    """6 層對卡：local_tw_card_id → set/number → 按名 →（use_tcgdex 時）tcgdex 名稱搜尋。"""
     card = card or {}
     tw_id = card.get("local_tw_card_id") or card.get("tw_card_id")
     if tw_id:
@@ -821,6 +769,7 @@ def resolve_local_tw_card_row(cursor, card: dict | None) -> dict | None:
         cursor,
         card.get("card_name") or card.get("jp_card_name") or card.get("jp_name"),
         card.get("section"),
+        use_tcgdex=use_tcgdex,
     )
 
 
@@ -843,7 +792,7 @@ def persist_local_tw_binding(cursor, card: dict | None, tw_card_id: str | None) 
     card["local_tw_card_id"] = tw_card_id
 
 
-def find_local_tw_candidates(cursor, set_code: str | None, set_number: str | None, limit: int = 5, card_name: str | None = None, section: str | None = None) -> list[dict]:
+def find_local_tw_candidates(cursor, set_code: str | None, set_number: str | None, limit: int = 5, card_name: str | None = None, section: str | None = None, use_tcgdex: bool = True) -> list[dict]:
     candidates = set_number_candidates(set_number)
     rows = []
     if set_code and candidates:
@@ -865,7 +814,7 @@ def find_local_tw_candidates(cursor, set_code: str | None, set_number: str | Non
         )
         rows = [dict(row) for row in cursor.fetchall()]
     if len(rows) < limit and card_name:
-        row = find_local_tw_card_row_by_name(cursor, card_name, section)
+        row = find_local_tw_card_row_by_name(cursor, card_name, section, use_tcgdex=use_tcgdex)
         if row and not any(item.get("card_id") == row.get("card_id") for item in rows):
             rows.append({
                 "card_id": row.get("card_id"),

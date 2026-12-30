@@ -502,9 +502,13 @@ def parse_detail_page(card_id: int, session=None) -> Optional[JPCardData]:
             card.set_name = _text(exp_link)
             href = exp_link.get("href", "")
             # /ex/m5/ → set_code = m5
-            exp_match = re.search(r"/ex/([\w-]+)/", href)
+            exp_match = re.search(r"/ex/([\w-]+)(?:/|[?#]|$)", href)
             if exp_match:
                 card.set_code = exp_match.group(1).upper()
+
+    # 部分詳情頁沒有 /ex/ 連結，沿用搜尋頁同一套卡圖 slug 解析。
+    if not card.set_code:
+        card.set_code = extract_set_slug_from_image_src(card.image_url)
 
     # ── 進化鏈 ──
     evo_section = soup.select_one(".evolution")
@@ -862,21 +866,32 @@ def _persist_jp_expansion_sets(expansions: list[dict]) -> int:
             except Exception:
                 pass
         for idx, exp in enumerate(expansions):
-            code = (exp.get('code') or '').strip()
+            code = str(exp.get('code') or '').strip()
             name = (exp.get('name') or '').strip()
             series = (exp.get('series') or '').strip()
             sort_order = exp.get('sort_order', idx)
             if not code:
                 continue
             try:
+                cursor.execute("SAVEPOINT jp_set")
                 # 只在資料真正有變時刷新 last_updated，避免全部 JP 系列被標成同一時間。
+                # set_code 仍係官方數字 pg（向後相容）；pg_id 明確記錄同一個值，
+                # card_set_code（jp_cards slug）由 crawl_by_expansions / migration 回填，
+                # 呢度唯有宣告式代碼（例如 "SV-P"、"M5"）先會直接當作 slug。
+                card_set_code = (exp.get('card_set_code') or '').strip().upper()
+                if not card_set_code and not code.isdigit():
+                    card_set_code = code.upper()
                 cursor.execute(
-                    """INSERT INTO jp_expansion_sets (set_code, set_name, series, sort_order, last_updated)
-                       VALUES (%s, %s, %s, %s, CURRENT_TIMESTAMP)
+                    """INSERT INTO jp_expansion_sets (set_code, set_name, series, sort_order, last_updated,
+                                                      pg_id, card_set_code)
+                       VALUES (%s, %s, %s, %s, CURRENT_TIMESTAMP, %s, NULLIF(%s, ''))
                        ON CONFLICT (set_code) DO UPDATE
                        SET set_name = EXCLUDED.set_name,
                            series = EXCLUDED.series,
                            sort_order = EXCLUDED.sort_order,
+                           pg_id = EXCLUDED.pg_id,
+                           card_set_code = COALESCE(NULLIF(jp_expansion_sets.card_set_code, ''),
+                                                    EXCLUDED.card_set_code),
                            last_updated = CASE
                                WHEN jp_expansion_sets.set_name IS DISTINCT FROM EXCLUDED.set_name
                                  OR jp_expansion_sets.series IS DISTINCT FROM EXCLUDED.series
@@ -884,21 +899,20 @@ def _persist_jp_expansion_sets(expansions: list[dict]) -> int:
                                THEN CURRENT_TIMESTAMP
                                ELSE jp_expansion_sets.last_updated
                            END""",
-                    (code, name, series, sort_order),
+                    (code, name, series, sort_order, code, card_set_code),
                 )
                 written += 1
             except Exception as e:
                 jp_log(f"JP 擴充包寫入失敗 {code}: {e}")
-                try:
-                    conn.rollback()
-                except Exception:
-                    pass
+                cursor.execute("ROLLBACK TO SAVEPOINT jp_set")
+            cursor.execute("RELEASE SAVEPOINT jp_set")
         conn.commit()
     except Exception as e:
         try:
             conn.rollback()
         except Exception:
             pass
+        written = 0
         jp_log(f"JP 擴充包批次寫入失敗: {e}")
     finally:
         conn.close()
@@ -918,18 +932,9 @@ def detect_new_jp_expansion_codes(max_new: int = 3) -> list[str]:
         cursor = conn.cursor()
         # 用官方列表出現次序 (sort_order 越細 = 越新) 排序；舊做法靠 last_updated，
         # 但每次同步都會被批量標成同一時間，令偵測結果變成隨機舊系列。
-        cursor.execute(
-            """
-            SELECT s.set_code
-            FROM jp_expansion_sets s
-            WHERE NOT EXISTS (
-                SELECT 1 FROM jp_cards c WHERE c.set_code = s.set_code
-            )
-            ORDER BY COALESCE(s.sort_order, 999999) ASC, s.set_code ASC
-            LIMIT %s
-            """,
-            (int(max_new),),
-        )
+        # jp_expansion_sets.set_code 係 pg 數字（如 954），jp_cards.set_code 係 slug（如 M5），
+        # 必須經 card_set_code / set_name 對應，否則每日都會重複爬最新幾彈（死循環）。
+        cursor.execute(build_detect_new_jp_expansions_sql(), (int(max_new),))
         rows = cursor.fetchall()
         return [r['set_code'] for r in rows if r.get('set_code')]
     except Exception as e:
@@ -939,11 +944,81 @@ def detect_new_jp_expansion_codes(max_new: int = 3) -> list[str]:
         conn.close()
 
 
-def crawl_expansion_card_ids(expansion_code: str, max_pages: int = 20) -> list[int]:
+def build_detect_new_jp_expansions_sql() -> str:
+    """偵測「未收錄任何卡牌」嘅 JP 系列 SQL（參數：LIMIT）。共用 database 嘅匹配條件。"""
+    return f"""
+            SELECT COALESCE(NULLIF(s.pg_id, ''), s.set_code) AS set_code
+            FROM jp_expansion_sets s
+            WHERE NOT EXISTS (
+                SELECT 1 FROM jp_cards c WHERE {database.JP_EXPANSION_CARD_MATCH_SQL}
+            )
+            ORDER BY COALESCE(s.sort_order, 999999) ASC, s.set_code ASC
+            LIMIT %s
+            """
+
+
+_JP_IMAGE_SET_SLUG_RE = re.compile(r"/card_images/(?:(?:large|small|middle)/)?([A-Za-z0-9][\w-]*)/\d{6}_")
+
+
+def extract_set_slug_from_image_src(src: str) -> str:
+    """從搜尋結果卡圖路徑拎擴充包 slug：
+    /assets/images/card_images/large/M5/050220_P_TOROPIUSU.jpg → "M5"。冇就回傳 ''。
+    """
+    match = _JP_IMAGE_SET_SLUG_RE.search(src or "")
+    if not match:
+        return ""
+    slug = match.group(1).upper()
+    if slug in ("LARGE", "SMALL", "MIDDLE"):
+        return ""
+    return slug
+
+
+def pick_card_set_code(slug_counts: dict) -> str:
+    """取最多卡使用嘅 slug（同票時按字母排序取第一個，保證穩定）。"""
+    if not slug_counts:
+        return ""
+    return sorted(slug_counts.items(), key=lambda kv: (-kv[1], kv[0]))[0][0]
+
+
+def _persist_jp_card_set_code(pg_code: str, card_set_code: str) -> bool:
+    """記住 pg → jp_cards slug 對應，令之後 detect_new_jp_expansion_codes / data_health 對得上。"""
+    pg_code = str(pg_code or "").strip()
+    card_set_code = (card_set_code or "").strip().upper()
+    if not pg_code or not card_set_code:
+        return False
+    conn = database.get_db_connection()
+    if not conn:
+        return False
+    try:
+        cursor = conn.cursor()
+        cursor.execute(
+            """UPDATE jp_expansion_sets
+               SET card_set_code = %s,
+                   pg_id = COALESCE(NULLIF(pg_id, ''), set_code)
+               WHERE COALESCE(NULLIF(pg_id, ''), set_code) = %s
+                 AND (COALESCE(pg_id, '') = '' OR card_set_code IS DISTINCT FROM %s)""",
+            (card_set_code, pg_code, card_set_code),
+        )
+        conn.commit()
+        return True
+    except Exception as e:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        jp_log(f"記錄 JP 系列 slug 失敗 {pg_code}→{card_set_code}: {e}")
+        return False
+    finally:
+        conn.close()
+
+
+def crawl_expansion_card_ids(expansion_code: str, max_pages: int = 20,
+                             slug_counts: Optional[dict] = None) -> list[int]:
     """
     從搜尋結果頁解析指定擴充包的所有卡牌 ID。
     URL 格式: index.php?pg={code}&regulation_sidebar_form=all&sm_and_keyword=true&page={n}
     回傳 card_id 列表 (整數)。
+    slug_counts: 可選 dict，會累計卡圖路徑入面嘅擴充包 slug 出現次數（如 {"M5": 80}）。
     """
     card_ids = []
     for page in range(1, max_pages + 1):
@@ -966,6 +1041,10 @@ def crawl_expansion_card_ids(expansion_code: str, max_pages: int = 20) -> list[i
                 if card_id not in card_ids:
                     card_ids.append(card_id)
                     found_any = True
+                    if slug_counts is not None:
+                        slug = extract_set_slug_from_image_src(src)
+                        if slug:
+                            slug_counts[slug] = slug_counts.get(slug, 0) + 1
 
         if not found_any:
             break  # 沒有更多卡牌，結束分頁
@@ -982,19 +1061,29 @@ def crawl_by_expansions(expansion_codes: list[str], num_workers: int = 30,
     按擴充包爬取：先從搜尋頁取得卡牌 ID 列表，再抓詳情頁。
     比遍歷 ID 快得多（只爬有效的卡）。
     """
-    all_card_ids = []
-    for code in expansion_codes:
-        jp_log(f"正在掃描擴充包: {code}")
-        ids = crawl_expansion_card_ids(code)
-        jp_log(f"  擴充包 {code}: 共 {len(ids)} 張卡牌")
-        all_card_ids.extend(ids)
+    with jp_update_lock:
+        JP_UPDATE_STATE.update(running=True, progress=0, completed_tasks=0, total_tasks=0)
+    try:
+        all_card_ids = []
+        for code in expansion_codes:
+            jp_log(f"正在掃描擴充包: {code}")
+            slug_counts: dict = {}
+            ids = crawl_expansion_card_ids(code, slug_counts=slug_counts)
+            jp_log(f"  擴充包 {code}: 共 {len(ids)} 張卡牌")
+            all_card_ids.extend(ids)
+            card_set_code = pick_card_set_code(slug_counts)
+            if card_set_code:
+                _persist_jp_card_set_code(code, card_set_code)
 
-    # 去重
-    unique_ids = sorted(set(all_card_ids))
-    jp_log(f"所有擴充包共 {len(unique_ids)} 張不重複卡牌，開始爬取詳情...")
+        # 去重
+        unique_ids = sorted(set(all_card_ids))
+        jp_log(f"所有擴充包共 {len(unique_ids)} 張不重複卡牌，開始爬取詳情...")
 
-    # 用現有的多線程爬取
-    return _crawl_id_list(unique_ids, num_workers=num_workers, skip_images=skip_images)
+        # 用現有的多線程爬取
+        return _crawl_id_list(unique_ids, num_workers=num_workers, skip_images=skip_images)
+    finally:
+        with jp_update_lock:
+            JP_UPDATE_STATE['running'] = False
 
 
 def _crawl_id_list(card_ids: list[int], num_workers: int = 30,
@@ -1021,13 +1110,14 @@ def _crawl_id_list(card_ids: list[int], num_workers: int = 30,
         try:
             while True:
                 try:
-                    card_id = task_queue.get(timeout=3)
+                    card_id = task_queue.get_nowait()
                 except queue.Empty:
                     break
                 try:
                     card = parse_detail_page(card_id, session=session)
                     if card:
-                        save_card_to_db(card, skip_images=skip_images, conn=conn)
+                        if not save_card_to_db(card, skip_images=skip_images, conn=conn):
+                            raise RuntimeError("JP card was not saved")
                         batch_count += 1
                         stats["parsed"] += 1
                         if stats["parsed"] % 50 == 0:
@@ -1046,15 +1136,21 @@ def _crawl_id_list(card_ids: list[int], num_workers: int = 30,
                         JP_UPDATE_STATE['progress'] = int(
                             JP_UPDATE_STATE['completed_tasks'] / JP_UPDATE_STATE['total_tasks'] * 100
                         )
-                if batch_count >= 50:
+                if conn and batch_count >= 50:
                     conn.commit()
                     batch_count = 0
                 task_queue.task_done()
         finally:
-            if batch_count > 0:
-                conn.commit()
-            conn.close()
-            session.close()
+            try:
+                if conn and batch_count > 0:
+                    conn.commit()
+            finally:
+                if conn:
+                    conn.close()
+                session.close()
+
+    for cid in card_ids:
+        task_queue.put(cid)
 
     workers = []
     for i in range(num_workers):
@@ -1062,10 +1158,8 @@ def _crawl_id_list(card_ids: list[int], num_workers: int = 30,
         t.start()
         workers.append(t)
 
-    for cid in card_ids:
-        task_queue.put(cid)
-
-    task_queue.join()
+    for t in workers:
+        t.join()  # 最後一批 commit 完成後，先向自動更新回報完成
 
     with jp_update_lock:
         JP_UPDATE_STATE['running'] = False

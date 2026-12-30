@@ -1,13 +1,92 @@
 function useAIAssistant(openCardModal, options = {}) {
     const { ref, computed, nextTick } = Vue;
 
+    const FALLBACK_STANDARD_MARKS = ['F', 'G', 'H', 'I', 'J'];
+    const REGULATION_SETTINGS_ENDPOINTS = [
+        '/api/regulation-settings',
+        '/api/admin/regulation-settings'
+    ];
+    const STANDARD_MARKS_CACHE_TTL_MS = 5 * 60 * 1000;
+
+    const aiStandardMarks = ref([...FALLBACK_STANDARD_MARKS]);
+    const aiStandardMarksLabel = computed(() => aiStandardMarks.value.join('/'));
+    let standardMarksCache = null;
+    let standardMarksCacheExpiresAt = 0;
+    let standardMarksPromise = null;
+
+    const normalizeStandardMarks = (data) => {
+        if (!data || typeof data !== 'object') return [];
+        if (Array.isArray(data.standard_marks)) {
+            const marks = data.standard_marks
+                .map(mark => String(mark || '').trim().toUpperCase())
+                .filter(Boolean);
+            if (marks.length) return marks;
+        }
+        if (Array.isArray(data.marks)) {
+            const marks = data.marks
+                .filter(item => item && item.is_standard)
+                .map(item => String(item.mark || '').trim().toUpperCase())
+                .filter(Boolean);
+            if (marks.length) return marks;
+        }
+        return [];
+    };
+
+    const buildWelcomeMessage = (marks) => {
+        const list = Array.isArray(marks) && marks.length ? marks : FALLBACK_STANDARD_MARKS;
+        return `我是 PTCG Agent。你可以請我查標準 ${list.join('/')} 卡池、參考 Limitless Meta，或提出可套用的牌組修改。`;
+    };
+
     const aiPanelOpen = ref(false);
     const aiMessages = ref([
         {
             role: 'assistant',
-            content: '我是 PTCG Agent。你可以請我查標準 H/I/J 卡池、參考 Limitless Meta，或提出可套用的牌組修改。'
+            isWelcome: true,
+            content: buildWelcomeMessage(aiStandardMarks.value)
         }
     ]);
+
+    const loadAIStandardMarks = async (force = false) => {
+        const now = Date.now();
+        if (!force && Array.isArray(standardMarksCache) && standardMarksCache.length && now < standardMarksCacheExpiresAt) {
+            return [...standardMarksCache];
+        }
+        if (!force && standardMarksPromise) {
+            return standardMarksPromise;
+        }
+
+        standardMarksPromise = (async () => {
+            for (const endpoint of REGULATION_SETTINGS_ENDPOINTS) {
+                try {
+                    const res = await fetch(endpoint, { cache: 'no-store' });
+                    if (!res || !res.ok) continue;
+                    const data = await res.json();
+                    const marks = normalizeStandardMarks(data);
+                    if (marks.length) {
+                        standardMarksCache = marks;
+                        standardMarksCacheExpiresAt = Date.now() + STANDARD_MARKS_CACHE_TTL_MS;
+                        aiStandardMarks.value = [...marks];
+                        if (aiMessages.value.length === 1 && aiMessages.value[0] && aiMessages.value[0].isWelcome) {
+                            aiMessages.value[0].content = buildWelcomeMessage(marks);
+                        }
+                        return [...marks];
+                    }
+                } catch (e) {
+                    // Ignore unavailable/unauthorized endpoint and try next fallback
+                }
+            }
+
+            const fallback = [...FALLBACK_STANDARD_MARKS];
+            standardMarksCache = fallback;
+            standardMarksCacheExpiresAt = Date.now() + STANDARD_MARKS_CACHE_TTL_MS;
+            aiStandardMarks.value = [...fallback];
+            return [...fallback];
+        })().finally(() => {
+            standardMarksPromise = null;
+        });
+
+        return standardMarksPromise;
+    };
     const aiInput = ref('');
     const aiLoading = ref(false);
     const aiError = ref('');
@@ -231,6 +310,7 @@ function useAIAssistant(openCardModal, options = {}) {
 
     const openAIPanel = () => {
         aiPanelOpen.value = true;
+        loadAIStandardMarks();
         scrollAIMessages();
     };
 
@@ -241,7 +321,10 @@ function useAIAssistant(openCardModal, options = {}) {
 
     const toggleAIPanel = () => {
         aiPanelOpen.value = !aiPanelOpen.value;
-        if (aiPanelOpen.value) scrollAIMessages();
+        if (aiPanelOpen.value) {
+            loadAIStandardMarks();
+            scrollAIMessages();
+        }
     };
 
     const FINISHED_STATUSES = ['finished', 'done', 'complete', 'completed'];
@@ -313,13 +396,14 @@ function useAIAssistant(openCardModal, options = {}) {
                 .filter(m => m.role === 'user' || m.role === 'assistant')
                 .slice(-10)
                 .map(m => ({ role: m.role, content: m.content }));
+            const activeStandardMarks = await loadAIStandardMarks();
             const context = {
                 deck: getDeck(),
                 referenced_tabs: referencedTabPayloads(text),
                 referenced_cards: referencedCardPayloads(),
                 workspace_item_id: typeof options.getWorkspaceItemId === 'function' ? options.getWorkspaceItemId() : null,
                 language: typeof options.getLanguage === 'function' ? options.getLanguage() : 'tw',
-                standard_marks: ['H', 'I', 'J'],
+                standard_marks: activeStandardMarks,
                 deep_think: aiDeepThink.value,
                 max_agent_steps: aiDeepThink.value ? 12 : 6
             };
@@ -682,6 +766,8 @@ function useAIAssistant(openCardModal, options = {}) {
 
     return {
         aiPanelOpen,
+        aiStandardMarks,
+        aiStandardMarksLabel,
         aiMessages,
         aiInput,
         aiLoading,
@@ -699,6 +785,7 @@ function useAIAssistant(openCardModal, options = {}) {
         openAIPanel,
         closeAIPanel,
         toggleAIPanel,
+        loadAIStandardMarks,
         sendAIMessage,
         clearAIChat,
         openAICard,

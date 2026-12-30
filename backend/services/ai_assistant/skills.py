@@ -44,7 +44,7 @@ SKILLS: list[dict[str, Any]] = [
     },
     {
         "name": "search_standard_cards",
-        "description": "喺 H/I/J 標準卡池用自然語言或條件搵卡。",
+        "description": "喺現行標準卡池用自然語言或條件搵卡。",
         "when": "用戶要「唔棄手嘅抽牌」「HP<=90 嘅基礎」等。",
         "tools": ["semantic_search_cards", "search_card_roles", "get_card_detail"],
         "flow": [

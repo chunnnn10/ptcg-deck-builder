@@ -58,6 +58,57 @@ def _ensure_expansion_table_ready(cursor, table):
     # 保證 set_code 有唯一索引，令 ON CONFLICT (set_code) 生效
     _run(f"CREATE UNIQUE INDEX IF NOT EXISTS {table}_set_code_key ON {table} (set_code)")
 
+    if table == 'jp_expansion_sets':
+        # Phase 1：jp_expansion_sets.set_code 係官方搜尋頁 JS 嘅數字 pg（如 "954"），
+        # 但 jp_cards.set_code 係詳情頁 /ex/M5/ 嘅網址 slug（如 "M5"）。
+        # 保留 set_code（= pg，現有 API / crawl_expansion_card_ids 仍用佢做 ?pg=）
+        # 同時新增 pg_id（明確嘅官方數字 ID）同 card_set_code（對應 jp_cards.set_code 嘅 slug）。
+        for sql in JP_EXPANSION_PHASE1_DDL:
+            _run(sql)
+
+
+# Phase 1 (migration 005)：jp_expansion_sets 雙鍵欄位，database.py 同
+# migrations/005_phase1_stability_fixes.sql 必須保持一致。
+JP_EXPANSION_PHASE1_DDL = (
+    "ALTER TABLE jp_expansion_sets ADD COLUMN IF NOT EXISTS pg_id VARCHAR",
+    "ALTER TABLE jp_expansion_sets ADD COLUMN IF NOT EXISTS card_set_code VARCHAR",
+    "UPDATE jp_expansion_sets SET pg_id = set_code WHERE pg_id IS NULL OR pg_id = ''",
+    # 非數字 pg（如 SV-P / M-P）本身已經係 slug
+    """
+    UPDATE jp_expansion_sets SET card_set_code = UPPER(set_code)
+    WHERE COALESCE(card_set_code, '') = ''
+      AND set_code !~ '^[0-9]+$'
+      AND COALESCE(set_code, '') <> ''
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_jp_expansion_sets_card_set_code ON jp_expansion_sets (UPPER(card_set_code))",
+    # 舊資料回填：jp_cards.set_name（詳情頁擴充包連結文字）同官方 label 相同時，
+    # 取該系列最多卡牌使用嘅 slug 作為 card_set_code。
+    """
+    UPDATE jp_expansion_sets s
+    SET card_set_code = m.card_set_code
+    FROM (
+        SELECT DISTINCT ON (c.set_name) c.set_name, UPPER(c.set_code) AS card_set_code
+        FROM jp_cards c
+        WHERE COALESCE(c.set_name, '') <> '' AND COALESCE(c.set_code, '') <> ''
+        GROUP BY c.set_name, UPPER(c.set_code)
+        ORDER BY c.set_name, COUNT(*) DESC, UPPER(c.set_code)
+    ) m
+    WHERE COALESCE(s.card_set_code, '') = ''
+      AND COALESCE(s.set_name, '') <> ''
+      AND m.set_name = s.set_name
+    """,
+)
+
+
+# 判斷「某 jp_expansion_sets 行 (alias s) 已經有 jp_cards (alias c) 收錄」嘅共用條件。
+# 優先用 card_set_code slug；兼容舊行（set_code 本身已經係 slug，例如 SV-P）及以
+# set_name 完全相同作最後回退。detect_new_jp_expansion_codes 與 data_health 共用。
+JP_EXPANSION_CARD_MATCH_SQL = """(
+    (COALESCE(s.card_set_code, '') <> '' AND UPPER(c.set_code) = UPPER(s.card_set_code))
+    OR UPPER(c.set_code) = UPPER(s.set_code)
+    OR (COALESCE(s.set_name, '') <> '' AND c.set_name = s.set_name)
+)"""
+
 
 def ensure_expansion_table(table):
     """對外版本：開自己嘅連線去整理指定系列表。回傳是否成功。"""
@@ -822,7 +873,9 @@ def init_db():
             set_name VARCHAR,
             series VARCHAR DEFAULT '',
             sort_order INTEGER DEFAULT 999999,
-            last_updated TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            last_updated TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            pg_id VARCHAR,
+            card_set_code VARCHAR
         )
         """)
         _ensure_expansion_table_ready(cursor, 'jp_expansion_sets')

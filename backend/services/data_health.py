@@ -67,6 +67,24 @@ def _safe_rows(cursor, sql: str, params=None) -> list[dict]:
         return []
 
 
+def build_jp_empty_sets_sql() -> str:
+    """列出「官方 JP 系列表有、但 jp_cards 完全未收錄」嘅系列。
+
+    jp_expansion_sets.set_code 係官方 pg 數字（如 954），jp_cards.set_code 係網址 slug（如 M5），
+    直接 JOIN set_code 永遠對唔上 → 健康檢查永遠報警。改用 database.JP_EXPANSION_CARD_MATCH_SQL
+    （card_set_code slug / 舊 slug set_code / set_name 三重比對）。
+    """
+    return f"""
+            SELECT s.set_code, s.set_name
+            FROM jp_expansion_sets s
+            WHERE NOT EXISTS (
+                SELECT 1 FROM jp_cards c WHERE {database.JP_EXPANSION_CARD_MATCH_SQL}
+            )
+            ORDER BY s.last_updated DESC NULLS LAST
+            LIMIT 50
+            """
+
+
 def scan_database(trigger: str = "manual") -> dict:
     started = time.time()
     HEALTH_STATE.update({
@@ -117,17 +135,7 @@ def scan_database(trigger: str = "manual") -> dict:
                OR COALESCE(set_code, '') = ''
             """,
         )
-        jp_empty_sets = _safe_rows(
-            cursor,
-            """
-            SELECT s.set_code, s.set_name
-            FROM jp_expansion_sets s
-            LEFT JOIN jp_cards c ON c.set_code = s.set_code
-            WHERE c.card_id IS NULL
-            ORDER BY s.last_updated DESC NULLS LAST
-            LIMIT 50
-            """,
-        )
+        jp_empty_sets = _safe_rows(cursor, build_jp_empty_sets_sql())
         jp_incomplete = _safe_count(
             cursor,
             """

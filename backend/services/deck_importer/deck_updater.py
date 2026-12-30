@@ -24,6 +24,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), '../..'))
 import config
 import database
 from services.deck_importer.card_resolver import resolve_variant
+from services.deck_importer.search_index import write_search_index_rows
 from services.auto_update_runs import record_run
 
 # ── 常數 ──
@@ -515,7 +516,8 @@ def process_deck_detail(deck_code):
                 "INSERT INTO imported_decks (deck_code) VALUES (%s) ON CONFLICT (deck_code) DO NOTHING",
                 (deck_code,),
             )
-            cursor.execute("SELECT id FROM imported_decks WHERE deck_code = %s", (deck_code,))
+            # Serialize refreshes of one deck before deleting and re-adding its counts.
+            cursor.execute("SELECT id FROM imported_decks WHERE deck_code = %s FOR UPDATE", (deck_code,))
             row = cursor.fetchone()
             if not row:
                 update_state.increment(details_failed=1)
@@ -530,6 +532,8 @@ def process_deck_detail(deck_code):
             )
 
             # 重建搜尋索引（deck_search_index）：card_list → id_mapping → cards.name
+            # 同名異圖要累加張數（UNIQUE(deck_id, card_name) + DO NOTHING 會吃掉第 2 個異圖）
+            index_rows = []
             for item in card_list:
                 vid = item.get('id')
                 qty = item.get('c', 1)
@@ -542,10 +546,8 @@ def process_deck_detail(deck_code):
                 cursor.execute("SELECT name FROM cards WHERE card_id = %s", (mr['local_card_id'],))
                 cr = cursor.fetchone()
                 if cr and cr.get('name'):
-                    cursor.execute(
-                        "INSERT INTO deck_search_index (deck_id, card_name, count) VALUES (%s, %s, %s) ON CONFLICT DO NOTHING",
-                        (deck_id, cr['name'], qty)
-                    )
+                    index_rows.append((deck_id, cr['name'], qty))
+            write_search_index_rows(cursor, index_rows)
 
             card_list_json = json.dumps(card_list, ensure_ascii=False)
             cursor.execute(

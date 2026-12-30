@@ -553,6 +553,23 @@ def save_to_jp_cards(card: dict, conn=None) -> bool:
             pass
         logger.error(f"DB write error for {card.get('name', '?')}: {e}")
         return False
+    finally:
+        # 自己開嘅連線必須自己關；舊版每存一張卡就漏一條 Postgres 連線。
+        if own_conn and conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+
+def _connection_usable(conn) -> bool:
+    """psycopg2 connection.closed == 0 代表仍然開著。"""
+    if conn is None:
+        return False
+    try:
+        return not getattr(conn, "closed", 0)
+    except Exception:
+        return False
 
 
 # ==========================================
@@ -630,48 +647,63 @@ def crawl_set(set_code: str, card_count: int, num_workers: int = 5,
     def worker(wid: int):
         session = requests.Session()
         session.headers.update(HEADERS)
+        # 每個 worker 重用一條 DB 連線（而唔係每張卡開一條），結束時一定關閉。
+        db_conn = None
+        try:
+            while True:
+                try:
+                    num = task_queue.get_nowait()
+                except queue.Empty:
+                    break
 
-        while True:
-            try:
-                num = task_queue.get(timeout=3)
-            except queue.Empty:
-                break
+                url = JP_CARD_URL_TPL.format(set_code=set_code, number=num)
+                try:
+                    resp = session.get(url, timeout=15)
+                    if resp.status_code == 404:
+                        with lock:
+                            stats["404"] += 1
+                        task_queue.task_done()
+                        continue
+                    resp.raise_for_status()
 
-            url = JP_CARD_URL_TPL.format(set_code=set_code, number=num)
-            try:
-                resp = session.get(url, timeout=15)
-                if resp.status_code == 404:
-                    with lock:
-                        stats["404"] += 1
-                    task_queue.task_done()
-                    continue
-                resp.raise_for_status()
-
-                card = parse_jp_card(resp.text, set_code, str(num))
-                if card:
-                    if save:
-                        card['set_total'] = str(card_count)  # 系列總張數
-                        save_to_jp_cards(card)
-                    with lock:
-                        stats["ok"] += 1
-                        total_done = stats["ok"] + stats["404"] + stats["error"]
-                        if stats["ok"] % 20 == 0:
-                            pct = int(total_done / card_count * 100) if card_count else 0
-                            UPDATE_STATE['progress'] = pct
-                            _jp_log(f"[{set_code}] {total_done}/{card_count} ({pct}%)")
-                else:
+                    card = parse_jp_card(resp.text, set_code, str(num))
+                    if card:
+                        if save:
+                            card['set_total'] = str(card_count)  # 系列總張數
+                            if not _connection_usable(db_conn):
+                                if db_conn is not None:
+                                    try:
+                                        db_conn.close()
+                                    except Exception:
+                                        pass
+                                db_conn = database.get_db_connection()
+                            if db_conn is None or not save_to_jp_cards(card, conn=db_conn):
+                                raise RuntimeError("JP card was not saved")
+                        with lock:
+                            stats["ok"] += 1
+                            total_done = stats["ok"] + stats["404"] + stats["error"]
+                            if stats["ok"] % 20 == 0:
+                                pct = int(total_done / card_count * 100) if card_count else 0
+                                UPDATE_STATE['progress'] = pct
+                                _jp_log(f"[{set_code}] {total_done}/{card_count} ({pct}%)")
+                    else:
+                        with lock:
+                            stats["error"] += 1
+                except Exception as e:
                     with lock:
                         stats["error"] += 1
-            except Exception as e:
-                with lock:
-                    stats["error"] += 1
-                    if stats["error"] <= 5:
-                        _jp_log(f"⚠️ Worker {wid} #{num}: {e}")
+                        if stats["error"] <= 5:
+                            _jp_log(f"⚠️ Worker {wid} #{num}: {e}")
 
-            task_queue.task_done()
-            time.sleep(delay)
-
-        session.close()
+                task_queue.task_done()
+                time.sleep(delay)
+        finally:
+            if db_conn is not None:
+                try:
+                    db_conn.close()
+                except Exception:
+                    pass
+            session.close()
 
     # 放入佇列
     for n in range(1, card_count + 1):
@@ -685,6 +717,8 @@ def crawl_set(set_code: str, card_count: int, num_workers: int = 5,
         workers.append(t)
 
     task_queue.join()
+    for worker_thread in workers:
+        worker_thread.join()  # 等待 finally 關閉 DB / HTTP 連線
     UPDATE_STATE['running'] = False
     UPDATE_STATE['progress'] = 100
     _jp_log(f"✅ {set_code} 完成！成功: {stats['ok']}, 404: {stats['404']}, 錯誤: {stats['error']}")

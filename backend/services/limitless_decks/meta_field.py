@@ -92,7 +92,9 @@ FAMILY_ALIASES: dict[str, tuple[str, str]] = {
     "烈咬陸鯊": ("Garchomp", "烈咬陸鯊"),
     "roserade": ("Roserade", "羅絲雷朵"),
     "roselia": ("Roserade", "羅絲雷朵"),
-    "budew": ("Roserade", "羅絲雷朵"),
+    "毒薔薇": ("Roserade", "羅絲雷朵"),
+    "budew": ("Budew", "含羞苞"),
+    "含羞苞": ("Budew", "含羞苞"),
     "羅絲雷朵": ("Roserade", "羅絲雷朵"),
     "charizard": ("Charizard", "噴火龍"),
     "charmeleon": ("Charizard", "噴火龍"),
@@ -110,33 +112,38 @@ FAMILY_ALIASES: dict[str, tuple[str, str]] = {
     "pidgeotto": ("Pidgeot", "大比鳥"),
     "pidgey": ("Pidgeot", "大比鳥"),
     "大比鳥": ("Pidgeot", "大比鳥"),
-    "wellspring": ("Wellspring Mask", "水瀾之假面"),
-    "水瀾": ("Wellspring Mask", "水瀾之假面"),
-    "ogerpon": ("Ogerpon", "奧利瓦"),
-    "奧利瓦": ("Ogerpon", "奧利瓦"),
-    "joltik": ("Joltik", "電蜘蛛"),
-    "galvantula": ("Joltik", "電蜘蛛"),
-    "電蜘蛛": ("Joltik", "電蜘蛛"),
+    "wellspring": ("Wellspring Mask", "水井面具"),
+    "水井面具": ("Wellspring Mask", "水井面具"),
+    "ogerpon": ("Ogerpon", "厄鬼椪"),
+    "厄鬼椪": ("Ogerpon", "厄鬼椪"),
+    "joltik": ("Joltik", "電電蟲"),
+    "galvantula": ("Joltik", "電電蟲"),
+    "電電蟲": ("Joltik", "電電蟲"),
+    "電蜘蛛": ("Joltik", "電電蟲"),
     "banette": ("Banette", "詛咒娃娃"),
     "shuppet": ("Banette", "詛咒娃娃"),
     "詛咒娃娃": ("Banette", "詛咒娃娃"),
-    "garganacl": ("Garganacl", "岩殿居蟹"),
-    "naclstack": ("Garganacl", "岩殿居蟹"),
-    "nacli": ("Garganacl", "岩殿居蟹"),
-    "岩殿居蟹": ("Garganacl", "岩殿居蟹"),
+    "garganacl": ("Garganacl", "鹽石巨靈"),
+    "naclstack": ("Garganacl", "鹽石巨靈"),
+    "nacli": ("Garganacl", "鹽石巨靈"),
+    "鹽石寶": ("Garganacl", "鹽石巨靈"),
+    "鹽石壘": ("Garganacl", "鹽石巨靈"),
+    "鹽石巨靈": ("Garganacl", "鹽石巨靈"),
 }
 
-STAPLE_FAMILIES = {
-    "fezandipiti", "喵喵",
-    "shaymin", "含羞苞",
-    "oranguru", "願增猿",
-    "gholdengo", "賽富豪", "吉隆戈",
-    "munkidori", "謀智靈",
-    "okidogi", "夠讚狗",
-    "bloodmoon", "赫月",
-    "pecharunt", "桃歹郎",
-    "budew",  # already mapped roserade if full line; lone budew is staple sometimes
+# Keep the English keys paired with their Chinese aliases, including lone Budew.
+_STAPLE_NAMES = {
+    "fezandipiti": "吉雉雞",
+    "shaymin": "謝米",
+    "oranguru": "智揮猩",
+    "gholdengo": "賽富豪",
+    "munkidori": "願增猿",
+    "okidogi": "夠讚狗",
+    "bloodmoon": "赫月",
+    "pecharunt": "桃歹郎",
+    "budew": "含羞苞",
 }
+STAPLE_FAMILIES = set(_STAPLE_NAMES) | set(_STAPLE_NAMES.values())
 
 _CACHE_TTL_MINUTES = 20
 
@@ -209,6 +216,11 @@ def classify_pokemon_lines(cards: list[dict[str, Any]]) -> dict[str, Any]:
         item["count"] += count
         if name and name not in item["names"]:
             item["names"].append(name)
+    # Only fold Budew into the evolution line when Roselia/Roserade is present.
+    if "budew" in families and "roserade" in families:
+        budew = families.pop("budew")
+        families["roserade"]["count"] += budew["count"]
+        families["roserade"]["names"].extend(budew["names"])
     ranked = sorted(families.values(), key=lambda row: (-row["count"], row["zh"]))
     partners = [row for row in ranked if not row["staple"] and row["count"] >= 2]
     if not partners:

@@ -1,5 +1,24 @@
+<#
+.SYNOPSIS
+DEPRECATED manual VPS deployment helper.
+
+.DESCRIPTION
+DEPRECATED: `.github/workflows/deploy.yml` is the canonical deployment workflow
+and deploys automatically from GitHub Actions using encrypted Secrets
+(`VPS_HOST`, `VPS_PORT`, `VPS_USER`, `VPS_PATH`, `VPS_SSH_KEY`).
+
+If a manual Windows/WSL sync is still required, set the following environment
+variables before running this script:
+  $env:VPS_HOST = 'your-vps.example.com'   # required
+  $env:VPS_USER = 'deploy'                 # required
+  $env:VPS_PORT = '22'                     # optional (default: 22)
+  $env:VPS_PATH = '/opt/ptcg'              # optional (default: /opt/ptcg)
+#>
+
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
+
+Write-Warning 'DEPRECATED: .github/workflows/deploy.yml is the canonical deployment workflow.'
 
 $ProjectRoot = Resolve-Path (Join-Path $PSScriptRoot '..')
 Push-Location $ProjectRoot
@@ -13,10 +32,20 @@ try {
         throw 'ssh is not available on this machine.'
     }
 
-    $VpsHost = 'ssh.archun.net'
-    $VpsPort = 2005
-    $VpsUser = 'chun'
-    $VpsPath = '/opt/ptcg'
+    $VpsHost = $env:VPS_HOST
+    $VpsPort = if ($env:VPS_PORT) { $env:VPS_PORT } else { '22' }
+    $VpsUser = $env:VPS_USER
+    $VpsPath = if ($env:VPS_PATH) { $env:VPS_PATH } else { '/opt/ptcg' }
+
+    if ([string]::IsNullOrWhiteSpace($VpsHost)) {
+        throw 'Missing required environment variable: VPS_HOST (e.g. $env:VPS_HOST = "your-vps.example.com").'
+    }
+    if ([string]::IsNullOrWhiteSpace($VpsUser)) {
+        throw 'Missing required environment variable: VPS_USER (e.g. $env:VPS_USER = "deploy").'
+    }
+    if ($VpsPort -notmatch '^\d+$') {
+        throw "Invalid VPS_PORT environment variable: '$VpsPort' (must be numeric)."
+    }
 
     $RsyncExcludes = @(
         '--exclude=.env'

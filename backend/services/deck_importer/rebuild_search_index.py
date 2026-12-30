@@ -6,6 +6,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), '../..'))
 import database, json
 import requests
 from services.deck_importer.card_resolver import resolve_variant
+from services.deck_importer.search_index import write_search_index_rows
 
 def rebuild():
     conn = database.get_db_connection()
@@ -50,21 +51,14 @@ def rebuild():
                         batch.append((deck_id, card_names[lid], qty))
                 total += 1
                 if len(batch) >= 5000:
-                    for b in batch:
-                        cursor.execute(
-                            "INSERT INTO deck_search_index (deck_id, card_name, count) VALUES (%s, %s, %s) ON CONFLICT DO NOTHING",
-                            b
-                        )
+                    # 同一副牌同名異圖先累加張數（舊版 ON CONFLICT DO NOTHING 會吃掉第 2 個異圖）
+                    write_search_index_rows(cursor, batch)
                     conn.commit()
                     batch = []
                 if total % 5000 == 0:
                     print(f"  {total} decks...")
             if batch:
-                for b in batch:
-                    cursor.execute(
-                        "INSERT INTO deck_search_index (deck_id, card_name, count) VALUES (%s, %s, %s) ON CONFLICT DO NOTHING",
-                        b
-                    )
+                write_search_index_rows(cursor, batch)
                 conn.commit()
         finally:
             session.close()

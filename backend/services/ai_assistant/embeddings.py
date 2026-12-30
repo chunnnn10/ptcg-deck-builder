@@ -18,6 +18,13 @@ def content_hash(value: str) -> str:
     return hashlib.sha256(str(value or "").encode("utf-8")).hexdigest()
 
 
+def matches_live_document(stored: dict[str, Any], document: dict[str, Any] | None) -> bool:
+    """Never rank missing or changed sources using their previous vector."""
+    return bool(document and document.get("content")
+                and stored.get("source_id") == document.get("source_id")
+                and stored.get("content_hash") == content_hash(document["content"]))
+
+
 def _explicit_embedding_provider() -> str:
     """AI_EMBEDDING_PROVIDER as explicitly configured (DB then env), or ''."""
     return _env("AI_EMBEDDING_PROVIDER").strip().lower()

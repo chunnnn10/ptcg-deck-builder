@@ -8,6 +8,7 @@ import json
 import os
 import re
 import uuid
+from contextlib import contextmanager
 from typing import Any
 
 import config
@@ -216,19 +217,39 @@ def _remap_json_card_ids(payload: Any, mapping: dict[str, str]) -> tuple[Any, in
             if value in mapping:
                 out[key] = mapping[value]
                 changed += 1
-        if "content" in out and isinstance(out["content"], (list, dict, str)):
-            nested, delta = _remap_json_card_ids(out["content"], mapping)
-            out["content"] = nested
-            changed += delta
+        for key, value in payload.items():
+            if isinstance(value, (list, dict)) or (
+                key in ("content", "content_json", "deck", "cards") and isinstance(value, str)
+            ):
+                nested, delta = _remap_json_card_ids(value, mapping)
+                if delta:
+                    out[key] = nested
+                    changed += delta
         return out, changed
     if isinstance(payload, str):
         try:
             parsed = json.loads(payload)
         except Exception:
             return payload, 0
+        if not isinstance(parsed, (list, dict)):
+            return payload, 0
         nested, changed = _remap_json_card_ids(parsed, mapping)
         return json.dumps(nested, ensure_ascii=False), changed
     return payload, 0
+
+
+@contextmanager
+def _optional_table(cursor):
+    """Older deployments may lack a table (notably pgvector). Never undo other remaps."""
+    cursor.execute("SAVEPOINT provisional_optional")
+    try:
+        yield
+    except Exception as exc:
+        cursor.execute("ROLLBACK TO SAVEPOINT provisional_optional")
+        if getattr(exc, "pgcode", None) != "42P01":  # undefined_table
+            raise
+    finally:
+        cursor.execute("RELEASE SAVEPOINT provisional_optional")
 
 
 def _remap_stored_decks(cursor, mapping: dict[str, str]) -> int:
@@ -245,28 +266,21 @@ def _remap_stored_decks(cursor, mapping: dict[str, str]) -> int:
     for table, column, id_col in (
         ("user_workspace", "content", "id"),
         ("decks", "content", "id"),
+        ("user_workspace_timeline", "content_json", "id"),
     ):
-        like_clause = " OR ".join([f"{column} LIKE %s"] * len(like_patterns))
-        try:
+        with _optional_table(cursor):
             cursor.execute(
-                f"SELECT {id_col}, {column} FROM {table} WHERE {like_clause}",
-                like_patterns,
+                f"SELECT {id_col}, {column} FROM {table} WHERE {column}::text LIKE ANY(%s) FOR UPDATE",
+                (like_patterns,),
             )
-        except Exception:
-            try:
-                cursor.connection.rollback()
-            except Exception:
-                pass
-            continue
-        for row in cursor.fetchall():
-            item = dict(row)
-            new_content, changed = _remap_json_card_ids(item.get(column), mapping)
-            if changed:
-                cursor.execute(
-                    f"UPDATE {table} SET {column} = %s WHERE {id_col} = %s",
-                    (new_content if isinstance(new_content, str) else json.dumps(new_content, ensure_ascii=False), item[id_col]),
-                )
-                changed_total += changed
+            for row in cursor.fetchall():
+                new_content, changed = _remap_json_card_ids(row.get(column), mapping)
+                if changed:
+                    cursor.execute(
+                        f"UPDATE {table} SET {column} = %s WHERE {id_col} = %s",
+                        (new_content if isinstance(new_content, str) else json.dumps(new_content, ensure_ascii=False), row[id_col]),
+                    )
+                    changed_total += changed
     return changed_total
 
 
@@ -288,6 +302,7 @@ def replace_if_official_match(official_name: str | None, official_card_id: str |
             SELECT temp_card_id, name, japanese_name, english_name
             FROM provisional_cards
             WHERE status IN ('pending', 'approved')
+            FOR UPDATE
             """
         )
         mapping = {}
@@ -322,14 +337,34 @@ def replace_if_official_match(official_name: str | None, official_card_id: str |
                 """,
                 (new_id, temp_id),
             )
-            cursor.execute(
-                """
-                UPDATE limitless_deck_cards
-                SET local_tw_card_id = %s
-                WHERE local_tw_card_id = %s
-                """,
-                (new_id, temp_id),
-            )
+            with _optional_table(cursor):
+                # Preserve the official review if both cards already have the same tag.
+                cursor.execute(
+                    """DELETE FROM card_role_tags p USING card_role_tags official
+                       WHERE p.card_id = %s AND official.card_id = %s
+                         AND p.role = official.role AND p.params IS NOT DISTINCT FROM official.params""",
+                    (temp_id, new_id),
+                )
+                cursor.execute("UPDATE card_role_tags SET card_id = %s WHERE card_id = %s", (new_id, temp_id))
+
+            affected_decks = []
+            with _optional_table(cursor):
+                cursor.execute(
+                    """UPDATE limitless_deck_cards SET local_tw_card_id = %s
+                       WHERE local_tw_card_id = %s RETURNING deck_id""",
+                    (new_id, temp_id),
+                )
+                affected_decks = [row["deck_id"] for row in cursor.fetchall()]
+            with _optional_table(cursor):
+                # Embeddings encode text, so renaming their IDs would keep stale vectors.
+                # Deck metadata can contain names only; also use the affected deck IDs.
+                cursor.execute(
+                    """DELETE FROM ai_embeddings
+                       WHERE (source_type = 'card' AND language = 'tw' AND source_id IN (%s, %s))
+                          OR (source_type = 'meta_deck' AND source_id = ANY(%s))
+                          OR strpos(metadata::text, %s) > 0""",
+                    (temp_id, new_id, affected_decks, temp_id),
+                )
         conn.commit()
         result["replaced"] = len(mapping)
         result["remapped"] = remapped

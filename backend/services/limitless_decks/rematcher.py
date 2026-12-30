@@ -18,6 +18,7 @@ import time
 import traceback
 
 import database
+from services.deck_persistence import parse_bool_flag
 
 from . import repository
 
@@ -242,8 +243,12 @@ def _fetch_missing_batch(cursor, last_id: int, deck_ids, languages, batch_size: 
 
 
 def _rematch_single_row(cursor, row: dict, use_tcgdex: bool) -> str:
-    """對一行缺卡，回傳 'matched' | 'tcgdex_only' | 'missing'。"""
-    tw_row = repository.resolve_local_tw_card_row(cursor, row)
+    """對一行缺卡，回傳 'matched' | 'tcgdex_only' | 'missing'。
+
+    use_tcgdex=False 時必須完全唔打 api.tcgdex.net：連 resolve_local_tw_card_row 內部
+    find_local_tw_card_row_by_name 最後一層 tcgdex 名稱搜尋都要關掉（舊版會偷打）。
+    """
+    tw_row = repository.resolve_local_tw_card_row(cursor, row, use_tcgdex=use_tcgdex)
     if tw_row and tw_row.get("card_id"):
         repository.persist_local_tw_binding(cursor, row, tw_row["card_id"])
         return "matched"
@@ -263,7 +268,7 @@ def _rematch_single_row(cursor, row: dict, use_tcgdex: bool) -> str:
 def _run_rematch(options: dict) -> None:
     deck_ids = options.get("deck_ids")
     limit = options.get("limit")
-    use_tcgdex = bool(options.get("use_tcgdex"))
+    use_tcgdex = parse_bool_flag(options.get("use_tcgdex"))
     languages = options.get("languages") or ["jp"]
     last_error = ""
     try:
@@ -386,7 +391,7 @@ def start_rematch(deck_ids=None, limit=None, use_tcgdex=False, languages=None) -
         options = {
             "deck_ids": _normalize_deck_ids(deck_ids),
             "limit": _positive_int(limit),
-            "use_tcgdex": bool(use_tcgdex),
+            "use_tcgdex": parse_bool_flag(use_tcgdex),
             "languages": _normalize_languages(languages),
         }
         rematch_state.reset(total=0, use_tcgdex=options["use_tcgdex"])

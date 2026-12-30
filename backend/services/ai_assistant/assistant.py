@@ -19,7 +19,7 @@ from .client import (
 from .matchup_sheet import get_matchup_sheet
 from .skills import get_skill, list_skills, skill_catalog_text
 from .tools import (
-    STANDARD_MARKS,
+    _normalize_marks,
     analyze_current_deck,
     build_deck_diff,
     get_meta_deck_cards,
@@ -42,11 +42,11 @@ SYSTEM_PROMPT = """You are a Pokemon TCG agent for a Traditional Chinese deck bu
 You work like a minimal LangChain agent: look at the skill catalog, pick one skill, then call only the tools that skill needs. Do not run a fixed pipeline.
 
 Rules:
-- First decide the skill. Simple questions use plain_chat or card_lookup. Do not search Limitless or H/I/J unless the skill needs it.
+- First decide the skill. Simple questions use plain_chat or card_lookup. Do not search Limitless or the standard card pool unless the skill needs it.
 - Card text, HP, energy cost, regulation, and tournament facts must come from tools. If missing, say 未驗證.
 - You MAY compose numbers already returned by tools (200+130=330, 120 vs 130 HP). Show the formula.
 - You MAY use get_matchup_sheet seed rows, but they are verified=false until confirmed by get_card_detail.
-- Standard format is H/I/J unless the user asks otherwise.
+- Use standard_marks from the request context for the current standard format.
 - Prefer Traditional Chinese.
 - Deck edits only as deck_actions/deck_diff; user must confirm.
 - Full 60-card lists belong in decklists, never in answer text.
@@ -79,7 +79,7 @@ TOOL_SCHEMAS = [
         "type": "function",
         "function": {
             "name": "semantic_search_cards",
-            "description": "Semantic search over H/I/J standard card data using pgvector embeddings with keyword fallback.",
+            "description": "Semantic search over current standard card data using pgvector embeddings with keyword fallback.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -117,7 +117,7 @@ TOOL_SCHEMAS = [
         "type": "function",
         "function": {
             "name": "get_card_detail",
-            "description": "Get exact H/I/J card details by local card_id.",
+            "description": "Get exact standard card details by local card_id.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -925,7 +925,7 @@ def _analyze_deck_play_plan(source: dict[str, Any], source_type: str, language: 
         plan,
         energy_summary,
         setup_summary,
-        "我現在會進行工具調用搜索，搜尋相近牌組以及 H/I/J 可用卡牌，以給出更準確的建議。",
+        "我現在會進行工具調用搜索，搜尋相近牌組以及標準賽可用卡牌，以給出更準確的建議。",
     ])
 
     return {
@@ -1386,8 +1386,8 @@ def _prefetch_context(user_text: str, context: dict[str, Any], deep_think: bool,
     search_text = _prefetch_query(user_text, context)
     published_count = 0
     try:
-        _append_job_step(context.get("job_id"), {"status": "running", "message": "搜尋 H/I/J 標準卡池"})
-        cards = semantic_search_cards(search_text, 12 if deep_think else 8, {"language": language, "standard_marks": list(STANDARD_MARKS)})
+        _append_job_step(context.get("job_id"), {"status": "running", "message": "搜尋標準卡池"})
+        cards = semantic_search_cards(search_text, 12 if deep_think else 8, {"language": language, "standard_marks": _normalize_marks(context)})
         _append_tool_result(tool_results, "semantic_search_cards", {"query": search_text, "limit": 12 if deep_think else 8}, cards)
     except Exception as exc:
         _append_tool_error(tool_results, "semantic_search_cards", {"query": search_text}, exc)
@@ -1461,7 +1461,7 @@ def _run_tool(name: str, args: dict[str, Any], context: dict[str, Any]) -> Any:
     if name == "semantic_search_cards":
         filters = args.get("filters") if isinstance(args.get("filters"), dict) else {}
         filters.setdefault("language", language)
-        filters.setdefault("standard_marks", list(STANDARD_MARKS))
+        filters.setdefault("standard_marks", _normalize_marks(context))
         return semantic_search_cards(str(args.get("query") or ""), int(args.get("limit") or 10), filters)
     if name == "search_card_roles":
         return search_card_roles(
@@ -1895,7 +1895,7 @@ def _normalize_final(
         name = str(action.get("card_name") or action.get("name") or "").strip()
         if not name:
             continue
-        matches = semantic_search_cards(name, 3, {"language": context.get("language") or "tw", "standard_marks": list(STANDARD_MARKS)})
+        matches = semantic_search_cards(name, 3, {"language": context.get("language") or "tw", "standard_marks": _normalize_marks(context)})
         exact = [card for card in matches if str(card.get("name") or "").strip() == name]
         card = (exact or matches or [None])[0]
         if card:
@@ -1917,7 +1917,7 @@ def _normalize_final(
     merged_decklists = tool_decklists or [decklist for decklist in final_decklists if _usable_decklist(decklist)]
     deck_request = _is_deck_request(_last_user_message(context.get("messages") or []))
     answer = _strip_unverified_examples(
-        str(final_data.get("answer") or fallback_answer or "我已根據標準 H/I/J 卡池與可用資料整理建議。"),
+        str(final_data.get("answer") or fallback_answer or "我已根據標準卡池與可用資料整理建議。"),
         _evidence_terms(merged_cards, merged_meta, merged_decklists),
     )
     answer = _enforce_numeric_grounding(answer, tool_results, context)
@@ -1968,7 +1968,7 @@ def _normalize_final(
 def _deterministic_fallback(messages: list[dict[str, Any]], context: dict[str, Any], error: str = "") -> dict[str, Any]:
     user_text = _last_user_message(messages)
     language = str(context.get("language") or "tw")
-    cards = semantic_search_cards(user_text, 8, {"language": language, "standard_marks": list(STANDARD_MARKS)})
+    cards = semantic_search_cards(user_text, 8, {"language": language, "standard_marks": _normalize_marks(context)})
     answer = "AI 模型暫時無法完成 Agent 流程，我只做咗一次標準卡檢索。"
     if error:
         answer += f" 錯誤：{error}"
@@ -2070,7 +2070,7 @@ def run_assistant(messages: list[dict[str, Any]], context: dict[str, Any] | None
                 "message": f"讀取引用內容：{len(context['referenced_tabs'])} 個 tab / {len(context['referenced_cards'])} 張卡",
             },
         )
-    context["standard_marks"] = [mark for mark in context.get("standard_marks") or list(STANDARD_MARKS) if mark in STANDARD_MARKS] or list(STANDARD_MARKS)
+    context["standard_marks"] = _normalize_marks(context)
     deep_think = bool(context.get("deep_think"))
     is_deck_request = _is_deck_request(user_text)
     tool_results: list[dict[str, Any]] = []

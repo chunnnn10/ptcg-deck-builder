@@ -18,46 +18,13 @@ DEFAULT_HEADERS = {
 }
 SIMILARITY_THRESHOLD = 0.85
 
-JP_TW_NAME_MAP = {
-    "ポケモンセンターのお姉さん": "寶可夢中心的大姐姐",
-    "基本草エネルギー": "基本草能量",
-    "基本炎エネルギー": "基本火能量",
-    "基本水エネルギー": "基本水能量",
-    "基本雷エネルギー": "基本雷能量",
-    "基本超エネルギー": "基本超能量",
-    "基本闘エネルギー": "基本鬥能量",
-    "基本悪エネルギー": "基本惡能量",
-    "基本鋼エネルギー": "基本鋼能量",
-    "基本妖エネルギー": "基本妖能量",
-    "基本エネルギー": "基本能量",
-}
-
-ENERGY_NAME_MAP = {
-    "基本草エネルギー": "基本草能量",
-    "基本炎エネルギー": "基本火能量",
-    "基本水エネルギー": "基本水能量",
-    "基本雷エネルギー": "基本雷能量",
-    "基本超エネルギー": "基本超能量",
-    "基本闘エネルギー": "基本鬥能量",
-    "基本悪エネルギー": "基本惡能量",
-    "基本鋼エネルギー": "基本鋼能量",
-    "草エネルギー": "基本草能量",
-    "炎エネルギー": "基本火能量",
-    "水エネルギー": "基本水能量",
-    "雷エネルギー": "基本雷能量",
-    "超エネルギー": "基本超能量",
-    "闘エネルギー": "基本鬥能量",
-    "悪エネルギー": "基本惡能量",
-    "鋼エネルギー": "基本鋼能量",
-    "基本草能量": "基本草能量",
-    "基本火能量": "基本火能量",
-    "基本水能量": "基本水能量",
-    "基本雷能量": "基本雷能量",
-    "基本超能量": "基本超能量",
-    "基本鬥能量": "基本鬥能量",
-    "基本惡能量": "基本惡能量",
-    "基本鋼能量": "基本鋼能量",
-}
+# JP/EN → 繁中卡名覆寫表統一由 services.card_name_overrides 提供（單一真相源）。
+# 保留同名 module 屬性，向後相容任何 `from card_resolver import JP_TW_NAME_MAP` 嘅呼叫者。
+from services.card_name_overrides import (  # noqa: E402
+    ENERGY_NAME_MAP,
+    JP_TW_NAME_MAP,
+    tw_name_candidates,
+)
 
 _MAPPING_COLUMNS_READY = False
 
@@ -282,6 +249,10 @@ def _candidate_names(ptcgtw_card):
         text = str(name or "").strip()
         if text and text not in seen:
             seen.append(text)
+    # 加入正名嘅歷史寫法（例如「寶可夢中心的大姐姐」↔「寶可夢中心的姐姐」）
+    for text in tw_name_candidates(*seen):
+        if text not in seen:
+            seen.append(text)
     return seen
 
 
@@ -298,7 +269,6 @@ def _find_energy_by_name(cursor, ptcgtw_card):
           AND (
                 name = ANY(%s)
              OR japanese_name = ANY(%s)
-             OR name LIKE '基本%能量'
           )
         ORDER BY
           CASE WHEN name = ANY(%s) THEN 0 ELSE 1 END,
@@ -312,7 +282,6 @@ def _find_energy_by_name(cursor, ptcgtw_card):
     if row:
         return row
     for name in names:
-        key = name.replace("基本", "")
         if "能量" in name or "エネルギー" in name:
             cursor.execute(
                 """

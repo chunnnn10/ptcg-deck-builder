@@ -154,7 +154,10 @@ CREATE TABLE IF NOT EXISTS jp_expansion_sets (
     set_code VARCHAR PRIMARY KEY,
     set_name VARCHAR,
     series VARCHAR DEFAULT '',
-    last_updated TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    sort_order INTEGER DEFAULT 999999,
+    last_updated TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    pg_id VARCHAR,          -- 官方搜尋頁數字 pg（Phase 1 / migration 005）
+    card_set_code VARCHAR   -- 對應 jp_cards.set_code 的網址 slug（如 M5）
 );
 
 -- === 匯入牌組 ===

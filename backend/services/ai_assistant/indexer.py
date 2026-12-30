@@ -9,6 +9,7 @@ from typing import Any
 
 import config
 import database
+from services.regulation import standard_marks
 
 from .embeddings import content_hash, embed_texts, vector_literal
 from .predicates import parse_predicates, predicate_lines
@@ -16,7 +17,6 @@ from .schema import ai_schema_sql
 from services.logic_extractor.adapter import EXTRACTOR_VERSION as LOGIC_EXTRACTOR_VERSION
 
 
-STANDARD_MARKS = ("H", "I", "J")
 _rebuild_lock = threading.Lock()
 _rebuild_state = {
     "running": False,
@@ -140,6 +140,8 @@ def _logic_columns_ready(cursor) -> bool:
 def _fetch_card_docs(cursor, language: str, limit: int, offset: int) -> list[dict[str, Any]]:
     table = "jp_cards" if language == "jp" else "cards"
     extra = "chinese_name" if language == "jp" else "japanese_name"
+    # Do not recreate embeddings invalidated by provisional replacement.
+    active = "AND c.replaced_by IS NULL" if language == "tw" else ""
     if _logic_columns_ready(cursor):
         if language == "jp":
             cursor.execute(
@@ -154,11 +156,11 @@ def _fetch_card_docs(cursor, language: str, limit: int, offset: int) -> list[dic
                 LEFT JOIN processed_cards pc
                   ON pc.card_id = c.card_id
                  AND pc.extractor_version = %s
-                WHERE c.regulation_mark = ANY(%s)
+                WHERE c.regulation_mark = ANY(%s) {active}
                 ORDER BY c.card_id
                 LIMIT %s OFFSET %s
                 """,
-                (LOGIC_EXTRACTOR_VERSION, list(STANDARD_MARKS), limit, offset),
+                (LOGIC_EXTRACTOR_VERSION, standard_marks(), limit, offset),
             )
         else:
             cursor.execute(
@@ -183,11 +185,11 @@ def _fetch_card_docs(cursor, language: str, limit: int, offset: int) -> list[dic
                 LEFT JOIN processed_cards pc
                   ON pc.card_id = jp.card_id
                  AND pc.extractor_version = %s
-                WHERE c.regulation_mark = ANY(%s)
+                WHERE c.regulation_mark = ANY(%s) {active}
                 ORDER BY c.card_id
                 LIMIT %s OFFSET %s
                 """,
-                (LOGIC_EXTRACTOR_VERSION, list(STANDARD_MARKS), limit, offset),
+                (LOGIC_EXTRACTOR_VERSION, standard_marks(), limit, offset),
             )
     else:
         cursor.execute(
@@ -197,12 +199,12 @@ def _fetch_card_docs(cursor, language: str, limit: int, offset: int) -> list[dic
                    '[]'::jsonb AS logic_predicates,
                    NULL::text AS logic_extractor_version,
                    NULL::text AS logic_source_card_id
-            FROM {table}
-            WHERE regulation_mark = ANY(%s)
+            FROM {table} c
+            WHERE c.regulation_mark = ANY(%s) {active}
             ORDER BY card_id
             LIMIT %s OFFSET %s
             """,
-            (list(STANDARD_MARKS), limit, offset),
+            (standard_marks(), limit, offset),
         )
     return [_card_doc(row, language) for row in cursor.fetchall()]
 
@@ -213,9 +215,11 @@ def _normalize_archetype(value: str | None) -> str:
     return text or "Unknown"
 
 
-def _fetch_meta_deck_docs(cursor, limit: int, offset: int) -> list[dict[str, Any]]:
+def _fetch_meta_deck_docs(cursor, limit: int, offset: int, deck_ids: list[str] | None = None) -> list[dict[str, Any]]:
+    # Retrieval reuses this exact projection to check only the top vector hits.
+    restriction = "WHERE d.deck_id = ANY(%s)" if deck_ids is not None else ""
     cursor.execute(
-        """
+        f"""
         SELECT d.deck_id, d.archetype, d.title, d.player_name, d.placement, d.source_region,
                d.deck_url, t.title AS tournament_title, t.date, t.players,
                jsonb_agg(
@@ -234,11 +238,12 @@ def _fetch_meta_deck_docs(cursor, limit: int, offset: int) -> list[dict[str, Any
         LEFT JOIN limitless_tournaments t ON t.tournament_id = d.tournament_id
         JOIN limitless_deck_cards c ON c.deck_id = d.deck_id AND c.language = 'jp' AND c.mode = 'normal'
         LEFT JOIN cards tw ON tw.card_id = c.local_tw_card_id
+        {restriction}
         GROUP BY d.deck_id, t.title, t.date, t.players
         ORDER BY COALESCE(t.date, DATE '1900-01-01') DESC, COALESCE(d.fetched_at, TIMESTAMP '1900-01-01') DESC
         LIMIT %s OFFSET %s
         """,
-        (limit, offset),
+        ((deck_ids,) if deck_ids is not None else ()) + (limit, offset),
     )
     docs = []
     for row in cursor.fetchall():
@@ -427,11 +432,11 @@ def _filter_changed_docs(cursor, docs: list[dict[str, Any]], model: str) -> tupl
     for doc in docs:
         wanted_hash = content_hash(doc["content"])
         cursor.execute(
-            "DELETE FROM ai_embeddings WHERE source_type = %s AND source_id = %s AND id <> %s",
-            (doc["source_type"], doc["source_id"], doc["id"]),
+            "DELETE FROM ai_embeddings WHERE source_type = %s AND source_id = %s AND language = %s AND id <> %s",
+            (doc["source_type"], doc["source_id"], doc["language"], doc["id"]),
         )
         stale_removed += max(cursor.rowcount or 0, 0)
-        cursor.execute("SELECT content_hash, model FROM ai_embeddings WHERE id = %s", (doc["id"],))
+        cursor.execute("SELECT content_hash, model FROM ai_embeddings WHERE id = %s AND embedding IS NOT NULL", (doc["id"],))
         row = cursor.fetchone()
         if row and row.get("content_hash") == wanted_hash and row.get("model") == model:
             unchanged += 1

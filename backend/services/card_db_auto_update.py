@@ -209,7 +209,10 @@ def run_daily_sync(max_new_tw: int = None, max_new_jp: int = None,
                 daemon=True,
             )
             t.start()
-            _wait_while_running(get_jp_status, 'JP crawl', poll_seconds=20)
+            # 等待實際工作執行緒，避免剛啟動、尚未設定 running 時提早結束。
+            t.join(timeout=max(60, int(config.AUTO_UPDATE_MAX_WAIT_SECONDS)))
+            if t.is_alive():
+                print(">>> [Card DB Auto Update] JP crawl still running; skipping wait", flush=True)
 
     auto_update_runs.record_run(
         service=SERVICE_NAME,

@@ -11,6 +11,7 @@ from bs4 import BeautifulSoup
 from urllib.parse import urljoin, urlparse, parse_qs, urlencode, urlunparse
 import config
 import database
+from services.regulation import standard_marks as _standard_marks
 
 # ==========================================
 # 全域狀態變數
@@ -276,7 +277,7 @@ def download_image(url, filename):
 # 參考 HTML 檔路徑 (fallback)
 # ==========================================
 _REFERENCE_HTML_PATH = os.path.join(
-    os.path.dirname(os.path.abspath(__file__)), '..', '..', '..', '參考資料', '擴充包彈窗完整HTML路徑.html'
+    os.path.dirname(os.path.abspath(__file__)), '..', '..', '..', '參考資料', 'HK', '擴充包彈窗完整HTML路徑.html'
 )
 
 # ==========================================
@@ -451,6 +452,46 @@ def fetch_expansion_meta():
     conn.close()
     log_update(f"已同步 {count} 個擴充包資訊 (含系列分組)")
     return expansion_map
+
+# HK/TW rarity[] values. Only use filters explicitly selected for this card;
+# the first option of an unfiltered search page says nothing about rarity.
+_RARITY_CODES = dict(enumerate((
+    'C', 'U', 'R', 'RR', 'RRR', 'PR', 'TR', 'SR', 'HR', 'UR', '-', 'K',
+    'A', 'AR', 'SAR', 'S', 'SSR', 'ACE', 'BWR', 'MUR', 'MA',
+), 1))
+
+
+def _detail_rarity(soup):
+    tag = soup.select_one('.rarity, .cardRarity, .rarityMark, [data-rarity]')
+    if tag:
+        image = tag.select_one('img[alt]')
+        value = (tag.get('data-rarity') or tag.get('alt') or
+                 (image.get('alt') if image else '') or tag.get_text(strip=True))
+    else:
+        selected = soup.select(".rarityOption input[name='rarity[]'][checked]")
+        if len(selected) != 1:
+            return ''
+        label = selected[0].find_parent(class_='rarityOption').select_one('label')
+        value = (label.get_text(strip=True) if label else '') or selected[0].get('value', '')
+    text = re.sub(r'^(?:稀有度|Rarity)\s*[:：]?\s*', '', str(value).strip(), flags=re.I)
+    return _RARITY_CODES.get(int(text), '') if text.isdecimal() else text
+
+
+def _evolution_targets(evo, name, evolves_from):
+    if not evo:
+        return ''
+    # The lists are nested. Exclude earlier stages and siblings of the active card.
+    active = evo.select_one('.step.active')
+    stage = active.find_parent('ul') if active else None
+    classes = stage.get('class', []) if stage else []
+    if 'third' in classes:
+        return ''
+    selector = '.evolutionStep.third .step a'
+    if 'second' not in classes:
+        selector += ', .evolutionStep.second .step a'
+    names = (a.get_text(strip=True) for a in evo.select(selector))
+    return ', '.join(dict.fromkeys(n for n in names if n and n not in (name, evolves_from)))
+
 
 def parse_detail_page(card_id):
     """
@@ -786,6 +827,7 @@ def parse_detail_page(card_id):
                 if '身高' not in text and len(text) > 5:
                     flavor_text = text
 
+        illustrator = soup.select_one('.illustrator a') or soup.select_one('.illustrator, .artist')
         return {
             'card_id': str(card_id), 'name': name, 'card_type': card_type,
             'sub_type': sub_type, 'super_type': super_type,
@@ -793,7 +835,9 @@ def parse_detail_page(card_id):
             'skills': skills, 'description': description,
             'weakness_type': weakness_type, 'weakness_value': weakness_val,
             'resistance_type': resistance_type, 'resistance_value': resistance_val,
-            'retreat_cost': retreat_cost, 'rarity': '',
+            'retreat_cost': retreat_cost, 'rarity': _detail_rarity(soup),
+            'artist': illustrator.get_text(strip=True) if illustrator else '',
+            'evolves_to': _evolution_targets(evo, name, evolves_from),
             'regulation_mark': regulation_mark,
             'evolution_stage': evolution_stage, 'evolves_from': evolves_from,
             'evolution_parents': evolution_parents,
@@ -804,31 +848,6 @@ def parse_detail_page(card_id):
     except Exception as e:
         log_update(f"解析錯誤 ID {card_id}: {e}")
         return None
-
-
-# 標準賽制字母快取（來源：regulation_settings 表）
-_STANDARD_MARKS_CACHE = None
-
-
-def _standard_marks():
-    global _STANDARD_MARKS_CACHE
-    if _STANDARD_MARKS_CACHE is not None:
-        return _STANDARD_MARKS_CACHE
-    marks = set()
-    conn = database.get_db_connection()
-    if conn:
-        try:
-            cur = conn.cursor()
-            cur.execute("SELECT mark FROM regulation_settings WHERE is_standard = TRUE")
-            marks = {str(r['mark']).strip().upper() for r in cur.fetchall() if r.get('mark')}
-        except Exception:
-            marks = set()
-        finally:
-            conn.close()
-    if not marks:
-        marks = {'F', 'G', 'H', 'I', 'J'}
-    _STANDARD_MARKS_CACHE = marks
-    return marks
 
 
 def _regulation_flag_for_mark(cursor, mark):
@@ -858,8 +877,8 @@ def cleanup_placeholder_cards():
             WHERE (
                     p.card_id LIKE 'placeholder::%'
                  OR p.card_id LIKE p.set_code || '\\_%' ESCAPE '\\'
-                 OR p.card_id LIKE 'prov\\_%' ESCAPE '\\'
             )
+              AND left(p.card_id, 5) <> 'prov_'
               AND EXISTS (
                   SELECT 1 FROM cards real
                   WHERE real.card_id ~ '^[0-9]+$'
@@ -952,7 +971,7 @@ def save_card_with_context(data, context):
                 resistance_value = EXCLUDED.resistance_value,
                 retreat_cost = EXCLUDED.retreat_cost,
                 skills_json = EXCLUDED.skills_json,
-                rarity = EXCLUDED.rarity,
+                rarity = COALESCE(NULLIF(EXCLUDED.rarity, ''), cards.rarity),
                 evolution_stage = EXCLUDED.evolution_stage,
                 evolves_from = EXCLUDED.evolves_from,
                 set_code = EXCLUDED.set_code,
@@ -1026,7 +1045,27 @@ def worker_robot(worker_id, q):
             log_update(f"Worker Error: {e}")
 
 
-def fetch_japanese_data(chinese_name):
+def _ptcgsp_match(cards_summary, set_code, set_number):
+    code = str(set_code or '').strip().upper()
+    number = str(set_number or '').split('/', 1)[0].strip()
+    if code and number:
+        for item in cards_summary:
+            if not isinstance(item, dict):
+                continue
+            info = item.get('set_f') or {}
+            candidate = info.get('code') if isinstance(info, dict) else None
+            if not item.get('uid') or str(candidate or item.get('set_code') or '').strip().upper() != code:
+                continue
+            # PTCGSP exposes the TW collector number in .../SV2a_F_010.jpg.
+            filename = urlparse(item.get('img_url_f') or '').path
+            match = re.search(r'(\d+)\.(?:jpe?g|png|webp)$', filename, re.I)
+            printed = match.group(1) if match else str(item.get('set_number') or '').split('/', 1)[0].strip()
+            if printed == number or (printed.isdecimal() and number.isdecimal() and int(printed) == int(number)):
+                return item
+    return cards_summary[0]
+
+
+def fetch_japanese_data(chinese_name, set_code=None, set_number=None):
     """從 PTCGSP 獲取日文資訊"""
     if not chinese_name: return None, None
     try:
@@ -1038,7 +1077,7 @@ def fetch_japanese_data(chinese_name):
         
         if not cards_summary: return None, None
         
-        uid = cards_summary[0].get('uid')
+        uid = _ptcgsp_match(cards_summary, set_code, set_number).get('uid')
         if not uid: return None, None
         
         resp_detail = requests.get(f"{JP_API_DETAIL_URL}{uid}", headers=JP_HEADERS, timeout=10)
@@ -1055,10 +1094,10 @@ def jp_worker_robot(worker_id, q):
     while True:
         try:
             task = q.get(timeout=3)
-            card_id, name = task
+            card_id, name, *printing = task
             
             # log_update(f"日文機器人 #{worker_id}: {name}")
-            jp_name, jp_id = fetch_japanese_data(name)
+            jp_name, jp_id = fetch_japanese_data(name, *printing)
             
             if jp_name or jp_id:
                 conn = database.get_db_connection()
@@ -1375,12 +1414,12 @@ def run_update_process(target_expansion_codes=None, target_regulations=None,
             cursor = conn.cursor()
             # 這裡只檢查本次更新範圍內的卡片，或者全域檢查，看需求
             # 為簡單起見，檢查所有缺資料的
-            cursor.execute("SELECT card_id, name FROM cards WHERE (japanese_name IS NULL OR japanese_name = '')")
+            cursor.execute("SELECT card_id, name, set_code, set_number FROM cards WHERE (japanese_name IS NULL OR japanese_name = '')")
             jp_missing = cursor.fetchall()
             if jp_missing:
                  with update_lock: UPDATE_STATE['total_tasks'] += len(jp_missing)
                  for row in jp_missing:
-                     jp_queue.put((row['card_id'], row['name']))
+                     jp_queue.put((row['card_id'], row['name'], row.get('set_code'), row.get('set_number')))
             conn.close()
 
         if not jp_queue.empty():

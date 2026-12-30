@@ -25,10 +25,17 @@ import uuid
 import config
 import database
 from services.crawler import crawler
+from services.regulation import invalidate_standard_marks
 from models import User
 from services.tcgdex.bridge import find_chinese_card, find_japanese_card, get_bridge
 from services.tcgdex.client import API_BASE as TCGDEX_API_BASE, get_client as get_tcgdex_client
 from services.deck_importer.card_resolver import resolve_variant, card_row_to_payload
+from services.deck_persistence import (
+    build_clear_imported_decks_sql,
+    build_public_deck_search_params,
+    serialize_deck_content,
+    parse_bool_flag as _parse_bool_flag,
+)
 from services.ai_assistant.assistant import get_assistant_job, run_assistant, start_assistant_job
 from services.logic_extractor.adapter import EXTRACTOR_VERSION as LOGIC_EXTRACTOR_VERSION
 from services.logic_extractor.adapter import backfill_gap_a_threshold_only
@@ -1783,7 +1790,7 @@ def refresh_card_detail(card_id):
 def save_deck():
     data = request.json
     name = data.get('name', '未命名牌組')
-    content = json.dumps(data.get('deck', []))
+    content = serialize_deck_content(data.get('deck', []))
     is_public = 1 if data.get('is_public', False) else 0
     
     # 獲取當前使用者的 ID (如果已登入)
@@ -1844,8 +1851,8 @@ def get_public_decks():
     cursor = conn.cursor()
     sql = "SELECT id, name, content, created_at FROM decks WHERE is_public = 1 ORDER BY created_at DESC LIMIT 20"
     if search_query:
-        sql = "SELECT id, name, content, created_at FROM decks WHERE is_public = 1 AND (name LIKE %s OR content LIKE %s) ORDER BY created_at DESC LIMIT 50"
-        cursor.execute(sql, ('%'+search_query+'%', '%'+search_query+'%'))
+        sql = "SELECT id, name, content, created_at FROM decks WHERE is_public = 1 AND (name LIKE %s OR content LIKE %s OR content LIKE %s) ORDER BY created_at DESC LIMIT 50"
+        cursor.execute(sql, build_public_deck_search_params(search_query))
     else: cursor.execute(sql)
     rows = cursor.fetchall()
     conn.close()
@@ -2226,6 +2233,7 @@ def update_regulation_settings():
             )
 
         conn.commit()
+        invalidate_standard_marks()
         conn.close()
         return jsonify({'success': True, 'message': '賽季設定已更新'})
     except Exception as e:
@@ -2841,18 +2849,34 @@ def review_card_binding():
 @main_bp.route('/api/admin/deck-update/clear', methods=['POST'])
 @admin_required
 def clear_all_imported_decks():
-    """刪除所有已匯入的牌組資料（imported_decks + deck_cards + id_mapping）"""
+    """刪除所有已匯入的牌組資料（imported_decks + deck_cards + deck_search_index）。
+
+    id_mapping（本地卡 → ptcgtw variant_id）預設**保留**：佢係 PTCG Live 匯出
+    (/api/tools/convert-live) 同日本牌組解析嘅樞紐，清牌組唔應該順手炸掉佢。
+    如真係要一併清除，必須明確傳 clear_id_mapping=true（JSON body 或 query string）。
+    """
+    payload = request.get_json(silent=True) or {}
+    if not isinstance(payload, dict):
+        return jsonify({'success': False, 'error': '請提供 JSON 物件'}), 400
+    clear_mapping = _parse_bool_flag(
+        payload.get('clear_id_mapping', request.args.get('clear_id_mapping')),
+        default=False,
+    )
     conn = database.get_db_connection()
     if not conn:
         return jsonify({'success': False, 'error': '資料庫錯誤'}), 500
     try:
         cursor = conn.cursor()
-        cursor.execute("DELETE FROM deck_cards")
-        cursor.execute("DELETE FROM id_mapping")
-        cursor.execute("DELETE FROM imported_decks")
+        statements = build_clear_imported_decks_sql(clear_id_mapping=clear_mapping)
+        for sql in statements:
+            cursor.execute(sql)
         conn.commit()
         conn.close()
-        return jsonify({'success': True, 'message': '已清除所有日本牌組資料（deck_cards + id_mapping + imported_decks）'})
+        if clear_mapping:
+            message = '已清除所有日本牌組資料（deck_cards + id_mapping + imported_decks）'
+        else:
+            message = '已清除所有日本牌組資料（deck_cards + imported_decks）；id_mapping 已保留以維持 PTCG Live 匯出'
+        return jsonify({'success': True, 'message': message, 'id_mapping_cleared': clear_mapping})
     except Exception as e:
         print(f"Error: {e}")
         conn.rollback()
@@ -3147,7 +3171,7 @@ def start_limitless_rematch():
         success, message, status = start_rematch(
             deck_ids=data.get('deck_ids'),
             limit=data.get('limit'),
-            use_tcgdex=bool(data.get('use_tcgdex', False)),
+            use_tcgdex=_parse_bool_flag(data.get('use_tcgdex')),
             languages=data.get('languages'),
         )
         return jsonify({'success': success, 'message': message, 'status': status})
@@ -4367,7 +4391,7 @@ def publish_workspace_deck(item_id):
         conn = database.get_db_connection()
         cursor = conn.cursor()
         
-        content_json = json.dumps(item.get('content', []))
+        content_json = serialize_deck_content(item.get('content', []))
         # 以 secrets 產生 ID，並在撞鍵時重試
         last_err = None
         for _ in range(5):

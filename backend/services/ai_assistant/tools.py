@@ -4,15 +4,14 @@ import json
 import os
 import re
 import threading
-import time
 from collections import Counter, defaultdict
 from typing import Any
 
 import config
 import database
 
-from .embeddings import embed_texts, vector_literal
-from .indexer import STANDARD_MARKS, ensure_ai_schema, parse_skills
+from .embeddings import embed_texts, get_embedding_config, matches_live_document, vector_literal
+from .indexer import _card_doc, _fetch_meta_deck_docs, ensure_ai_schema, parse_skills
 from .predicates import (
     card_matches_filter,
     hp_bounds_from_spec,
@@ -21,51 +20,18 @@ from .predicates import (
 )
 from services.logic_extractor.adapter import EXTRACTOR_VERSION as LOGIC_EXTRACTOR_VERSION
 from services.card_roles.tagger import FILTERABLE_PARAM_KEYS
+from services.card_name_overrides import lookup_energy_name
+from services.regulation import standard_marks as _standard_marks
 
 
 CARD_LIMIT = 20
 META_LIMIT = 10
-
-# regulation_settings 讀唔到時嘅標準賽制標記回退值。
-FALLBACK_STANDARD_MARKS = ("F", "G", "H", "I", "J")
-_STANDARD_MARKS_TTL = 300.0
-_STANDARD_MARKS_CACHE: dict[str, Any] = {"marks": None, "expires": 0.0}
-_STANDARD_MARKS_LOCK = threading.Lock()
 
 # pg_trgm 只探測一次；失敗就永遠行純 ILIKE 路徑，唔會再撞。
 _PG_TRGM_CACHE: dict[str, Any] = {"checked": False, "available": False, "reason": ""}
 _PG_TRGM_LOCK = threading.Lock()
 
 _CJK_RE = re.compile(r"[\u3400-\u9fff\uf900-\ufaff]")
-
-
-def _standard_marks() -> list[str]:
-    """由 regulation_settings(is_standard=TRUE) 讀標準標記，帶 5 分鐘快取。
-
-    DB 失敗或查無資料時回退 FALLBACK_STANDARD_MARKS，永不拋錯。
-    """
-    now = time.time()
-    cached = _STANDARD_MARKS_CACHE.get("marks")
-    if cached and float(_STANDARD_MARKS_CACHE.get("expires") or 0) > now:
-        return list(cached)
-    marks: list[str] = []
-    conn = database.get_db_connection()
-    if conn:
-        try:
-            cursor = conn.cursor()
-            cursor.execute("SELECT mark FROM regulation_settings WHERE is_standard = TRUE ORDER BY mark")
-            marks = [str(row.get("mark") or "").strip().upper() for row in cursor.fetchall()]
-            marks = [mark for mark in marks if mark]
-        except Exception as exc:
-            print(f"[ai_tools] WARNING: regulation_settings 讀取失敗：{exc}（回退 {FALLBACK_STANDARD_MARKS}）", flush=True)
-        finally:
-            conn.close()
-    if not marks:
-        marks = list(FALLBACK_STANDARD_MARKS)
-    with _STANDARD_MARKS_LOCK:
-        _STANDARD_MARKS_CACHE["marks"] = list(marks)
-        _STANDARD_MARKS_CACHE["expires"] = now + _STANDARD_MARKS_TTL
-    return marks
 
 
 def _ensure_pg_trgm(conn) -> tuple[bool, str]:
@@ -290,7 +256,7 @@ def _logic_join_sql(language: str, table_alias: str = "c") -> str:
 
 def _normalize_marks(filters: dict[str, Any] | None = None) -> list[str]:
     standard = _standard_marks()
-    allowed = set(standard) | set(FALLBACK_STANDARD_MARKS)
+    allowed = set(standard)
     raw = (filters or {}).get("standard_marks") or (filters or {}).get("regulation_marks") or standard
     marks = [str(mark).strip().upper() for mark in raw if str(mark).strip()]
     marks = [mark for mark in marks if mark in allowed]
@@ -990,19 +956,19 @@ def semantic_search_cards(query: str, limit: int = CARD_LIMIT, filters: dict[str
                 vector = embed_texts([query])[0]
                 cursor.execute(
                     """
-                    SELECT source_id, language, title, metadata, 1 - (embedding <=> %s::vector) AS score
+                    SELECT source_id, content_hash, 1 - (embedding <=> %s::vector) AS score
                     FROM ai_embeddings
                     WHERE source_type = 'card'
-                      AND language = %s
+                      AND language = %s AND model = %s AND embedding IS NOT NULL
                       AND metadata->>'regulation_mark' = ANY(%s)
                     ORDER BY embedding <=> %s::vector
                     LIMIT %s
                     """,
-                    (vector_literal(vector), language, marks, vector_literal(vector), vector_fetch),
+                    (vector_literal(vector), language, get_embedding_config()["embedding_model"], marks, vector_literal(vector), vector_fetch),
                 )
                 rows = cursor.fetchall()
-                ids = [row["source_id"] for row in rows]
-                score_by_id = {row["source_id"]: float(row["score"] or 0) for row in rows}
+                hits = {row["source_id"]: row for row in rows}
+                ids = list(hits)
                 if ids:
                     table = "jp_cards" if language == "jp" else "cards"
                     logic_ready = _logic_columns_ready(cursor)
@@ -1020,12 +986,13 @@ def semantic_search_cards(query: str, limit: int = CARD_LIMIT, filters: dict[str
                     by_id = {row["card_id"]: row for row in cursor.fetchall()}
                     for cid in ids:
                         row = by_id.get(cid)
-                        if row:
+                        if row and matches_live_document(hits[cid], _card_doc(row, language)):
                             payload = _card_payload(row, language, len(vector_cards) < 8)
-                            payload["semantic_score"] = round(score_by_id.get(cid, 0), 4)
-                            vector_scores[str(cid)] = float(score_by_id.get(cid, 0))
+                            score = float(hits[cid].get("score") or 0)
+                            payload["semantic_score"] = round(score, 4)
+                            vector_scores[str(cid)] = score
                             vector_cards.append(payload)
-                else:
+                if not vector_cards:
                     degraded_reason = "semantic_empty_fallback_keyword"
             else:
                 degraded_reason = "semantic_empty_fallback_keyword"
@@ -1077,13 +1044,34 @@ def get_card_detail(card_id: str, language: str = "tw") -> dict[str, Any] | None
             SELECT {select_sql}
             FROM {table} c
             {logic_join}
-            WHERE c.card_id = %s AND c.regulation_mark = ANY(%s)
+            WHERE c.card_id = %s
             LIMIT 1
             """,
-            ((LOGIC_EXTRACTOR_VERSION,) if logic_ready else ()) + (card_id, _standard_marks()),
+            ((LOGIC_EXTRACTOR_VERSION,) if logic_ready else ()) + (card_id,),
         )
         row = cursor.fetchone()
-        return _card_payload(row, language, True) if row else None
+        if not row:
+            return None
+        marks = _standard_marks()
+        if str(row.get("regulation_mark") or "").strip().upper() not in marks:
+            basic = row.get("card_type") == "Energy" and _is_basic_energy_name(row.get("name"))
+            if not basic:
+                # Preserve the exact artwork referenced by Limitless. A deck reference
+                # alone is not proof of legality, nor is a Pokémon name alone.
+                cursor.execute(
+                    f"""SELECT 1 FROM {table} old JOIN {table} current_print
+                          ON current_print.name = old.name AND current_print.card_type = old.card_type
+                        WHERE old.card_id = %s AND current_print.regulation_mark = ANY(%s)
+                          AND (old.card_type IN ('Trainer', 'Energy') OR (
+                              current_print.hp = old.hp AND current_print.element_type = old.element_type
+                              AND current_print.skills_json = old.skills_json
+                              AND old.skills_json::text NOT IN ('[]', '{{}}')
+                          )) LIMIT 1""",
+                    (card_id, marks),
+                )
+                if not cursor.fetchone():
+                    return None
+        return _card_payload(row, language, True)
     finally:
         conn.close()
 
@@ -1102,17 +1090,25 @@ def _meta_from_embedding(query: str, source_types: list[str], limit: int) -> lis
         cursor = conn.cursor()
         cursor.execute(
             """
-            SELECT source_type, source_id, title, content, metadata, 1 - (embedding <=> %s::vector) AS score
+            SELECT source_type, source_id, title, content_hash, metadata, 1 - (embedding <=> %s::vector) AS score
             FROM ai_embeddings
-            WHERE source_type = ANY(%s)
+            WHERE source_type = ANY(%s) AND model = %s AND embedding IS NOT NULL
             ORDER BY embedding <=> %s::vector
             LIMIT %s
             """,
-            (vector_literal(vector), source_types, vector_literal(vector), limit),
+            (vector_literal(vector), source_types, get_embedding_config()["embedding_model"], vector_literal(vector), limit),
         )
+        rows = cursor.fetchall()
+        ids = [row["source_id"] for row in rows if row["source_type"] == "meta_deck"]
+        live = {doc["source_id"]: doc for doc in _fetch_meta_deck_docs(cursor, len(ids), 0, ids)} if ids else {}
         results = []
-        for row in cursor.fetchall():
+        for row in rows:
             metadata = row.get("metadata") or {}
+            if row["source_type"] == "meta_deck":
+                doc = live.get(row["source_id"])
+                if not matches_live_document(row, doc) or not doc["metadata"].get("cards"):
+                    continue
+                metadata = doc["metadata"]  # live URLs, dates and printings even if text is unchanged
             if isinstance(metadata, str):
                 try:
                     metadata = json.loads(metadata)
@@ -1136,14 +1132,29 @@ def _meta_from_embedding(query: str, source_types: list[str], limit: int) -> lis
 def search_meta_decks(archetype_or_query: str, limit: int = META_LIMIT) -> list[dict[str, Any]]:
     query = str(archetype_or_query or "").strip()
     limit = max(1, min(int(limit or META_LIMIT), META_LIMIT))
-    semantic, semantic_notes = _split_diagnostics(_meta_from_embedding(query, ["meta_deck"], limit))
-    if semantic:
-        return [_meta_reference_from_embedding(item) for item in semantic] + semantic_notes
+    # Always query the live tables: even a valid vector index can be incomplete.
+    live, live_notes = _split_diagnostics(_keyword_meta_decks(query, limit))
+    if not query:
+        return live + live_notes
+    semantic, notes = _split_diagnostics(_meta_from_embedding(query, ["meta_deck"], limit))
+    by_id = {row["deck_id"]: row for row in live if row.get("deck_id")}
+    for item in semantic:
+        ref = _meta_reference_from_embedding(item)
+        deck_id = ref.get("deck_id")
+        if not deck_id or not ref.get("cards"):
+            continue
+        if deck_id in by_id:
+            by_id[deck_id].update(cards=ref["cards"], score=ref["score"])
+        else:
+            by_id[deck_id] = ref
+    return list(by_id.values())[:limit] + live_notes + notes
 
+
+def _keyword_meta_decks(query: str, limit: int) -> list[dict[str, Any]]:
     terms = _meta_query_terms(query)
     conn = database.get_db_connection()
     if not conn:
-        return semantic_notes + [_degraded_note("db_unavailable")]
+        return [_degraded_note("db_unavailable")]
     try:
         cursor = conn.cursor()
         if not terms:
@@ -1476,7 +1487,7 @@ def _normalize_limitless_deck_card(card: dict[str, Any], language: str) -> dict[
 
 
 def summarize_meta_archetype(query: str) -> dict[str, Any]:
-    semantic = _meta_from_embedding(query, ["meta_archetype"], 3)
+    semantic, _ = _split_diagnostics(_meta_from_embedding(query, ["meta_archetype"], 3))
     if semantic:
         ref = _meta_reference_from_embedding(semantic[0])
         return {
@@ -1487,7 +1498,7 @@ def summarize_meta_archetype(query: str) -> dict[str, Any]:
             "sample_decks": ref.get("sample_decks") or [],
         }
 
-    decks = search_meta_decks(query, 10)
+    decks, _ = _split_diagnostics(search_meta_decks(query, 10))
     card_counter = Counter()
     for deck in decks:
         # embedding 路徑回傳 cards、關鍵字路徑回傳 matched_cards，
@@ -1526,10 +1537,11 @@ def analyze_current_deck(deck: list[dict[str, Any]]) -> dict[str, Any]:
         for name, count in names.items()
         if count > 4 and not _is_basic_energy_name(name)
     ]
+    standard = set(_standard_marks())
     non_standard = [
         {"name": card.get("name"), "regulation_mark": card.get("regulation_mark")}
         for card in deck
-        if str(card.get("regulation_mark") or "").strip().upper() not in set(_standard_marks())
+        if str(card.get("regulation_mark") or "").strip().upper() not in standard
         and not _is_basic_energy_name(card.get("name"))
     ]
     return {
@@ -1544,8 +1556,8 @@ def analyze_current_deck(deck: list[dict[str, Any]]) -> dict[str, Any]:
 
 
 def _is_basic_energy_name(name: Any) -> bool:
-    text = str(name or "")
-    return "基本" in text and "能量" in text or "Basic" in text and "Energy" in text
+    text = str(name or "").strip()
+    return bool(lookup_energy_name(text) or re.fullmatch(r"基本.*(?:能量|エネルギー)|Basic .*Energy", text, re.I))
 
 
 def _find_card_for_action(name: str, language: str = "tw") -> dict[str, Any] | None:
