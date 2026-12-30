@@ -6,7 +6,8 @@ from collections.abc import Callable, Iterable, Mapping
 from typing import TypedDict
 
 from ._db import Connection
-from .hub import CardIdentityHub, LiveCode, live_from_alias
+from .hooks import try_hub
+from .hub import CardIdentityHub, LiveCode, basic_live_code, live_from_alias
 from .keys import classify_basic_energy, parse_ptcgl_line
 from .rules import Card, supertype, text
 
@@ -34,6 +35,16 @@ def _remote_code(value: str | Card | None) -> LiveCode | None:
     return None
 
 
+def _local_code(hub: CardIdentityHub, item: Card) -> LiveCode | None:
+    raw = text(item.get('card_id'))
+    logical = item.get('logical_card_key')
+    if not (logical or item.get('set_code')) and item.get('japanese_name'):
+        logical = hub.resolve_to_logical(card_id=raw, jp_name=item['japanese_name'])
+    return hub.resolve_to_ptcgl(tw_card_id=raw, logical_card_key=logical,
+                                 jp_set_code=item.get('set_code'), jp_set_number=item.get('set_number'),
+                                 tw_name=text(item.get('name')), card_type=item.get('card_type'))
+
+
 def export_tw_deck_to_ptcgl(deck_items: Iterable[Card], hub: CardIdentityHub | None = None, *,
                              conn: Connection | None = None, allow_remote_fallback: bool = False,
                              remote_fallback_fn: RemoteFallback | None = None) -> LiveExport:
@@ -43,11 +54,14 @@ def export_tw_deck_to_ptcgl(deck_items: Iterable[Card], hub: CardIdentityHub | N
     quantity-free code, a single Live line or None. Input quantity always wins.
     Section headers count distinct lines; Total Cards counts only exported copies.
     Resolution lists contain one entry per input row, before identical lines merge.
+    With conn and an explicit fallback, isolate each optional lookup for legacy DBs.
+    An explicitly supplied hub retains strict errors and caller-owned transactions.
     """
     if hub is None:
         if conn is None:
             raise ValueError('Supply hub or conn')
-        hub = CardIdentityHub(conn)
+        if not allow_remote_fallback or remote_fallback_fn is None:
+            hub = CardIdentityHub(conn)
     sections: dict[str, Counter[str]] = {k: Counter() for k in ('pokemon', 'trainer', 'energy')}
     local, remote, missing, warnings = [], [], [], []
     total = 0
@@ -58,12 +72,13 @@ def export_tw_deck_to_ptcgl(deck_items: Iterable[Card], hub: CardIdentityHub | N
         if count <= 0:
             raise ValueError('Deck counts must be positive')
         total += count
-        logical = item.get('logical_card_key')
-        if not (logical or item.get('set_code')) and item.get('japanese_name'):
-            logical = hub.resolve_to_logical(card_id=raw, jp_name=item['japanese_name'])
-        live = hub.resolve_to_ptcgl(tw_card_id=raw, logical_card_key=logical,
-                                    jp_set_code=item.get('set_code'), jp_set_number=item.get('set_number'),
-                                    tw_name=name, card_type=item.get('card_type'))
+        if hub is not None:
+            live = _local_code(hub, item)
+        else:
+            # Never replay a whole deck remotely because a single lookup failed.
+            basic = classify_basic_energy(name, item.get('card_type'))
+            live = (basic_live_code('energy::basic::' + basic.element) if basic and basic.ptcgl_code
+                    else try_hub(conn, _local_code, item))
         bucket = local
         if not live and allow_remote_fallback and remote_fallback_fn is not None:
             bucket = remote

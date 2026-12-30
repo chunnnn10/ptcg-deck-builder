@@ -57,7 +57,8 @@ def backfill_jp_cards(conn: _db.Connection, hub: CardIdentityHub) -> int:
     return count
 
 
-def _link(hub: CardIdentityHub, row: dict) -> bool:
+def link_limitless_pair(hub: CardIdentityHub, row: dict) -> bool:
+    """Shared by offline backfill and the live updater after slot alignment."""
     pivot = make_jp_pivot_key(row.get('jp_set_code'), row.get('jp_set_number'))
     en_key = make_jp_pivot_key(row.get('en_set_code'), row.get('en_set_number'))
     if not pivot or not en_key or not text(row.get('en_name')):
@@ -79,7 +80,7 @@ def _link(hub: CardIdentityHub, row: dict) -> bool:
 
 def backfill_limitless_mappings(conn: _db.Connection, hub: CardIdentityHub) -> int:
     """Link known JP pivots; leave unanchored legacy rows available for lookup/retry."""
-    return sum(_link(hub, row) for row in _legacy(conn, 'limitless_card_mapping'))
+    return sum(link_limitless_pair(hub, row) for row in _legacy(conn, 'limitless_card_mapping'))
 
 
 def backfill_limitless_deck_pairs(conn: _db.Connection, hub: CardIdentityHub) -> int:
@@ -96,7 +97,7 @@ def backfill_limitless_deck_pairs(conn: _db.Connection, hub: CardIdentityHub) ->
          AND en.line_order=jp.line_order AND en.count=jp.count
         WHERE jp.language='jp' AND en.language='en' AND jp.count>0
         ORDER BY jp_set_code, jp_set_number, en_set_code, en_set_number''')
-    return sum(_link(hub, pair) for pair in pairs)
+    return sum(link_limitless_pair(hub, pair) for pair in pairs)
 
 
 def backfill_id_mapping(conn: _db.Connection, hub: CardIdentityHub) -> int:

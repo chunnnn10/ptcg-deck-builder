@@ -8,6 +8,10 @@ from datetime import datetime
 
 import config
 import database
+from services.card_identity import _db
+from services.card_identity.backfill import link_limitless_pair
+from services.card_identity.hooks import local_identity, try_hub
+from services.card_identity.keys import make_jp_pivot_key
 from services.tcgdex.client import get_client as get_tcgdex_client
 
 from .schema import LIMITLESS_SCHEMA_SQL
@@ -612,13 +616,15 @@ def find_local_jp_card(cursor, set_code: str | None, set_number: str | None, car
     return None
 
 
-def find_local_tw_card(cursor, set_code: str | None, set_number: str | None, card_name: str | None = None, section: str | None = None) -> str | None:
+def find_local_tw_card(cursor, set_code: str | None, set_number: str | None, card_name: str | None = None,
+                       section: str | None = None, *, language='jp', use_tcgdex=True) -> str | None:
     row = resolve_local_tw_card_row(cursor, {
+        "language": language,
         "set_code": set_code,
         "set_number": set_number,
         "card_name": card_name,
         "section": section,
-    })
+    }, use_tcgdex=use_tcgdex)
     return row["card_id"] if row else None
 
 
@@ -753,8 +759,29 @@ def find_local_tw_card_row_by_name(cursor, card_name: str | None, section: str |
     return _find_tw_row_via_tcgdex_name(cursor, raw_name, card_type)
 
 
+def _hub_tw_row(cursor, card: dict) -> dict | None:
+    """Resolve merged sets and alt-arts locally. Never persist an unjoinable Hub ID."""
+    def lookup(hub):
+        code = card.get('set_code') or card.get('jp_set_code')
+        number = card.get('set_number') or card.get('jp_set_number')
+        name = card.get('card_name') or card.get('jp_card_name') or card.get('jp_name')
+        pivot = make_jp_pivot_key(code, number)
+        if card.get('language') == 'en':
+            printing = hub.resolve_to_tw_printing(external_source='limitless_en', external_key=pivot, en_name=name)
+        else:
+            printing = hub.resolve_to_tw_printing(jp_set_code=code, jp_set_number=number, jp_name=name,
+                                                  external_source='limitless_jp', external_key=pivot)
+        if printing:
+            row = _db.one(hub.conn, 'SELECT * FROM cards WHERE card_id=%s', printing['card_id'])
+            if row and row.get('source') != 'replaced' and not row.get('replaced_by'):
+                return row
+        return None
+
+    return try_hub(getattr(cursor, 'connection', None), lookup)
+
+
 def resolve_local_tw_card_row(cursor, card: dict | None, use_tcgdex: bool = True) -> dict | None:
-    """6 層對卡：local_tw_card_id → set/number → 按名 →（use_tcgdex 時）tcgdex 名稱搜尋。"""
+    """local_tw_card_id → Hub → set/number → 按名 →（use_tcgdex 時）tcgdex 名稱搜尋。"""
     card = card or {}
     tw_id = card.get("local_tw_card_id") or card.get("tw_card_id")
     if tw_id:
@@ -762,6 +789,9 @@ def resolve_local_tw_card_row(cursor, card: dict | None, use_tcgdex: bool = True
         row = cursor.fetchone()
         if row:
             return row
+    row = _hub_tw_row(cursor, card)
+    if row:
+        return row
     row = find_local_tw_card_row(cursor, card.get("set_code") or card.get("jp_set_code"), card.get("set_number") or card.get("jp_set_number"))
     if row:
         return row
@@ -826,7 +856,7 @@ def find_local_tw_candidates(cursor, set_code: str | None, set_number: str | Non
     return rows[:limit]
 
 
-def save_decklist(cursor, deck_id: str, parsed: dict) -> None:
+def save_decklist(cursor, deck_id: str, parsed: dict, *, use_tcgdex: bool = True) -> None:
     language = parsed["language"]
     mode = parsed["mode"]
     raw_column = f"raw_{language}_{'bling' if mode == 'bling' else 'text'}"
@@ -860,18 +890,14 @@ def save_decklist(cursor, deck_id: str, parsed: dict) -> None:
 
     for card in parsed.get("cards", []):
         local_jp_card_id = None
-        local_tw_card_id = None
         if language == "jp":
             local_jp_card_id = find_local_jp_card(
                 cursor, card.get("set_code"), card.get("set_number"), card.get("card_name"),
             )
-            local_tw_card_id = find_local_tw_card(
-                cursor, card.get("set_code"), card.get("set_number"), card.get("card_name"), card.get("section"),
-            )
-        else:
-            local_tw_card_id = find_local_tw_card(
-                cursor, card.get("set_code"), card.get("set_number"), card.get("card_name"), card.get("section"),
-            )
+        local_tw_card_id = find_local_tw_card(
+            cursor, card.get("set_code"), card.get("set_number"), card.get("card_name"), card.get("section"),
+            language=language, use_tcgdex=use_tcgdex,
+        )
         cursor.execute(
             """
             INSERT INTO limitless_deck_cards (
@@ -912,6 +938,7 @@ def create_mappings_for_deck(cursor, deck_id: str, mode: str) -> int:
     cursor.execute(
         """
         SELECT
+            jp.section, jp.local_tw_card_id,
             jp.set_code AS jp_set_code, jp.set_number AS jp_set_number, jp.card_name AS jp_name,
             en.set_code AS en_set_code, en.set_number AS en_set_number, en.card_name AS en_name
         FROM limitless_deck_cards jp
@@ -925,10 +952,12 @@ def create_mappings_for_deck(cursor, deck_id: str, mode: str) -> int:
           AND jp.language = 'jp'
           AND en.language = 'en'
           AND jp.mode = %s
+          AND jp.count > 0
           AND COALESCE(jp.set_code, '') <> ''
           AND COALESCE(jp.set_number, '') <> ''
           AND COALESCE(en.set_code, '') <> ''
           AND COALESCE(en.set_number, '') <> ''
+        ORDER BY jp.set_code, jp.set_number, en.set_code, en.set_number
         """,
         (deck_id, mode),
     )
@@ -959,6 +988,15 @@ def create_mappings_for_deck(cursor, deck_id: str, mode: str) -> int:
                 deck_id,
             ),
         )
+    # Share the backfill's linking rules, but never scan or relink other decks.
+    # A bad pair must not roll back either the legacy mapping or another slot.
+    def harvest(hub, row):
+        if row.get('local_tw_card_id'):
+            local_identity(hub, row['local_tw_card_id'])
+        link_limitless_pair(hub, row)
+
+    for row in rows:
+        try_hub(getattr(cursor, 'connection', None), harvest, row)
     return len(rows)
 
 
@@ -1307,8 +1345,8 @@ def list_decks(q: str = "", page: int = 1, sort: str = "date", region: str = "",
         conn.close()
 
 
-def _tw_card_from_limitless_card(cursor, card: dict) -> tuple[dict | None, list[dict]]:
-    row = resolve_local_tw_card_row(cursor, card)
+def _tw_card_from_limitless_card(cursor, card: dict, use_tcgdex: bool = True) -> tuple[dict | None, list[dict]]:
+    row = resolve_local_tw_card_row(cursor, card, use_tcgdex=use_tcgdex)
     if row:
         persist_local_tw_binding(cursor, card, row.get("card_id"))
     candidates = find_local_tw_candidates(
@@ -1317,7 +1355,11 @@ def _tw_card_from_limitless_card(cursor, card: dict) -> tuple[dict | None, list[
         card.get("set_number") or card.get("jp_set_number"),
         card_name=card.get("card_name") or card.get("jp_card_name"),
         section=card.get("section"),
+        use_tcgdex=False,  # resolution already tried the permitted fallbacks
     )
+    if row and not any(c['card_id'] == row['card_id'] for c in candidates):
+        candidates.insert(0, {k: row.get(k) for k in ('card_id', 'name', 'image_file', 'set_code', 'set_number')})
+        candidates = candidates[:5]
     return (_card_payload_from_row(row, "images") if row else None), candidates
 
 
@@ -1332,9 +1374,9 @@ def _copy_limitless_base(card: dict) -> dict:
     return base
 
 
-def _tw_detail_card(cursor, jp_card: dict) -> dict:
-    tw_card, candidates = _tw_card_from_limitless_card(cursor, jp_card)
-    if not tw_card:
+def _tw_detail_card(cursor, jp_card: dict, use_tcgdex: bool = True) -> dict:
+    tw_card, candidates = _tw_card_from_limitless_card(cursor, jp_card, use_tcgdex=use_tcgdex)
+    if not tw_card and use_tcgdex:
         energy_row = _find_basic_energy_tw_row(cursor, jp_card.get("card_name"))
         tw_card = _card_payload_from_row(energy_row, "images") if energy_row else None
     result = {
@@ -1524,19 +1566,19 @@ def _find_tw_by_tcgdex(cursor, jp_card: dict) -> dict | None:
     return None
 
 
-def _tw_import_card(cursor, joined_row: dict) -> dict | None:
+def _tw_import_card(cursor, joined_row: dict, use_tcgdex: bool = True) -> dict | None:
     """匯入用嘅對卡：joined query 已對到就直接用，缺先走完整匹配鏈 + tcgdex fallback。"""
     if joined_row.get("tw_card_id"):
         # LEFT JOIN 已帶齊 cards 欄位，唔使再逐張 SELECT
         return _tw_card_from_joined_row(joined_row, include_debug=True)
-    row = resolve_local_tw_card_row(cursor, joined_row)
+    row = resolve_local_tw_card_row(cursor, joined_row, use_tcgdex=use_tcgdex)
     if not row:
         return None
     persist_local_tw_binding(cursor, joined_row, row.get("card_id"))
     return _card_payload_from_row(row, "images")
 
 
-def import_deck(deck_id: str, language: str = "tw", mode: str = "normal") -> dict:
+def import_deck(deck_id: str, language: str = "tw", mode: str = "normal", *, use_tcgdex: bool = True) -> dict:
     if language != "tw":
         return {"success": False, "error": "Only Traditional Chinese import is supported"}
     mode = mode if mode in ("normal", "bling") else "normal"
@@ -1575,13 +1617,13 @@ def import_deck(deck_id: str, language: str = "tw", mode: str = "normal") -> dic
             )
             joined_rows = [dict(row) for row in cursor.fetchall()]
 
-            # 逐行對卡（先 local_tw_card_id → set/number → 按名 → tcgdex），結果同 logic 都 batch 化
+            # 逐行對卡（先 local_tw_card_id → Hub → set/number → 按名 → tcgdex），結果同 logic 都 batch 化
             resolved = {}
             logic_ids = []
             seen_logic_ids = set()
             for row in joined_rows:
-                tw_card = _tw_import_card(cursor, row)
-                if not tw_card or not tw_card.get("card_id"):
+                tw_card = _tw_import_card(cursor, row, use_tcgdex=use_tcgdex)
+                if use_tcgdex and not (tw_card and tw_card.get("card_id")):
                     tw_card = _find_tw_by_tcgdex(cursor, row)
                     # tcgdex 對到而 cards 表真係有呢張卡，先寫入綁定；
                     # 純 tcgdex payload（cards 表冇）唔寫，避免 JOIN 唔到的死綁定
@@ -1724,7 +1766,8 @@ def _slim_limitless_card(card: dict, include_debug: bool = False) -> dict:
     return result
 
 
-def get_deck_cards(deck_id: str, language: str = "tw", mode: str = "normal", include_debug: bool = False) -> dict:
+def get_deck_cards(deck_id: str, language: str = "tw", mode: str = "normal", include_debug: bool = False,
+                   *, use_tcgdex: bool = True) -> dict:
     ensure_schema()
     language = language if language in ("tw", "jp", "en") else "tw"
     mode = mode if mode in ("normal", "bling") else "normal"
@@ -1773,8 +1816,15 @@ def get_deck_cards(deck_id: str, language: str = "tw", mode: str = "normal", inc
                         "tw_set_number", "tw_skills_json",
                     ):
                         card.pop(key, None)
-                    tw_card = _tw_detail_card(cursor, card)
+                    tw_card = _tw_detail_card(cursor, card, use_tcgdex=use_tcgdex)
                 else:
+                    # The slim view bypasses the detail resolver. Keep it read-only and offline.
+                    if not card.get('tw_card_id'):
+                        local = _hub_tw_row(cursor, card)
+                        if local:
+                            card.update({'tw_' + key: local.get(key) for key in (
+                                'card_id', 'name', 'card_type', 'sub_type', 'hp', 'element_type',
+                                'image_file', 'rarity', 'set_code', 'set_number', 'skills_json')})
                     tw_card = _tw_card_from_joined_row(card, include_debug=False)
                 cards.append(_slim_limitless_card(tw_card, include_debug=include_debug))
             else:
@@ -1802,7 +1852,7 @@ def get_deck_cards(deck_id: str, language: str = "tw", mode: str = "normal", inc
         conn.close()
 
 
-def get_deck_detail(deck_id: str) -> dict:
+def get_deck_detail(deck_id: str, *, use_tcgdex: bool = True) -> dict:
     ensure_schema()
     conn = database.get_db_connection()
     if not conn:
@@ -1843,7 +1893,7 @@ def get_deck_detail(deck_id: str) -> dict:
                 jp_rows.append(card)
 
         for jp_card in jp_rows:
-            cards["tw"][jp_card["mode"]].append(_tw_detail_card(cursor, jp_card))
+            cards["tw"][jp_card["mode"]].append(_tw_detail_card(cursor, jp_card, use_tcgdex=use_tcgdex))
         conn.commit()
 
         cursor.execute(

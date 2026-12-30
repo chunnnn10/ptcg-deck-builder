@@ -429,14 +429,20 @@ class CardIdentityHub:
                 return None
         anchor = alias or self._pivot(pivot)
         key = (anchor or {}).get('logical_card_key') or logical_card_key
-        if not key:
-            key = self.resolve_to_logical(jp_name=jp_name, en_name=en_name)
         if key:
             result = self._tw(key, pivot, (anchor or {}).get('printing_id'))
             if result:
                 return result
         if pivot:
-            return next(legacy_at_pivot(self.conn, 'cards', *pivot.split(':', 1)), None)
+            # A partial backfill can make a shared name look unique. Prefer the
+            # exact legacy JP number over a name-only hit for different rules.
+            legacy = next(legacy_at_pivot(self.conn, 'cards', *pivot.split(':', 1)), None)
+            if legacy:
+                return legacy
+        if not key and (jp_name or en_name):
+            key = self.resolve_to_logical(jp_name=jp_name, en_name=en_name)
+            if key:
+                return self._tw(key)
         return None
 
     def resolve_to_ptcgl(self, tw_card_id: str | None = None, logical_card_key: str | None = None,

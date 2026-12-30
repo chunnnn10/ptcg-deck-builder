@@ -24,10 +24,13 @@ import uuid
 
 import config
 import database
+from services.card_identity import _db, export_contract_from_db, export_tw_deck_to_ptcgl, run_full_backfill
+from services.card_identity.hooks import try_hub
+from services.card_identity.keys import make_jp_pivot_key, parse_ptcgl_line
 from services.crawler import crawler
 from services.regulation import invalidate_standard_marks
 from models import User
-from services.tcgdex.bridge import find_chinese_card, find_japanese_card, get_bridge
+from services.tcgdex.bridge import find_chinese_card, find_japanese_card, get_bridge, record_tcgdex_card_to_hub
 from services.tcgdex.client import API_BASE as TCGDEX_API_BASE, get_client as get_tcgdex_client
 from services.deck_importer.card_resolver import resolve_variant, card_row_to_payload
 from services.deck_persistence import (
@@ -138,9 +141,12 @@ def _tcgdex_search_cross_lang(query: str, source_lang: str, target_lang: str,
         tcgdex_cards = bridge.search_and_get_target_only(
             query, source_lang, target_lang, limit=limit
         )
+        _record_tcgdex_results(tcgdex_cards, target_lang)
         results = []
         for tc in tcgdex_cards:
             converted = _tcgdex_to_local_card(tc, count=1)
+            if target_lang == 'ja':
+                converted[0]['card_id'] = 'jp' + converted[0]['card_id']
             results.extend(converted)
         return results
     except Exception:
@@ -480,6 +486,19 @@ def batch_logic_payloads(cursor, card_rows_or_ids):
             select_fields.append((column, "NULL::text"))
     cte_select = ", ".join(f"{expr} AS {name}" for name, expr in select_fields)
     final_select = ", ".join(name for name, _ in select_fields)
+
+    def sibling_logic(hub):
+        placeholders = ','.join(['%s'] * len(lookup_ids))
+        return list(_db.rows(hub.conn, f"""
+            SELECT tw.legacy_card_id AS lookup_id, pc.card_id AS processed_card_id, {cte_select}
+            FROM card_printings tw JOIN card_printings jp ON jp.logical_card_key=tw.logical_card_key
+            JOIN processed_cards pc ON pc.card_id=jp.legacy_card_id
+            WHERE tw.source_system='official_tw' AND jp.source_system='official_jp'
+              AND tw.legacy_card_id IN ({placeholders})
+            ORDER BY CASE WHEN tw.jp_pivot_key=jp.jp_pivot_key THEN 0 ELSE 1 END, jp.printing_id
+        """, *lookup_ids))
+
+    siblings = try_hub(getattr(cursor, 'connection', None), sibling_logic) or []
     cursor.execute(
         f"""
         WITH candidate_logic AS (
@@ -497,14 +516,16 @@ def batch_logic_payloads(cursor, card_rows_or_ids):
             JOIN processed_cards pc ON pc.card_id = j.card_id
             WHERE c.card_id = ANY(%s)
         )
-        SELECT lookup_id, processed_card_id, {final_select}
+        SELECT lookup_id, processed_card_id, priority, {final_select}
         FROM candidate_logic
         ORDER BY priority, lookup_id, processed_card_id
         """,
         (lookup_ids, lookup_ids),
     )
     logic_by_id = {}
-    for row in cursor.fetchall():
+    legacy = cursor.fetchall()
+    # Direct rules win, then a verified logical sibling, then the old numeric pivot.
+    for row in [r for r in legacy if not r.get('priority')] + siblings + [r for r in legacy if r.get('priority')]:
         lookup_id = str(row.get('lookup_id') or row.get('processed_card_id') or '')
         if not lookup_id or lookup_id in logic_by_id:
             continue
@@ -615,87 +636,70 @@ def tcgdex_card_to_jp_row(card):
         'weight': '',
     }
 
-def save_tcgdex_jp_card(card):
-    row = tcgdex_card_to_jp_row(card)
-    if not row['card_id'] or row['card_id'] == 'jp':
-        return None
 
+def _record_tcgdex_results(cards, locale, jp_row=None):
+    """Keep TCGDex out of jp_cards, including on legacy databases."""
+    if not cards:
+        return
     conn = database.get_db_connection()
     if not conn:
-        return row
+        return
     try:
-        cursor = conn.cursor()
-        cursor.execute("SELECT chinese_name FROM jp_cards WHERE card_id = %s", (row['card_id'],))
-        existing = cursor.fetchone()
-        row['chinese_name'] = existing['chinese_name'] if existing else None
-        cursor.execute(
-            """
-            INSERT INTO jp_cards (
-                card_id, image_file, card_type, name, sub_type,
-                hp, element_type, weakness_type, weakness_value,
-                resistance_type, resistance_value, retreat_cost,
-                skills_json, rarity, processing_status,
-                chinese_name, evolution_stage, evolves_from,
-                set_code, set_number, set_name,
-                regulation_flags, regulation_mark, description,
-                flavor_text, pokedex_number, pokedex_category, height, weight
-            ) VALUES (
-                %s, %s, %s, %s, %s,
-                %s, %s, %s, %s,
-                %s, %s, %s,
-                %s, %s, %s,
-                %s, %s, %s,
-                %s, %s, %s,
-                %s, %s, %s,
-                %s, %s, %s, %s, %s
-            )
-            ON CONFLICT (card_id) DO UPDATE SET
-                image_file = EXCLUDED.image_file,
-                card_type = EXCLUDED.card_type,
-                name = EXCLUDED.name,
-                sub_type = EXCLUDED.sub_type,
-                hp = EXCLUDED.hp,
-                element_type = EXCLUDED.element_type,
-                weakness_type = EXCLUDED.weakness_type,
-                weakness_value = EXCLUDED.weakness_value,
-                resistance_type = EXCLUDED.resistance_type,
-                resistance_value = EXCLUDED.resistance_value,
-                retreat_cost = EXCLUDED.retreat_cost,
-                skills_json = EXCLUDED.skills_json,
-                rarity = EXCLUDED.rarity,
-                evolution_stage = EXCLUDED.evolution_stage,
-                evolves_from = EXCLUDED.evolves_from,
-                set_code = EXCLUDED.set_code,
-                set_number = EXCLUDED.set_number,
-                set_name = EXCLUDED.set_name,
-                regulation_flags = EXCLUDED.regulation_flags,
-                regulation_mark = EXCLUDED.regulation_mark,
-                description = EXCLUDED.description,
-                flavor_text = EXCLUDED.flavor_text,
-                pokedex_number = EXCLUDED.pokedex_number,
-                pokedex_category = EXCLUDED.pokedex_category,
-                height = EXCLUDED.height,
-                weight = EXCLUDED.weight
-            """,
-            (
-                row['card_id'], row['image_file'], row['card_type'], row['name'], row['sub_type'],
-                row['hp'], row['element_type'], row['weakness_type'], row['weakness_value'],
-                row['resistance_type'], row['resistance_value'], row['retreat_cost'],
-                row['skills_json'], row['rarity'], row['processing_status'],
-                row['chinese_name'], row['evolution_stage'], row['evolves_from'],
-                row['set_code'], row['set_number'], row['set_name'],
-                row['regulation_flags'], row['regulation_mark'], row['description'],
-                row['flavor_text'], row['pokedex_number'], row['pokedex_category'],
-                row['height'], row['weight']
-            )
-        )
+        if jp_row is not None:
+            existing = _db.one(conn, 'SELECT * FROM jp_cards WHERE card_id=%s', jp_row['card_id'])
+            if existing:
+                jp_row['chinese_name'] = existing.get('chinese_name')
+
+        def record(hub, card):
+            identity = record_tcgdex_card_to_hub(conn, card, locale=locale)
+            # Both locales use the same raw TCGDex ID. Cache them separately so
+            # switchCardVariant can still hydrate a JP-only or TW-only fallback.
+            hub.bind_alias('tcgdex', f"{locale}:{card['id']}", **identity, locale=locale,
+                           display_name=card.get('name') or '', extra_json=card)
+
+        for card in cards:
+            try_hub(conn, record, card)
         conn.commit()
     except Exception as exc:
         conn.rollback()
-        print(f"TCGdex JP save failed for {row.get('card_id')}: {exc}")
+        print(f'TCGDex recording skipped: {exc}')
     finally:
         conn.close()
+
+
+def _cached_tcgdex_rows(conn, ids, lang):
+    """Read only known TCGDex payloads, never fetch user-supplied batch IDs."""
+    if not ids:
+        return []
+    locale = 'ja' if lang == 'jp' else 'zh-tw'
+    keys = [locale + ':' + (str(cid).removeprefix('jp') if lang == 'jp' else str(cid)) for cid in ids]
+
+    def load(hub):
+        rows = []
+        placeholders = ','.join(['%s'] * len(keys))
+        for alias in _db.rows(hub.conn, f"""SELECT extra_json FROM external_card_aliases
+                WHERE source='tcgdex' AND external_key IN ({placeholders})""", *keys):
+            card = json.loads(alias['extra_json'])
+            if lang == 'jp':
+                row = tcgdex_card_to_jp_row(card)
+            else:
+                row = _tcgdex_to_local_card(card)[0]
+                row['image_file'] = tcgdex_image_url(card.get('image'))
+            row['image_url'] = row['image_file']
+            row['language'] = lang
+            rows.append(row)
+        return rows
+
+    return try_hub(conn, load) or []
+
+
+def save_tcgdex_jp_card(card):
+    row = tcgdex_card_to_jp_row(card)
+    if not card.get('id'):
+        return None
+    _record_tcgdex_results([card], 'ja', jp_row=row)
     return row
+
 
 def fetch_tcgdex_card_by_set(lang, set_code, set_number):
     client = get_tcgdex_client()
@@ -1278,6 +1282,49 @@ def ai_embeddings_rebuild():
     return jsonify({'success': success, 'status': status}), 202 if success else 409
 
 
+def _cross_language_filter(conn, query, target):
+    """Expand a localized name to same-rule legacy IDs, retaining old pivot SQL on misses."""
+    to_tw = target == 'tw'
+    source_table = 'jp_cards' if to_tw else 'cards'
+    target_table = 'cards' if to_tw else 'jp_cards'
+    pattern = '%' + query + '%'
+
+    def siblings(hub):
+        key = hub.resolve_to_logical(jp_name=query) if to_tw else hub.resolve_to_logical(tw_name=query)
+        column = 'canonical_jp_name' if to_tw else 'canonical_tw_name'
+        locale = 'ja' if to_tw else 'zh-tw'
+        return [r['legacy_card_id'] for r in _db.rows(conn, f"""
+            SELECT p.legacy_card_id FROM card_printings p
+            JOIN {target_table} t ON t.card_id=p.legacy_card_id
+            WHERE p.region=%s AND p.source_system IN ('official_tw','official_jp','limitless_jp')
+              AND (p.logical_card_key=%s OR p.logical_card_key IN (
+                  SELECT logical_card_key FROM logical_cards WHERE {column} LIKE %s
+                  UNION SELECT logical_card_key FROM external_card_aliases WHERE LOWER(locale)=%s AND display_name LIKE %s
+              ))
+            ORDER BY p.printing_id LIMIT 50""", target, key, pattern, locale, pattern)]
+
+    ids = try_hub(conn, siblings)
+    if ids:
+        return ' OR card_id IN (' + ','.join(['%s'] * len(ids)) + ')', ids, True
+
+    clauses, params = [], []
+    try:
+        with _db.savepoint(conn):
+            pairs = _db.rows(conn, f"""SELECT set_code, set_number FROM {source_table}
+                WHERE name LIKE %s AND set_code IS NOT NULL AND set_number IS NOT NULL LIMIT 30""", pattern)
+            for row in pairs:
+                sn = row['set_number']
+                candidates = set_number_candidates(sn)
+                if candidates:
+                    ph = ','.join(['%s'] * len(candidates))
+                    clauses.append(f"(set_code = %s AND (set_number = %s OR set_number IN ({ph}) "
+                                   f"OR split_part(COALESCE(set_number, ''), '/', 1) IN ({ph})))")
+                    params.extend([row['set_code'], str(sn or ''), *candidates, *candidates])
+    except Exception:
+        return '', [], False
+    return (' OR ' + ' OR '.join(clauses) if clauses else ''), params, False
+
+
 @main_bp.route('/api/search')
 def search_cards():
     query_raw = request.args.get('q', '').strip()
@@ -1311,39 +1358,13 @@ def search_cards():
     # 跨語言搜尋：含日文假名時也查 jp_cards，用 set_code+set_number 映射回 cards
     tw_extra_conditions = ""
     tw_extra_params = []
-    has_kana = False
+    has_kana = hub_match = False
 
     # 1. 關鍵字搜尋
     if query_raw:
         has_kana = any(('\u3040' <= ch <= '\u309f') or ('\u30a0' <= ch <= '\u30ff') for ch in query_raw)
         if has_kana:
-            try:
-                conn2 = database.get_db_connection()
-                if conn2:
-                    c2 = conn2.cursor()
-                    jp_search = '%' + query_raw + '%'
-                    c2.execute(
-                        """SELECT set_code, set_number FROM jp_cards
-                           WHERE name LIKE %s AND set_code IS NOT NULL AND set_number IS NOT NULL
-                           LIMIT 30""",
-                        (jp_search,)
-                    )
-                    pairs = [(r['set_code'], r['set_number']) for r in c2.fetchall()]
-                    conn2.close()
-                    if pairs:
-                        or_clauses = []
-                        for sc, sn in pairs:
-                            candidates = set_number_candidates(sn)
-                            if not candidates:
-                                continue
-                            ph = ','.join(['%s'] * len(candidates))
-                            or_clauses.append(
-                                f"(set_code = %s AND (set_number = %s OR set_number IN ({ph}) OR split_part(COALESCE(set_number, ''), '/', 1) IN ({ph})))"
-                            )
-                            tw_extra_params.extend([sc, str(sn or ''), *candidates, *candidates])
-                        tw_extra_conditions = " OR " + " OR ".join(or_clauses)
-            except Exception:
-                pass
+            tw_extra_conditions, tw_extra_params, hub_match = _cross_language_filter(conn, query_raw, 'tw')
 
         sql += " AND (name LIKE %s OR REPLACE(REPLACE(name, '<', ''), '>', '') LIKE %s OR image_file LIKE %s OR card_id LIKE %s"
         search_param = '%' + query_raw + '%'
@@ -1410,7 +1431,7 @@ def search_cards():
         results.append(card_data)
 
     # ── TCGDex fallback：本地搜尋結果太少，嘗試用 TCGDex 跨語言搜尋 ──
-    if query_raw and len(results) < 3 and has_kana:
+    if query_raw and len(results) < 3 and has_kana and not hub_match:
         tcgdex_cards = _tcgdex_search_cross_lang(query_raw, 'ja', 'zh-tw')
         # 合併結果（去重：以 card_id 判斷）
         existing_ids = {c.get('card_id', '') for c in results}
@@ -1452,6 +1473,8 @@ def get_cards_batch():
             c_id_str = str(c_id or "")
             card_data['logic'] = logic_by_id.get(c_id_str) or logic_by_id.get(c_id_str.rsplit('.', 1)[0] if '.' in c_id_str else '')
             results.append(card_data)
+        missing = set(unique_ids) - {r['card_id'] for r in results}
+        results.extend(_cached_tcgdex_rows(conn, missing, 'tw'))
     except Exception as e:
         print(f"Error: {e}")
         return jsonify({'error': '伺服器內部錯誤，請稍後再試'}), 500
@@ -1491,38 +1514,12 @@ def search_jp_cards():
     # 跨語言搜尋：含中文時也搜 cards 表，用 set_code+set_number 映射回 jp_cards
     jp_extra_conditions = ""
     jp_extra_params = []
-    has_cjk = False
+    has_cjk = hub_match = False
 
     if query_raw:
         has_cjk = any('\u4e00' <= ch <= '\u9fff' or '\u3400' <= ch <= '\u4dbf' for ch in query_raw)
         if has_cjk:
-            try:
-                conn2 = database.get_db_connection()
-                if conn2:
-                    c2 = conn2.cursor()
-                    tw_search = '%' + query_raw + '%'
-                    c2.execute(
-                        """SELECT set_code, set_number FROM cards
-                           WHERE name LIKE %s AND set_code IS NOT NULL AND set_number IS NOT NULL
-                           LIMIT 30""",
-                        (tw_search,)
-                    )
-                    pairs = [(r['set_code'], r['set_number']) for r in c2.fetchall()]
-                    conn2.close()
-                    if pairs:
-                        or_clauses = []
-                        for sc, sn in pairs:
-                            candidates = set_number_candidates(sn)
-                            if not candidates:
-                                continue
-                            ph = ','.join(['%s'] * len(candidates))
-                            or_clauses.append(
-                                f"(set_code = %s AND (set_number = %s OR set_number IN ({ph}) OR split_part(COALESCE(set_number, ''), '/', 1) IN ({ph})))"
-                            )
-                            jp_extra_params.extend([sc, str(sn or ''), *candidates, *candidates])
-                        jp_extra_conditions = " OR " + " OR ".join(or_clauses)
-            except Exception:
-                pass
+            jp_extra_conditions, jp_extra_params, hub_match = _cross_language_filter(conn, query_raw, 'jp')
 
         sql += " AND (name LIKE %s OR image_file LIKE %s OR card_id LIKE %s"
         search_param = '%' + query_raw + '%'
@@ -1584,7 +1581,7 @@ def search_jp_cards():
         results.append(card_data)
 
     # ── TCGDex fallback：本地搜尋結果太少，嘗試用 TCGDex 跨語言搜尋 ──
-    if query_raw and len(results) < 3 and has_cjk:
+    if query_raw and len(results) < 3 and has_cjk and not hub_match:
         tcgdex_cards = _tcgdex_search_cross_lang(query_raw, 'zh-tw', 'ja')
         existing_ids = {c.get('card_id', '') for c in results}
         for tc in tcgdex_cards:
@@ -1630,6 +1627,8 @@ def get_jp_cards_batch():
             card_data = card_payload_from_row(row, 'images_jp')
             card_data['language'] = 'jp'
             results.append(card_data)
+        missing = set(unique_ids) - {r['card_id'] for r in results}
+        results.extend(_cached_tcgdex_rows(conn, missing, 'jp'))
     except Exception as e:
         print(f"Error: {e}")
         return jsonify({'error': '伺服器內部錯誤，請稍後再試'}), 500
@@ -1638,11 +1637,53 @@ def get_jp_cards_batch():
     return jsonify(results)
 
 
+def _hub_variant_row(conn, source_row, target):
+    code, number = source_row['set_code'], source_row['set_number']
+    pivot = make_jp_pivot_key(code, number)
+
+    def lookup(hub):
+        variants = hub.get_variants_for_card_id(source_row['card_id'])
+        if not variants:
+            key = hub.resolve_to_logical(set_code=code, set_number=number)
+            if key:
+                variants = hub.get_printings_for_logical(key, target)
+        # Keep the requested art where possible, then prefer official siblings.
+        variants.sort(key=lambda p: p['jp_pivot_key'] != pivot)
+        ids = []
+        if target == 'tw' and pivot:
+            # A reviewed/merged-set binding may pin a different art to this JP slot.
+            pinned = hub.resolve_to_tw_printing(jp_set_code=code, jp_set_number=number,
+                                                 external_source='limitless_jp', external_key=pivot)
+            if pinned:
+                ids.append(pinned['card_id'])
+        for printing in variants:
+            cid = printing['legacy_card_id']
+            if printing['region'] != target or not cid or cid.startswith('deck:'):
+                continue
+            if target == 'jp' and printing['source_system'] == 'tcgdex':
+                cid = 'jp' + cid.removeprefix('jp')
+            if cid not in ids:
+                ids.append(cid)
+        if not ids:
+            return None
+        table = 'cards' if target == 'tw' else 'jp_cards'
+        ph = ','.join(['%s'] * len(ids))
+        rows = {r['card_id']: r for r in _db.rows(conn, f'''SELECT card_id, name, image_file FROM {table}
+                                                            WHERE card_id IN ({ph})''', *ids)}
+        for cid in ids:
+            if cid in rows:
+                return rows[cid]
+        cached = _cached_tcgdex_rows(conn, ids, target)
+        return cached[0] if cached else None
+
+    return try_hub(conn, lookup)
+
+
 @main_bp.route('/api/card/variants/<card_id>')
 def get_card_variants(card_id):
     """
     查詢一張卡牌的跨語言版本。
-    透過 set_code + set_number 匹配對應的 tw / jp 卡牌。
+    優先查同一規則嘅版本，再用 set_code + set_number / TCGDex 補漏。
     回傳: { tw: {card_id, name, image_url}, jp: {card_id, name, image_url} }
     """
     conn = database.get_db_connection()
@@ -1655,6 +1696,7 @@ def get_card_variants(card_id):
     try:
         # 判斷來源：從哪張表查
         source_table = 'jp_cards' if card_id.startswith('jp') else 'cards'
+        src_lang = 'jp' if source_table == 'jp_cards' else 'tw'
 
         # 取得來源卡片的 set_code + set_number
         cursor.execute(
@@ -1663,6 +1705,9 @@ def get_card_variants(card_id):
         )
         source_row = cursor.fetchone()
         if not source_row:
+            cached = _cached_tcgdex_rows(conn, [card_id], src_lang)
+            source_row = cached[0] if cached else None
+        if not source_row:
             conn.close()
             return jsonify(result)
 
@@ -1670,7 +1715,6 @@ def get_card_variants(card_id):
         sn = source_row['set_number']
 
         # 填入來源語言
-        src_lang = 'jp' if source_table == 'jp_cards' else 'tw'
         img_prefix = 'images_jp' if src_lang == 'jp' else 'images'
         result[src_lang] = {
             'card_id': source_row['card_id'],
@@ -1682,48 +1726,36 @@ def get_card_variants(card_id):
         other_lang = 'tw' if source_table == 'jp_cards' else 'jp'
         other_img_prefix = 'images' if other_lang == 'tw' else 'images_jp'
 
-        if sc and sn:
-            other_table = 'cards' if source_table == 'jp_cards' else 'jp_cards'
-
+        other_row = _hub_variant_row(conn, source_row, other_lang)
+        if not other_row and sc and sn:
+            other_table = 'cards' if other_lang == 'tw' else 'jp_cards'
             other_row = fetch_variant_by_set(cursor, other_table, sc, sn)
-            if other_row:
-                result[other_lang] = {
-                    'card_id': other_row['card_id'],
-                    'name': other_row['name'],
-                    'image_url': card_image_url_for(other_row, other_img_prefix)
-                }
-
-            # ── TCGDex fallback：本地 DB 找不到時嘗試 ──
-            if not result[other_lang]:
-                tcgdex_card = None
-                if source_table == 'jp_cards':
-                    tcgdex_card = find_chinese_card(sc, sn)
-                else:
-                    tcgdex_card = find_japanese_card(sc, sn)
-                    if not tcgdex_card:
-                        tcgdex_card = fetch_tcgdex_card_by_set('ja', sc, sn)
-                if tcgdex_card:
-                    if other_lang == 'jp':
-                        saved_row = save_tcgdex_jp_card(tcgdex_card)
-                        if saved_row:
-                            result[other_lang] = {
-                                'card_id': saved_row.get('card_id', ''),
-                                'name': saved_row.get('name', ''),
-                                'image_url': card_image_url_for(saved_row, other_img_prefix),
-                            }
-                    else:
-                        result[other_lang] = {
-                            'card_id': tcgdex_card.get('id', ''),
-                            'name': tcgdex_card.get('name', ''),
-                            'image_url': tcgdex_image_url(tcgdex_card.get('image', '')),
-                        }
-
+        # Release the read transaction before HTTP or a separate TCGDex cache write.
         conn.close()
+        conn = None
+        if not other_row and sc and sn:
+            if other_lang == 'jp':
+                card = find_japanese_card(sc, sn) or fetch_tcgdex_card_by_set('ja', sc, sn)
+                if card:
+                    other_row = save_tcgdex_jp_card(card)
+            else:
+                card = find_chinese_card(sc, sn)
+                if card:
+                    _record_tcgdex_results([card], 'zh-tw')
+                    other_row = {'card_id': card.get('id', ''), 'name': card.get('name', ''),
+                                 'image_file': tcgdex_image_url(card.get('image'))}
+        if other_row:
+            result[other_lang] = {
+                'card_id': other_row['card_id'], 'name': other_row['name'],
+                'image_url': card_image_url_for(other_row, other_img_prefix),
+            }
+
         return jsonify(result)
 
     except Exception as e:
         print(f"Error: {e}")
-        conn.close()
+        if conn:
+            conn.close()
         return jsonify({'error': '伺服器內部錯誤，請稍後再試'}), 500
 
 
@@ -2824,6 +2856,42 @@ def list_provisional_cards_api():
     return jsonify({'success': True, 'cards': list_provisional()})
 
 
+def _card_identity_admin(*, backfill=False):
+    conn = database.get_db_connection()
+    if not conn:
+        return jsonify({'success': False, 'error': '資料庫連線失敗'}), 503
+    try:
+        if not _db.has_table(conn, 'card_printings'):
+            return jsonify({'success': False, 'error': '請先套用 Migration 006'}), 503
+        if backfill:
+            counts = run_full_backfill(conn)
+            conn.commit()
+            return jsonify({'success': True, 'counts': counts})
+        docs = export_contract_from_db(conn)
+        result = {'success': True, 'manifest': docs['cards-manifest.json']}
+        if _parse_bool_flag(request.args.get('full')):
+            result['contract'] = docs
+        return jsonify(result)
+    except Exception as exc:
+        conn.rollback()
+        print(f'Card identity admin operation failed: {exc}')
+        return jsonify({'success': False, 'error': '卡牌識別資料處理失敗'}), 500
+    finally:
+        conn.close()
+
+
+@main_bp.route('/api/admin/card-identity/backfill', methods=['POST'])
+@admin_required
+def backfill_card_identity():
+    return _card_identity_admin(backfill=True)
+
+
+@main_bp.route('/api/admin/card-identity/battle-contract', methods=['GET'])
+@admin_required
+def card_identity_battle_contract():
+    return _card_identity_admin()
+
+
 @main_bp.route('/api/admin/card-bindings', methods=['GET'])
 @admin_required
 def list_card_bindings():
@@ -3041,7 +3109,7 @@ def get_limitless_deck(deck_id):
     from services.limitless_decks.repository import get_deck_detail, get_deck_metadata
 
     if request.args.get('full') in ('1', 'true', 'yes'):
-        result = get_deck_detail(deck_id)
+        result = get_deck_detail(deck_id, use_tcgdex=_parse_bool_flag(request.args.get('use_tcgdex'), default=True))
     else:
         result = get_deck_metadata(deck_id)
     if not result.get('success') and result.get('error') == 'Deck not found':
@@ -3058,6 +3126,7 @@ def get_limitless_deck_cards(deck_id):
         language=request.args.get('language', 'tw'),
         mode=request.args.get('mode', 'normal'),
         include_debug=request.args.get('include_debug') in ('1', 'true', 'yes'),
+        use_tcgdex=_parse_bool_flag(request.args.get('use_tcgdex'), default=True),
     )
     if not result.get('success') and result.get('error') == 'Deck not found':
         return jsonify(result), 404
@@ -3075,6 +3144,7 @@ def import_limitless_deck(deck_id):
             deck_id,
             language=data.get('language', 'tw'),
             mode=data.get('mode', 'normal'),
+            use_tcgdex=_parse_bool_flag(data.get('use_tcgdex'), default=True),
         )
     except Exception as exc:
         print(f"Error: {exc}")
@@ -3128,6 +3198,7 @@ def update_limitless_tournament(tournament_id):
             include_bling=bool(data.get('include_bling', False)),
             stale_hours=int(data.get('stale_hours', 0) or 0),
             max_decks=data.get('max_decks'),
+            use_tcgdex=_parse_bool_flag(data.get('use_tcgdex'), default=True),
         )
         return jsonify({'success': True, 'result': result})
     except Exception as e:
@@ -3142,7 +3213,8 @@ def update_limitless_deck(deck_id):
 
     data = request.json or {}
     try:
-        result = update_deck(deck_id, include_bling=bool(data.get('include_bling', False)))
+        result = update_deck(deck_id, include_bling=bool(data.get('include_bling', False)),
+                             use_tcgdex=_parse_bool_flag(data.get('use_tcgdex'), default=True))
         return jsonify({'success': True, 'result': result})
     except Exception as e:
         print(f"Error: {e}")
@@ -3197,6 +3269,26 @@ def stop_limitless_rematch():
     return jsonify({'success': success, 'message': message, 'status': get_status()})
 
 
+def _deck_variant_aliases(conn, *, card_ids=(), variant_ids=()):
+    """Resolve snapshot search and tags in bulk, including Hub-only variant IDs."""
+    keys = [str(value) for value in (card_ids or variant_ids)]
+    if not keys:
+        return {}
+
+    def lookup(hub):
+        field = 'p.legacy_card_id' if card_ids else 'a.external_key'
+        ph = ','.join(['%s'] * len(keys))
+        matches = {}
+        for row in _db.rows(hub.conn, f"""SELECT a.external_key, p.legacy_card_id
+            FROM external_card_aliases a JOIN card_printings p ON p.logical_card_key=a.logical_card_key
+            WHERE a.source='ptcgtw_variant' AND p.source_system='official_tw' AND {field} IN ({ph})
+            ORDER BY CASE WHEN p.printing_id=a.printing_id THEN 0 ELSE 1 END, p.printing_id""", *keys):
+            matches.setdefault(row['external_key'], row['legacy_card_id'])
+        return matches
+
+    return try_hub(conn, lookup) or {}
+
+
 @main_bp.route('/api/decks/japanese/list')
 def get_japanese_decks():
     """
@@ -3248,6 +3340,8 @@ def get_japanese_decks():
                             if text:
                                 aliases.add(text)
                     if card_ids:
+                        known = _deck_variant_aliases(conn, card_ids=card_ids)
+                        variant_ids.update(int(vid) for vid in known if vid.isdecimal())
                         cursor.execute(
                             "SELECT external_variant_id FROM id_mapping WHERE local_card_id = ANY(%s)",
                             (card_ids,),
@@ -3336,8 +3430,7 @@ def get_japanese_decks():
             deck_rows = cursor.fetchall()
             has_full_match = True
 
-        # Hashtag: 用 mapping_cache + name_cache（同之前邏輯）
-        mapping_cache = {}
+        # Hashtags follow the same Hub-first mapping as deck detail/import.
         parsed_decks = []
         variant_ids = set()
         for row in deck_rows:
@@ -3351,8 +3444,9 @@ def get_japanese_decks():
                 if vid is not None and str(vid).isdigit():
                     variant_ids.add(int(vid))
 
-        if variant_ids:
-            variants = list(variant_ids)
+        mapping_cache = _deck_variant_aliases(conn, variant_ids=variant_ids)
+        variants = [vid for vid in variant_ids if str(vid) not in mapping_cache]
+        if variants:
             ph = ','.join(['%s'] * len(variants))
             cursor.execute(
                 f"SELECT external_variant_id, local_card_id FROM id_mapping WHERE external_variant_id IN ({ph})",
@@ -3438,7 +3532,7 @@ def get_japanese_decks():
 
 @main_bp.route('/api/decks/japanese/<deck_code>')
 def get_japanese_deck_content(deck_code):
-    """獲取特定日本牌組內容 — 從 card_list + id_mapping 即時解析"""
+    """獲取特定日本牌組內容 — 從 card_list + Hub / id_mapping 即時解析"""
     conn = database.get_db_connection()
     if not conn:
         return jsonify({'success': False, 'error': '資料庫錯誤'}), 500
@@ -3485,7 +3579,7 @@ def get_japanese_deck_content(deck_code):
                     write_mapping=True,
                 )
                 if resolved.get('card_row'):
-                    if resolved.get('source') != 'id_mapping':
+                    if resolved.get('source') not in ('id_mapping', 'identity_hub'):
                         fallback_count += 1
                     output_cards.extend(card_row_to_payload(
                         resolved['card_row'],
@@ -3523,143 +3617,141 @@ def get_japanese_deck_content(deck_code):
 # [新增] PTCG Live 轉換工具 API
 # ==========================================
 
+def _live_items(conn, deck):
+    """The UI sends one uniqueId per copy, including imported rows retaining their old count."""
+    items = {}
+    for card in deck:
+        cid = str(card.get('card_id') or card.get('id') or (card.get('image_file') or '').split('.')[0])
+        key = cid or (card.get('name'), card.get('set_code'), card.get('set_number'))
+        if key not in items:
+            items[key] = {**card, 'card_id': cid, 'count': 0, 'name': card.get('name') or ''}
+        count = 1 if card.get('uniqueId') is not None else int(card.get('count', 1))
+        if count <= 0:
+            raise ValueError('Invalid count')
+        items[key]['count'] += count
+
+    # Slim and old saved decks can omit the type (needed for the Live section).
+    ids = [cid for cid, item in items.items() if item['card_id'] and not (item['name'] and item.get('card_type'))]
+    if ids and _db.has_table(conn, 'cards'):
+        ph = ','.join(['%s'] * len(ids))
+        for row in _db.rows(conn, f'SELECT * FROM cards WHERE card_id IN ({ph})', *ids):
+            item = items[str(row['card_id'])]
+            for field in ('name', 'card_type', 'set_code', 'set_number'):
+                if not item.get(field):
+                    item[field] = row.get(field) or ''
+    return list(items.values())
+
+
+def _live_variant_id(conn, item):
+    """Look up the PHP API's ID only after the actual Live-code lookup missed."""
+    cid = item['card_id']
+
+    def by_identity(hub):
+        key = hub.resolve_to_logical(card_id=cid, set_code=item.get('set_code'), set_number=item.get('set_number'))
+        if key:
+            alias = _db.one(conn, """SELECT external_key FROM external_card_aliases
+                WHERE source='ptcgtw_variant' AND logical_card_key=%s
+                ORDER BY CASE WHEN printing_id=%s THEN 0 ELSE 1 END, confidence DESC, external_key LIMIT 1""",
+                            key, 'tw:' + cid)
+            return key, alias
+
+    key, alias = try_hub(conn, by_identity) or (None, None)
+    if alias:
+        return alias['external_key']
+    with _db.savepoint(conn):
+        if not _db.has_table(conn, 'id_mapping'):
+            return None
+        row = _db.one(conn, 'SELECT external_variant_id FROM id_mapping WHERE local_card_id=%s LIMIT 1', cid)
+        if not row and key:
+            # Once the rules are known, another card with the same name is not
+            # evidence of a match. Only use a legacy mapping on a real sibling.
+            row = _db.one(conn, """SELECT m.external_variant_id FROM id_mapping m JOIN card_printings p
+                ON p.legacy_card_id=m.local_card_id WHERE p.logical_card_key=%s AND p.source_system='official_tw'
+                ORDER BY p.printing_id LIMIT 1""", key)
+        elif not row and item['name']:
+            row = _db.one(conn, """SELECT m.external_variant_id FROM id_mapping m JOIN cards c
+                ON m.local_card_id=c.card_id WHERE c.name=%s ORDER BY c.card_id LIMIT 1""", item['name'])
+        return row['external_variant_id'] if row else None
+
+
 @main_bp.route('/api/tools/convert-live', methods=['POST'])
 @login_required
 def convert_to_live():
-    """
-    將牌組列表轉換為 PTCG Live 格式
-    接收: { "deck": [ { "card_id": "...", "name": "...", "count": 1 }, ... ] }
-    流程:
-    1. 遍歷牌組，先嘗試用 local_card_id 在 id_mapping 找對應外部 ID。
-    2. 如果找不到，則在主資料庫搜尋「同名」的其他卡片 ID，再回 id_mapping 找。
-    3. 組合 payload 發送給外部 API。
-    """
+    """Export locally first; never send locally resolved deck entries to ptcgtw.shop."""
+    data = request.json
+    deck = data.get('deck') if isinstance(data, dict) else None
+    if not isinstance(deck, list) or not deck:
+        return jsonify({'success': False, 'error': '牌組為空'}), 400
+    if not all(isinstance(item, dict) for item in deck):
+        return jsonify({'success': False, 'error': '牌組格式無效'}), 400
+    conn = database.get_db_connection()
+    if not conn:
+        return jsonify({'success': False, 'error': '無法連線至映射資料庫 (imported_decks.db)'}), 500
+
+    debug_log, failures, not_found = [], [], {}
+    codes = {}
+
+    def remote_fallback(item):
+        # The API returns a whole deck (no variant IDs on its lines). Request one
+        # distinct missing variant so reordered/merged lines can never be misassigned.
+        variant = _live_variant_id(conn, item)
+        if not variant:
+            return None
+        vid = 'v_' + str(variant).removeprefix('v_')
+        if vid in codes:
+            return codes[vid]
+        codes[vid] = None  # cache upstream failures as well as positive matches
+        conn.rollback()  # end this route's read-only transaction before waiting on PHP
+        payload = [{'variant_id': vid, 'copies': item['count'], 'debug_name': item['name']}]
+        try:
+            response = requests.post('https://ptcgtw.shop/index_function/api/19_ptcgtw_to_live_api.php',
+                                     json=payload, timeout=10, headers={
+                                         'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)',
+                                         'Content-Type': 'application/json'})
+            if response.status_code != 200:
+                failures.append(f'外部 API 錯誤: {response.status_code}')
+                return None
+            data = response.json()
+        except Exception:
+            failures.append('外部 API 連線失敗')
+            return None
+        debug_log.extend(data.get('debug_log') or [])
+        for missing in data.get('not_found') or []:
+            name = missing.get('name_tw') if isinstance(missing, dict) else missing
+            not_found[item['card_id']] = f"{name or item['name'] or 'Unknown'} (無英文版)"
+        text = (data.get('deck_string') or '').strip()
+        lines = [line for line in text.splitlines() if parse_ptcgl_line(line)]
+        if len(lines) == 1:
+            codes[vid] = lines[0]
+        elif '\n' not in text and parse_ptcgl_line('1 ' + text):
+            codes[vid] = text
+        return codes.get(vid)
+
     try:
-        data = request.json
-        deck_list = data.get('deck', [])
-        
-        if not deck_list:
-            return jsonify({'success': False, 'error': '牌組為空'}), 400
+        try:
+            items = _live_items(conn, deck)
+        except (ValueError, TypeError):
+            return jsonify({'success': False, 'error': '牌組張數無效'}), 400
 
-        # 1. 準備資料庫連線
-        # 連線到 ID 映射庫 (imported_decks.db)
-        conn_map = database.get_db_connection()
-        if not conn_map:
-            return jsonify({'success': False, 'error': '無法連線至映射資料庫 (imported_decks.db)'}), 500
-        
-        # 連線到主卡片庫 (pokemon_card_database.db) 用於同名搜尋
-        conn_main = database.get_db_connection()
-        
-        payload_items = []
-        not_found_list = []
-
-        cursor_map = conn_map.cursor()
-        cursor_main = conn_main.cursor() if conn_main else None
-
-        # 為了效能，先將牌組整理為 { card_id: {count, name} }
-        # 注意：前端傳來的可能是展開的牌組，需合併數量
-        consolidated_deck = {}
-        for card in deck_list:
-            cid = card.get('card_id') or card.get('id')
-            # 有些卡片可能是用 image_file 當 ID (例如舊資料)，需處理
-            if not cid and card.get('image_file'):
-                cid = card['image_file'].split('.')[0]
-                
-            if not cid: continue
-            
-            if cid not in consolidated_deck:
-                consolidated_deck[cid] = {'count': 0, 'name': card.get('name', ''), 'id': cid}
-            consolidated_deck[cid]['count'] += 1
-
-        # 開始轉換
-        for cid, info in consolidated_deck.items():
-            external_id = None
-            
-            # 策略 A: 直接查詢 ID
-            cursor_map.execute("SELECT external_variant_id FROM id_mapping WHERE local_card_id = %s", (cid,))
-            row = cursor_map.fetchone()
-            
-            if row:
-                external_id = row['external_variant_id']
-            
-            # 策略 B: 如果找不到且有名稱，嘗試搜尋同名卡
-            elif cursor_main and info['name']:
-                # 找出所有同名卡的 ID
-                cursor_main.execute("SELECT card_id FROM cards WHERE name = %s", (info['name'],))
-                same_name_rows = cursor_main.fetchall()
-                
-                # 檢查這些同名 ID 是否有映射資料
-                for sn_row in same_name_rows:
-                    other_id = sn_row['card_id']
-                    cursor_map.execute("SELECT external_variant_id FROM id_mapping WHERE local_card_id = %s", (other_id,))
-                    row_backup = cursor_map.fetchone()
-                    if row_backup:
-                        external_id = row_backup['external_variant_id']
-                        break # 找到一個能用的就行
-            
-            if external_id:
-                # 外部 API 要求格式: variant_id 需要 "v_" 前綴 (如果是純數字的話)
-                # 觀察範例: "v_21681"
-                v_id_str = str(external_id)
-                if not v_id_str.startswith('v_'):
-                    v_id_str = f"v_{v_id_str}"
-                
-                payload_items.append({
-                    "variant_id": v_id_str,
-                    "copies": info['count'],
-                    "debug_name": info['name']
-                })
-            else:
-                not_found_list.append(f"{info['name']} ({cid})")
-
-        # 關閉連線
-        conn_map.close()
-        if conn_main: conn_main.close()
-
-        if not payload_items:
-             return jsonify({
-                'success': True, 
-                'deck_string': "", 
-                'not_found': not_found_list,
-                'message': '沒有找到任何可對應的卡片'
-            })
-
-        # 2. 呼叫外部 API
-        target_url = "https://ptcgtw.shop/index_function/api/19_ptcgtw_to_live_api.php"
-        
-        # 模擬瀏覽器 Header，避免被擋
-        headers = {
-            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)",
-            "Content-Type": "application/json"
+        result = export_tw_deck_to_ptcgl(items, conn=conn, allow_remote_fallback=True,
+                                         remote_fallback_fn=remote_fallback)
+        stats = result['stats']
+        if not stats['exported_cards'] and failures:
+            return jsonify({'success': False, 'error': failures[0]}), 502
+        payload = {
+            'success': True, 'deck_string': result['live_text'] if stats['exported_cards'] else '',
+            'not_found': [not_found.get(c['card_id'], f"{c['name']} ({c['card_id']})") for c in result['unresolved']],
+            'debug_log': debug_log, 'resolution_stats': stats,
+            'resolved_local_count': stats['resolved_local'], 'resolved_remote_count': stats['resolved_remote'],
         }
-        
-        external_res = requests.post(target_url, json=payload_items, headers=headers, timeout=10)
-        
-        if external_res.status_code == 200:
-            result = external_res.json()
-            # 外部 API 成功，回傳結果
-            # 我們將外部的 not_found (英文版缺失) 與我們內部的 not_found (映射缺失) 合併顯示
-            
-            final_deck_string = result.get('deck_string', '')
-            api_not_found = result.get('not_found', [])
-            
-            # 簡單處理一下 API 回傳的 not_found 格式，讓前端好顯示
-            for item in api_not_found:
-                if isinstance(item, dict):
-                    not_found_list.append(f"{item.get('name_tw', 'Unknown')} (無英文版)")
-            
-            return jsonify({
-                'success': True,
-                'deck_string': final_deck_string,
-                'not_found': not_found_list,
-                'debug_log': result.get('debug_log', [])
-            })
-        else:
-            return jsonify({'success': False, 'error': f"外部 API 錯誤: {external_res.status_code}"}), 502
-
-    except Exception as e:
-        print(f"Live convert error: {e}")
+        if not stats['exported_cards']:
+            payload['message'] = '沒有找到任何可對應的卡片'
+        return jsonify(payload)
+    except Exception as exc:
+        print(f'Live convert error: {exc}')
         return jsonify({'success': False, 'error': '伺服器內部錯誤，請稍後再試'}), 500
+    finally:
+        conn.close()
 
 # ==========================================
 # [新增] 用戶管理 API - 需要 Admin 權限

@@ -527,16 +527,20 @@ def process_deck_detail(deck_code):
             cursor.execute("DELETE FROM deck_cards WHERE deck_id = %s", (deck_id,))
             cursor.execute("DELETE FROM deck_search_index WHERE deck_id = %s", (deck_id,))
 
+            names = {}
             card_list, matched, unmatched = resolve_and_write_deck_cards(
-                cursor, deck_id, deck_cards_api
+                cursor, deck_id, deck_cards_api, resolved_names=names
             )
 
-            # 重建搜尋索引（deck_search_index）：card_list → id_mapping → cards.name
+            # A Hub-only hit need not exist in id_mapping. Prefer the actual resolved row.
             # 同名異圖要累加張數（UNIQUE(deck_id, card_name) + DO NOTHING 會吃掉第 2 個異圖）
             index_rows = []
             for item in card_list:
                 vid = item.get('id')
                 qty = item.get('c', 1)
+                if vid in names:
+                    index_rows.append((deck_id, names[vid], qty))
+                    continue
                 cursor.execute(
                     "SELECT local_card_id FROM id_mapping WHERE external_variant_id = %s", (vid,)
                 )
@@ -574,8 +578,8 @@ def process_deck_detail(deck_code):
     return 'failed'
 
 
-def resolve_and_write_deck_cards(cursor, deck_id, deck_cards_api):
-    """解析 ptcgtw 卡片列表，透過 id_mapping 查 local_card_id，寫入 deck_cards。
+def resolve_and_write_deck_cards(cursor, deck_id, deck_cards_api, *, resolved_names=None):
+    """解析 ptcgtw 卡片列表，透過 Hub / id_mapping 查 local_card_id，寫入 deck_cards。
     同時回傳 card_list（用於 imported_decks.card_list 欄位）。
     回傳: (card_list, matched_count, unmatched_count)
     """
@@ -590,6 +594,8 @@ def resolve_and_write_deck_cards(cursor, deck_id, deck_cards_api):
         # 避免並行 upsert 因鎖序相反造成死鎖
         for card in sorted(deck_cards_api, key=lambda c: str(c.get("variant_id") or "")):
             vid = card.get("variant_id")
+            if isinstance(vid, str):
+                vid = vid.removeprefix('v_')
             # 部分牌組會混入圖片 URL 等非數值 variant_id，直接跳過
             if vid is None or not str(vid).isdigit():
                 unmatched += 1
@@ -602,6 +608,9 @@ def resolve_and_write_deck_cards(cursor, deck_id, deck_cards_api):
             local_id = resolved.get("local_card_id")
 
             if local_id:
+                name = (resolved.get('card_row') or {}).get('name')
+                if resolved_names is not None and name:
+                    resolved_names[vid] = name
                 cursor.execute(
                     "INSERT INTO deck_cards (deck_id, local_card_id, quantity) VALUES (%s, %s, %s)",
                     (deck_id, local_id, qty)

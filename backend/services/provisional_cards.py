@@ -13,6 +13,8 @@ from typing import Any
 
 import config
 import database
+from services.card_identity import _db
+from services.card_identity.hooks import local_identity, try_hub
 
 
 def normalize_card_name(value: str | None) -> str:
@@ -156,6 +158,14 @@ def save_provisional(parsed: dict, image_filename: str, created_by: str | None =
                     parsed.get("description") or "",
                 ),
             )
+
+        def record(hub):
+            # Use only persisted fields, not arbitrary IDs or keys from the AI payload.
+            row = _db.one(conn, 'SELECT * FROM provisional_cards WHERE temp_card_id=%s', temp_id)
+            if row:
+                hub.upsert_card_record({**row, 'card_id': temp_id}, region='prov')
+
+        try_hub(conn, record)
         conn.commit()
         return {
             "temp_card_id": temp_id,
@@ -365,6 +375,14 @@ def replace_if_official_match(official_name: str | None, official_card_id: str |
                           OR strpos(metadata::text, %s) > 0""",
                     (temp_id, new_id, affected_decks, temp_id),
                 )
+
+        def promote(hub):
+            # The official row may predate 006, even if the temporary card doesn't.
+            local_identity(hub, official_id)
+            for temp_id in mapping:
+                hub.replace_provisional_identity(temp_id, official_id)
+
+        try_hub(conn, promote)
         conn.commit()
         result["replaced"] = len(mapping)
         result["remapped"] = remapped

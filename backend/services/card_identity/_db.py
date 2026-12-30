@@ -34,7 +34,12 @@ def rows(conn: Connection, sql: str, *args: Any) -> Iterator[dict]:
 
 
 def one(conn: Connection, sql: str, *args: Any) -> dict | None:
-    return next(rows(conn, sql, *args), None)
+    cur = execute(conn.cursor(), sql, args)
+    try:
+        row = cur.fetchone()
+        return as_dict(cur, row) if row is not None else None
+    finally:
+        cur.close()
 
 
 def has_table(conn: Connection, name: str) -> bool:

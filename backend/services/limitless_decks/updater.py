@@ -6,6 +6,8 @@ import traceback
 from collections.abc import Callable
 
 import database
+from services.card_identity import _db
+from services.deck_persistence import parse_bool_flag
 
 from .client import LimitlessClient
 from . import parser
@@ -213,7 +215,8 @@ def refresh_indexes(regions: list[str] | None = None, max_tournaments: int | Non
 
 
 def update_tournament(tournament_id: str, include_bling: bool = False, stale_hours: int = 24,
-                      max_decks: int | None = None, client: LimitlessClient | None = None) -> dict:
+                      max_decks: int | None = None, client: LimitlessClient | None = None,
+                      *, use_tcgdex: bool = True) -> dict:
     ensure_schema()
     client = client or LimitlessClient()
     stale_hours = int(stale_hours or 0)
@@ -259,7 +262,7 @@ def update_tournament(tournament_id: str, include_bling: bool = False, stale_hou
             if conn:
                 conn.close()
         try:
-            update_deck(deck["deck_id"], include_bling=include_bling, client=client)
+            update_deck(deck["deck_id"], include_bling=include_bling, client=client, use_tcgdex=use_tcgdex)
             fetched += 1
         except Exception as exc:
             failed += 1
@@ -275,7 +278,8 @@ def update_tournament(tournament_id: str, include_bling: bool = False, stale_hou
     }
 
 
-def update_deck(deck_id: str, include_bling: bool = False, client: LimitlessClient | None = None) -> dict:
+def update_deck(deck_id: str, include_bling: bool = False, client: LimitlessClient | None = None,
+                *, use_tcgdex: bool = True) -> dict:
     ensure_schema()
     client = client or LimitlessClient()
     base_url = parser.deck_url_from_id(deck_id)
@@ -303,6 +307,7 @@ def update_deck(deck_id: str, include_bling: bool = False, client: LimitlessClie
         parsed_count = 0
         last_error = None
         for mode, mode_param in modes:
+            saved_languages = set()
             for language in ("jp", "en"):
                 params = {"lang": language}
                 if mode_param:
@@ -318,10 +323,15 @@ def update_deck(deck_id: str, include_bling: bool = False, client: LimitlessClie
                     last_error = RuntimeError(f"No cards parsed for {deck_id} {language} {mode}")
                     log_event("warning", deck_id, str(last_error))
                     continue
-                save_decklist(cursor, deck_id, parsed)
+                save_decklist(cursor, deck_id, parsed, use_tcgdex=use_tcgdex)
+                saved_languages.add(language)
                 parsed_count += len(parsed.get("cards", []))
+            # Never teach a pairing against the previous fetch's stale translation.
+            if saved_languages != {'jp', 'en'}:
+                continue
             try:
-                create_mappings_for_deck(cursor, deck_id, mode)
+                with _db.savepoint(conn):
+                    create_mappings_for_deck(cursor, deck_id, mode)
             except Exception as exc:
                 log_event("warning", deck_id, "Mapping skipped", str(exc))
         conn.commit()
@@ -403,6 +413,7 @@ def _run_update(options: dict):
                     stale_hours=stale_hours,
                     max_decks=max_decks,
                     client=client,
+                    use_tcgdex=parse_bool_flag(options.get('use_tcgdex'), default=True),
                 )
                 update_state.increment(
                     tournaments_done=1,

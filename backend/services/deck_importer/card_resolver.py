@@ -4,6 +4,8 @@ import unicodedata
 from difflib import SequenceMatcher
 
 import requests
+from services.card_identity import _db
+from services.card_identity.hooks import local_identity, try_hub
 
 try:
     from .card_mapping import ensure_id_mapping_columns
@@ -402,7 +404,38 @@ def _missing_info(variant_id, ptcgtw_card=None, reason="not_found"):
     }
 
 
+def _hub_card(hub, variant_id):
+    printing = hub.resolve_to_tw_printing(external_source='ptcgtw_variant', external_key=variant_id)
+    if not printing:
+        return None
+    # Deck consumers need all legacy fields (skills, images, etc.), not a printing DTO.
+    row = _db.one(hub.conn, 'SELECT * FROM cards WHERE card_id=%s', printing['card_id'])
+    if row and row.get('source') != 'replaced' and not row.get('replaced_by'):
+        return row
+    return None
+
+
 def resolve_variant(cursor, variant_id, session=None, write_mapping=True):
+    conn = getattr(cursor, 'connection', None)
+    if isinstance(variant_id, str):
+        variant_id = variant_id.removeprefix('v_')
+    card = try_hub(conn, _hub_card, variant_id)
+    if card:
+        return {'local_card_id': card['card_id'], 'card_row': card, 'source': 'identity_hub',
+                'ptcgtw_card': None, 'missing': None}
+
+    result = _resolve_legacy_variant(cursor, variant_id, session, write_mapping)
+    if write_mapping and result['local_card_id']:
+        def remember(hub):
+            identity = local_identity(hub, result['local_card_id'])
+            if identity:
+                hub.bind_alias('ptcgtw_variant', variant_id, **identity, locale='zh-TW',
+                               confidence=0.4 if result['source'] == 'name_skill_fallback' else 1.0)
+        try_hub(conn, remember)
+    return result
+
+
+def _resolve_legacy_variant(cursor, variant_id, session, write_mapping):
     mapped = _fetch_mapping(cursor, variant_id)
     if mapped:
         return {

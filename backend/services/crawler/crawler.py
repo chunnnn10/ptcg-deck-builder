@@ -11,6 +11,8 @@ from bs4 import BeautifulSoup
 from urllib.parse import urljoin, urlparse, parse_qs, urlencode, urlunparse
 import config
 import database
+from services.card_identity import _db
+from services.card_identity.hooks import try_hub
 from services.regulation import standard_marks as _standard_marks
 
 # ==========================================
@@ -903,6 +905,31 @@ def cleanup_placeholder_cards():
         conn.close()
 
 
+def _sync_tw_identity(conn, card_id, artist=''):
+    """Read the final UPSERT values (including retained rarity and JP metadata)."""
+    def sync(hub):
+        card = _db.one(conn, 'SELECT * FROM cards WHERE card_id=%s', str(card_id))
+        if not card or card.get('source') in ('provisional', 'replaced') or card.get('replaced_by'):
+            return
+        identity = hub.upsert_card_record({**card, 'artist': artist}, region='tw')
+        uid = str(card.get('jp_id') or '').strip()
+        if not uid:
+            return
+        # PTCGSP sometimes returns its first name hit for several different rules.
+        # As in backfill, don't let the last worker claim an ambiguous ID.
+        keys = list(_db.rows(conn, '''SELECT DISTINCT p.logical_card_key FROM cards c
+            JOIN card_printings p ON p.legacy_card_id=c.card_id AND p.source_system='official_tw'
+            WHERE c.jp_id=%s LIMIT 2''', uid))
+        if len(keys) > 1:
+            _db.execute(conn.cursor(), "DELETE FROM external_card_aliases WHERE source='ptcgsp' AND external_key=%s",
+                        (uid,)).close()
+        else:
+            hub.bind_alias('ptcgsp', uid, **identity, locale='ja', confidence=0.5,
+                           display_name=card.get('japanese_name') or '')
+
+    try_hub(conn, sync)
+
+
 def save_card_with_context(data, context):
     """使用 PostgreSQL UPSERT (ON CONFLICT) 寫入卡片"""
     source_url = data['image_url_source']
@@ -997,6 +1024,7 @@ def save_card_with_context(data, context):
             data.get('flavor_text', ''), data.get('pokedex_number', ''),
             data.get('pokedex_category', ''), data.get('height', ''), data.get('weight', '')
         ))
+        _sync_tw_identity(conn, data['card_id'], data.get('artist'))
         conn.commit()
         try:
             from services.provisional_cards import replace_if_official_match
@@ -1104,6 +1132,7 @@ def jp_worker_robot(worker_id, q):
                 try:
                     cur = conn.cursor()
                     cur.execute("UPDATE cards SET japanese_name = %s, jp_id = %s WHERE card_id = %s", (jp_name, jp_id, card_id))
+                    _sync_tw_identity(conn, card_id)
                     conn.commit()
                     conn.close()
                     # log_update(f"🇯🇵 已補完: {name} -> {jp_name}")
