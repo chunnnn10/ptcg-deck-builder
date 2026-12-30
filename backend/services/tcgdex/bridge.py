@@ -11,9 +11,13 @@ TCGDex 跨語言卡牌橋接
     bridge.search_and_map(query, source_lang, target_lang)
         → 用名稱搜尋並取回目標語言的完整資料
 """
+from __future__ import annotations
+
 import logging
 from typing import Optional
 
+from services.card_identity import CardIdentityHub, Identity, _db
+from services.card_identity.hub import legacy_at_pivot
 from services.tcgdex.client import get_client, TCGDexClient
 
 logger = logging.getLogger(__name__)
@@ -147,3 +151,29 @@ def find_chinese_card(jp_set_code: str, jp_set_number: str) -> Optional[dict]:
 
 def find_japanese_card(tw_set_code: str, tw_set_number: str) -> Optional[dict]:
     return get_bridge().find_japanese_card(tw_set_code, tw_set_number)
+
+
+def record_tcgdex_card_to_hub(conn: _db.Connection, card: dict, *, locale: str = 'ja') -> Identity:
+    """Record an already fetched TCGDex card. Never fetch, commit or write jp_cards.
+
+    Pass raw TCGDex JSON (or the existing route's converted JP row). The caller can
+    still use its own display payload. JP/TW editions share a pivot, EN does not.
+    """
+    region = {'ja': 'jp', 'jp': 'jp', 'zh-tw': 'tw', 'en': 'en'}[locale.lower()]
+    raw = str(card.get('id') or str(card.get('card_id') or '').removeprefix('jp'))
+    if not raw:
+        raise ValueError('Missing TCGDex ID')
+    prefix, _, suffix = raw.rpartition('-')
+    code = card.get('set_code') or (card.get('set') or {}).get('id') or prefix
+    number = card.get('localId') or card.get('set_number') or suffix
+    row = {**card, 'card_id': raw, 'set_code': code, 'set_number': number,
+           'card_type': card.get('category') or card.get('card_type') or 'Pokémon',
+           'regulation_mark': card.get('regulationMark') or card.get('regulation_mark'),
+           'image_url': card.get('image') or card.get('image_url')}
+    hub = CardIdentityHub(conn)
+    with _db.savepoint(conn):
+        if region in ('jp', 'tw'):
+            tw = next(legacy_at_pivot(conn, 'cards', code, number), None)
+            if tw and not hub.resolve_to_logical(card_id=tw['card_id']):
+                hub.upsert_card_record(tw)
+        return hub.upsert_card_record(row, region=region, source_system='tcgdex')

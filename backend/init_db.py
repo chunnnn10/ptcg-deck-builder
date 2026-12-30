@@ -10,6 +10,7 @@ import psycopg2
 import psycopg2.extras
 import config
 from services.limitless_decks.schema import LIMITLESS_SCHEMA_SQL
+from services.card_identity.schema import ensure_identity_schema
 from services.ai_assistant.schema import ai_schema_sql
 
 SCHEMA_SQL = """
@@ -290,6 +291,7 @@ def main():
         conn = psycopg2.connect(config.DATABASE_URL)
         cursor = conn.cursor()
         cursor.execute(SCHEMA_SQL)
+        ensure_identity_schema(conn)  # migration 006, shared with database.init_db
         cursor.execute(LIMITLESS_SCHEMA_SQL)
         cursor.execute(ai_schema_sql())
         conn.commit()

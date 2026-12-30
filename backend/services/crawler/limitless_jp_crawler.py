@@ -10,7 +10,6 @@ Source: https://limitlesstcg.com/cards/jp/
   py -c "from backend.services.crawler.limitless_jp_crawler import crawl_set; crawl_set('SV8', 137)"
 """
 import re
-import json
 import time
 import os
 import sys
@@ -27,8 +26,11 @@ if _backend_dir not in sys.path:
 import requests
 from bs4 import BeautifulSoup
 
-import config
 import database
+from services.card_identity import CardIdentityHub, _db
+from services.card_identity.hub import legacy_at_pivot
+from services.card_identity.jp_writers import lock_jp_pivot, write_jp_row
+from services.card_identity.keys import make_jp_pivot_key, normalize_set_code, normalize_set_number
 
 logger = logging.getLogger(__name__)
 
@@ -324,7 +326,7 @@ def parse_jp_card(html: str, set_code: str = "", number: str = "") -> Optional[d
         set_link = prints_current.select_one('a[href^="/cards/jp/"]')
         if set_link:
             href = set_link.get('href', '')
-            code_match = re.search(r'/cards/jp/(\w+)', href)
+            code_match = re.search(r'/cards/jp/([\w-]+)', href)
             if code_match:
                 data['set_code'] = code_match.group(1)
 
@@ -348,13 +350,12 @@ def parse_jp_card(html: str, set_code: str = "", number: str = "") -> Optional[d
     en_prints = []
     for a in soup.select('table.card-prints-versions a[href^="/cards/en/"]'):
         href = a.get('href', '')
-        full_text = a.get_text(strip=True)
-        en_match = re.match(r'^(.+?)\s*#(\d+)$', full_text)
+        en_match = re.search(r'/cards/en/([\w-]+)/([\w-]+)', href)
         if en_match:
             en_prints.append({
-                'set_name': en_match.group(1).strip(),
-                'set_number': en_match.group(2),
-                'url': f"{LIMITLESS_BASE}{href}",
+                'set_name': a.get_text(strip=True).split('#', 1)[0].strip(),
+                'set_code': en_match[1], 'set_number': en_match[2],
+                'url': urljoin(LIMITLESS_BASE, href),
             })
     data['en_prints'] = en_prints
 
@@ -404,146 +405,66 @@ def _parse_skill(div, skill_type: str) -> Optional[dict]:
 # ==========================================
 # 資料庫寫入 (jp_cards)
 # ==========================================
-def save_to_jp_cards(card: dict, conn=None) -> bool:
-    """將解析後的卡牌寫入 jp_cards 表 (UPSERT)。
-    自動查找既有中文名、保留進化資訊、存入完整編號格式。"""
-    set_code = card.get('set_code', 'XX')
-    number = card.get('set_number', '0')
-    set_total = card.get('set_total', '')
-    card_id = f"jp_{set_code}_{number}"
+def _record_limitless(conn, card: dict) -> None:
+    """The JP page has an English translation, *not* an official Japanese name."""
+    code = normalize_set_code(card.get('set_code'))
+    number = normalize_set_number(card.get('set_number'))
+    pivot = make_jp_pivot_key(code, number)
+    if not pivot:
+        raise ValueError('Limitless needs a JP set and collector number')
+    lock_jp_pivot(conn, card)
+    owners = list(legacy_at_pivot(conn, 'jp_cards', code, number))
+    official = next((r for r in owners if (r.get('source_system') or 'official_jp') == 'official_jp'), None)
+    fallback = next((r for r in owners if r.get('source_system') == 'limitless_jp'), None)
+    tw = next(legacy_at_pivot(conn, 'cards', code, number), {})
+    if not official:
+        fallback = {**card, 'card_id': (fallback or {}).get('card_id') or f'jp_{code}_{number}',
+                    'card_type': card.get('card_type') or 'Pokémon', 'name': card.get('name') or '',
+                    'set_code': code, 'set_number': number, 'image_file': card.get('image_url', ''),
+                    'chinese_name': card.get('chinese_name') or tw.get('name'),
+                    'evolves_from': card.get('evolves_from') or tw.get('evolves_from'),
+                    'regulation_flags': 'Standard' if card.get('standard_jp_legal') else 'Expanded'}
+        write_jp_row(conn, fallback, source_system='limitless_jp')
+    if not _db.has_table(conn, 'logical_cards'):
+        return
+    hub = CardIdentityHub(conn)
+    if tw and not hub.resolve_to_logical(card_id=tw['card_id']):
+        hub.upsert_card_record(tw)
+    owner = hub.upsert_card_record(official or fallback, region='jp',
+                                   source_system='official_jp' if official else 'limitless_jp')
+    jp_name = (official or {}).get('name') or ''
+    hub.bind_alias('limitless_jp', pivot, **owner, locale='ja', display_name=jp_name,
+                   set_code=code, set_number=number)
+    if card.get('_card_id'):
+        hub.bind_alias('limitless_jp', card['_card_id'], **owner, locale='ja', display_name=jp_name,
+                       set_code=code, set_number=number)
+    prints = list(card.get('en_prints') or [])
+    if card.get('en_set_code'):
+        prints.append({'set_code': card['en_set_code'], 'set_number': card.get('en_set_number')})
+    linked = False
+    for en in prints:
+        link = re.search(r'/cards/en/([\w-]+)/([\w-]+)', en.get('url') or '')
+        result = hub.link_english_printing(
+            jp_set_code=code, jp_set_number=number, jp_name=jp_name,
+            en_set_code=en.get('set_code') or (link[1] if link else ''),
+            en_set_number=en.get('set_number') or (link[2] if link else ''),
+            en_name=en.get('name') or card.get('en_name') or card['name'],
+        )
+        linked = linked or result is not None
+    if not linked:
+        # A translation alone is searchable, but is NOT a valid Live set/number.
+        hub.bind_alias('limitless_en', 'translation/' + pivot, **owner, locale='en', display_name=card['name'])
 
+
+def save_to_jp_cards(card: dict, conn=None) -> bool:
+    """Save aliases and, only for an unclaimed JP pivot, a tagged legacy fallback."""
     own_conn = conn is None
     if own_conn:
         conn = database.get_db_connection()
         if not conn:
             return False
-
     try:
-        cursor = conn.cursor()
-        skills_json = json.dumps(card.get('skills', []), ensure_ascii=False)
-
-        # ── 嘗試復用既有中文名 + 進化資訊 ──
-        chinese_name = card.get('chinese_name') or None  # 解析階段可能已有
-        evolves_from = card.get('evolves_from', '')
-        evolution_stage = card.get('sub_type', '')
-
-        # 標準化 set_number（去除 /total，嘗試補零）
-        num_raw = str(number).split('/')[0]
-        # 補前導零: 3 → 003, 12 → 012
-        num_padded = num_raw.zfill(3)
-
-        # 1) 從舊 jp_cards 查找既有中文名
-        if not chinese_name:
-            cursor.execute(
-                "SELECT chinese_name FROM jp_cards "
-                "WHERE set_code = %s AND (set_number LIKE %s OR set_number LIKE %s) "
-                "AND chinese_name IS NOT NULL "
-                "LIMIT 1",
-                (set_code, f"{num_raw}/%", f"{num_padded}/%")
-            )
-            old = cursor.fetchone()
-            if old and old.get('chinese_name'):
-                chinese_name = old['chinese_name']
-
-        # 2) 從 cards 表查找中文名（支援有/無前導零、有/無總數）
-        if not chinese_name:
-            cursor.execute(
-                "SELECT name FROM cards "
-                "WHERE set_code = %s AND ("
-                "  set_number = %s OR set_number = %s OR "
-                "  set_number LIKE %s OR set_number LIKE %s"
-                ") LIMIT 1",
-                (set_code, num_raw, num_padded, f"{num_raw}/%", f"{num_padded}/%")
-            )
-            cn_match = cursor.fetchone()
-            if cn_match and cn_match.get('name'):
-                chinese_name = cn_match['name']
-
-        # 3) 從 cards 表補進化資訊
-        if not evolves_from:
-            cursor.execute(
-                "SELECT evolves_from FROM cards "
-                "WHERE set_code = %s AND ("
-                "  set_number = %s OR set_number = %s OR "
-                "  set_number LIKE %s OR set_number LIKE %s"
-                ") AND evolves_from IS NOT NULL AND evolves_from != '' "
-                "LIMIT 1",
-                (set_code, num_raw, num_padded, f"{num_raw}/%", f"{num_padded}/%")
-            )
-            evo_match = cursor.fetchone()
-            if evo_match and evo_match.get('evolves_from'):
-                evolves_from = evo_match['evolves_from']
-
-        # ── 寫入 ──
-        cursor.execute("""
-            INSERT INTO jp_cards (
-                card_id, image_file, card_type, name, sub_type,
-                hp, element_type, weakness_type, weakness_value,
-                resistance_type, resistance_value, retreat_cost,
-                skills_json, rarity,
-                chinese_name, evolution_stage, evolves_from,
-                set_code, set_number, set_total, set_name,
-                regulation_flags, regulation_mark,
-                description
-            ) VALUES (
-                %s, %s, %s, %s, %s, %s, %s, %s, %s,
-                %s, %s, %s, %s, %s,
-                %s, %s, %s,
-                %s, %s, %s, %s,
-                %s, %s,
-                %s
-            )
-            ON CONFLICT (card_id) DO UPDATE SET
-                image_file = EXCLUDED.image_file,
-                card_type = EXCLUDED.card_type,
-                name = EXCLUDED.name,
-                sub_type = EXCLUDED.sub_type,
-                hp = EXCLUDED.hp,
-                element_type = EXCLUDED.element_type,
-                weakness_type = EXCLUDED.weakness_type,
-                weakness_value = EXCLUDED.weakness_value,
-                resistance_type = EXCLUDED.resistance_type,
-                resistance_value = EXCLUDED.resistance_value,
-                retreat_cost = EXCLUDED.retreat_cost,
-                skills_json = EXCLUDED.skills_json,
-                rarity = EXCLUDED.rarity,
-                chinese_name = COALESCE(EXCLUDED.chinese_name, jp_cards.chinese_name),
-                evolution_stage = EXCLUDED.evolution_stage,
-                evolves_from = COALESCE(NULLIF(EXCLUDED.evolves_from, ''), jp_cards.evolves_from),
-                set_code = EXCLUDED.set_code,
-                set_number = EXCLUDED.set_number,
-                set_total = EXCLUDED.set_total,
-                set_name = EXCLUDED.set_name,
-                regulation_flags = EXCLUDED.regulation_flags,
-                regulation_mark = EXCLUDED.regulation_mark,
-                description = EXCLUDED.description
-        """, (
-            card_id,
-            card.get('image_url', ''),
-            card.get('card_type', 'Pokémon'),
-            card.get('name', ''),
-            card.get('sub_type', ''),
-            card.get('hp', 0),
-            card.get('element_type', ''),
-            card.get('weakness_type', ''),
-            card.get('weakness_value', ''),
-            card.get('resistance_type', ''),
-            card.get('resistance_value', ''),
-            card.get('retreat_cost', 0),
-            skills_json,
-            card.get('rarity', ''),
-            chinese_name,
-            evolution_stage,
-            evolves_from,
-            set_code,
-            str(number),
-            set_total,
-            card.get('set_name', ''),
-            'Standard' if card.get('standard_jp_legal') else 'Expanded',
-            card.get('regulation_mark', ''),
-            card.get('description', ''),
-        ))
-
+        _record_limitless(conn, card)
         conn.commit()
         return True
     except Exception as e:

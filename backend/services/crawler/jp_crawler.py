@@ -22,6 +22,8 @@ from bs4 import BeautifulSoup, Tag
 
 import config
 import database
+from services.card_identity import CardIdentityHub, _db
+from services.card_identity.jp_writers import lock_jp_pivot, write_jp_row
 from services.logic_extractor.adapter import upsert_gap_a_for_jp_card
 
 logger = logging.getLogger(__name__)
@@ -581,91 +583,25 @@ def save_card_to_db(card: JPCardData, skip_images: bool = False, conn=None) -> b
             return False
 
     try:
-        cursor = conn.cursor()
-        skills_json = json.dumps(card.skills, ensure_ascii=False)
-
-        # 保留舊的 chinese_name
-        cursor.execute(
-            "SELECT chinese_name FROM jp_cards WHERE card_id = %s",
-            (card_id_str,)
-        )
-        existing = cursor.fetchone()
-        chinese_name = existing['chinese_name'] if existing else None
-
-        cursor.execute("""
-            INSERT INTO jp_cards (
-                card_id, image_file, card_type, name, sub_type,
-                hp, element_type, weakness_type, weakness_value,
-                resistance_type, resistance_value, retreat_cost,
-                skills_json, rarity,
-                chinese_name, evolution_stage, evolves_from,
-                set_code, set_number, set_total, set_name,
-                regulation_flags, regulation_mark,
-                description,
-                flavor_text, pokedex_number, pokedex_category, height, weight
-            ) VALUES (
-                %s, %s, %s, %s, %s, %s, %s, %s, %s,
-                %s, %s, %s, %s, %s,
-                %s, %s, %s,
-                %s, %s, %s, %s,
-                %s, %s,
-                %s,
-                %s, %s, %s, %s, %s
-            )
-            ON CONFLICT (card_id) DO UPDATE SET
-                image_file = EXCLUDED.image_file,
-                card_type = EXCLUDED.card_type,
-                name = EXCLUDED.name,
-                sub_type = EXCLUDED.sub_type,
-                hp = EXCLUDED.hp,
-                element_type = EXCLUDED.element_type,
-                weakness_type = EXCLUDED.weakness_type,
-                weakness_value = EXCLUDED.weakness_value,
-                resistance_type = EXCLUDED.resistance_type,
-                resistance_value = EXCLUDED.resistance_value,
-                retreat_cost = EXCLUDED.retreat_cost,
-                skills_json = EXCLUDED.skills_json,
-                rarity = EXCLUDED.rarity,
-                evolution_stage = EXCLUDED.evolution_stage,
-                evolves_from = EXCLUDED.evolves_from,
-                set_code = EXCLUDED.set_code,
-                set_number = EXCLUDED.set_number,
-                set_total = EXCLUDED.set_total,
-                set_name = EXCLUDED.set_name,
-                regulation_flags = EXCLUDED.regulation_flags,
-                regulation_mark = EXCLUDED.regulation_mark,
-                description = EXCLUDED.description,
-                flavor_text = EXCLUDED.flavor_text,
-                pokedex_number = EXCLUDED.pokedex_number,
-                pokedex_category = EXCLUDED.pokedex_category,
-                height = EXCLUDED.height,
-                weight = EXCLUDED.weight
-        """, (
-            card_id_str, img_filename, card.card_type, card.name, card.sub_type,
-            card.hp, card.element_type,
-            card.weakness_type, card.weakness_value,
-            card.resistance_type, card.resistance_value,
-            card.retreat_cost,
-            skills_json, card.rarity,
-            chinese_name, card.sub_type, card.evolves_from,
-            card.set_code, card.set_number, card.set_total, card.set_name,
-            _regulation_flag_for_mark(card.regulation_mark), card.regulation_mark,
-            card.description,
-            card.flavor_text, card.pokedex_number, card.pokedex_category,
-            card.height, card.weight
-        ))
+        row = {**vars(card), 'card_id': card_id_str, 'image_file': img_filename,
+               'regulation_flags': _regulation_flag_for_mark(card.regulation_mark),
+               'skills_json': json.dumps(card.skills, ensure_ascii=False)}
+        lock_jp_pivot(conn, row)
+        write_jp_row(conn, row, source_system='official_jp')
+        # A failed optional hook must not abort the shared Postgres worker transaction.
         try:
-            upsert_gap_a_for_jp_card(
-                conn,
-                {
-                    "card_id": card_id_str,
-                    "name": card.name,
-                    "description": card.description,
-                    "skills_json": skills_json,
-                },
-            )
+            with _db.savepoint(conn):
+                result = upsert_gap_a_for_jp_card(conn, row)
+                if result.get('written'):
+                    row['processed_card_id'] = card_id_str
         except Exception as e:
             jp_log(f"Logic extractor hook skipped for card {card_id_str}: {e}")
+        try:
+            with _db.savepoint(conn):
+                if _db.has_table(conn, 'logical_cards'):
+                    CardIdentityHub(conn).upsert_card_record(row, region='jp', source_system='official_jp')
+        except Exception as e:
+            jp_log(f"Identity sync skipped for card {card_id_str}: {e}")
         if own_conn:
             conn.commit()
         return True

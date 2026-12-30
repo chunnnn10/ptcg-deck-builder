@@ -8,19 +8,16 @@ from __future__ import annotations
 
 from datetime import datetime
 
-import database
+from .card_identity._db import as_dict, execute, has_table
+from .card_identity.keys import normalize_set_code, normalize_set_number
 
 
 def source_key(lang: str | None, set_code: str | None, set_number: str | None) -> str | None:
     lang = (lang or "jp").strip().lower() or "jp"
-    set_code = str(set_code or "").strip().upper()
-    number = str(set_number or "").strip()
-    if "/" in number:
-        number = number.split("/", 1)[0]
-    number = number.lstrip("0") or "0"
-    if not set_code or number in ("", "0"):
+    code, number = normalize_set_code(set_code), normalize_set_number(set_number)
+    if not code or number in ("", "0"):
         return None
-    return f"{lang}|{set_code}|{number}"
+    return f"{lang}|{code}|{number}"
 
 
 def _row_to_dict(row) -> dict | None:
@@ -36,41 +33,11 @@ def _row_to_dict(row) -> dict | None:
 def get_binding(cursor, key: str | None) -> dict | None:
     if not key:
         return None
-    try:
-        cursor.execute("SELECT * FROM card_locale_bindings WHERE source_key = %s", (key,))
-        return _row_to_dict(cursor.fetchone())
-    except Exception:
-        try:
-            cursor.connection.rollback()
-        except Exception:
-            pass
-        try:
-            cursor.execute(
-                """
-                CREATE TABLE IF NOT EXISTS card_locale_bindings (
-                    id SERIAL PRIMARY KEY,
-                    source_key VARCHAR UNIQUE NOT NULL,
-                    source_lang VARCHAR DEFAULT 'jp',
-                    source_set_code VARCHAR,
-                    source_set_number VARCHAR,
-                    source_name TEXT,
-                    tw_card_id VARCHAR,
-                    tw_name TEXT,
-                    tw_set_code VARCHAR,
-                    tw_set_number VARCHAR,
-                    status VARCHAR DEFAULT 'pending',
-                    method VARCHAR DEFAULT 'auto',
-                    context TEXT,
-                    reviewed_by VARCHAR,
-                    reviewed_at TIMESTAMP,
-                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-                )
-                """
-            )
-        except Exception:
-            pass
+    if not has_table(cursor.connection, 'card_locale_bindings'):
         return None
+    execute(cursor, "SELECT * FROM card_locale_bindings WHERE source_key = %s", (key,))
+    row = cursor.fetchone()
+    return _row_to_dict(as_dict(cursor, row)) if row else None
 
 
 def upsert_binding(
@@ -88,38 +55,29 @@ def upsert_binding(
     status: str = "pending",
     method: str = "auto",
     context: str = "",
+    logical_card_key: str | None = None,
+    printing_id: str | None = None,
 ) -> None:
-    cursor.execute(
-        """
-        INSERT INTO card_locale_bindings (
-            source_key, source_lang, source_set_code, source_set_number, source_name,
-            tw_card_id, tw_name, tw_set_code, tw_set_number, status, method, context
-        ) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
-        ON CONFLICT (source_key) DO UPDATE SET
-            source_name = COALESCE(EXCLUDED.source_name, card_locale_bindings.source_name),
-            tw_card_id = COALESCE(EXCLUDED.tw_card_id, card_locale_bindings.tw_card_id),
-            tw_name = COALESCE(EXCLUDED.tw_name, card_locale_bindings.tw_name),
-            tw_set_code = COALESCE(EXCLUDED.tw_set_code, card_locale_bindings.tw_set_code),
-            tw_set_number = COALESCE(EXCLUDED.tw_set_number, card_locale_bindings.tw_set_number),
-            status = CASE
-                WHEN card_locale_bindings.status = 'approved' THEN card_locale_bindings.status
-                ELSE EXCLUDED.status
-            END,
-            method = CASE
-                WHEN card_locale_bindings.status = 'approved' THEN card_locale_bindings.method
-                ELSE EXCLUDED.method
-            END,
-            context = COALESCE(EXCLUDED.context, card_locale_bindings.context),
-            updated_at = CURRENT_TIMESTAMP
-        """,
-        (
-            key, source_lang, source_set_code, source_set_number, source_name,
-            tw_card_id, tw_name, tw_set_code, tw_set_number, status, method, context,
-        ),
-    )
+    """Keep pre-006 calls valid and never undo a reviewed decision on an automatic refresh."""
+    fields = ['source_key', 'source_lang', 'source_set_code', 'source_set_number', 'source_name',
+              'tw_card_id', 'tw_name', 'tw_set_code', 'tw_set_number', 'status', 'method', 'context']
+    values = [key, source_lang, source_set_code, source_set_number, source_name,
+              tw_card_id, tw_name, tw_set_code, tw_set_number, status, method, context]
+    if logical_card_key or printing_id:
+        fields.extend(['logical_card_key', 'printing_id'])
+        values.extend([logical_card_key, printing_id])
+    updates = ', '.join(f"{col} = COALESCE(NULLIF(excluded.{col}, ''), card_locale_bindings.{col})"
+                        for col in fields[4:])
+    execute(cursor, f"""
+        INSERT INTO card_locale_bindings ({', '.join(fields)})
+        VALUES ({', '.join(['%s'] * len(fields))})
+        ON CONFLICT (source_key) DO UPDATE SET {updates}, updated_at = CURRENT_TIMESTAMP
+        WHERE COALESCE(card_locale_bindings.status, '') NOT IN ('approved', 'rejected')
+    """, tuple(values))
 
 
 def list_bindings(status: str | None = None, limit: int = 100) -> list[dict]:
+    import database
     conn = database.get_db_connection()
     if not conn:
         return []
@@ -172,7 +130,8 @@ def list_bindings(status: str | None = None, limit: int = 100) -> list[dict]:
             if found:
                 jp_file = found.get("image_file") or ""
             item["tw_image_url"] = f"/images/{tw_file}" if tw_file else ""
-            item["jp_image_url"] = f"/images_jp/{jp_file}" if jp_file else ""
+            item["jp_image_url"] = (jp_file if jp_file.startswith(("http://", "https://"))
+                                    else f"/images_jp/{jp_file}" if jp_file else "")
         return rows
     except Exception:
         return []
@@ -181,6 +140,7 @@ def list_bindings(status: str | None = None, limit: int = 100) -> list[dict]:
 
 
 def review_binding(binding_id: int, *, action: str, tw_card_id: str | None = None, reviewer: str = "") -> tuple[bool, str]:
+    import database
     conn = database.get_db_connection()
     if not conn:
         return False, "Database unavailable"
@@ -227,6 +187,13 @@ def review_binding(binding_id: int, *, action: str, tw_card_id: str | None = Non
             ),
         )
         if status == "approved" and new_tw:
+            if 'printing_id' in row and has_table(conn, 'card_printings'):
+                cursor.execute("""
+                    UPDATE card_locale_bindings SET (logical_card_key, printing_id) = (
+                        SELECT logical_card_key, printing_id FROM card_printings
+                        WHERE region = 'tw' AND legacy_card_id = %s LIMIT 1
+                    ) WHERE id = %s
+                """, (new_tw, binding_id))
             cursor.execute(
                 """
                 UPDATE limitless_deck_cards
