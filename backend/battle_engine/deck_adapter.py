@@ -5,7 +5,12 @@ from collections import Counter
 from collections.abc import Iterable
 import re
 
-from .catalog import CardCatalog, normalized
+if '.' in __package__:
+    from ..services import deck_contract as contract
+else:
+    from services import deck_contract as contract
+
+from .catalog import CardCatalog
 from .models import DeckEntry, Json
 
 
@@ -13,11 +18,10 @@ class DeckValidationError(ValueError):
     pass
 
 
-def validate_deck(deck: Iterable[DeckEntry], catalog: CardCatalog) -> list[DeckEntry]:
-    """Return normalized entries or raise DeckValidationError. Count across alternate arts."""
-    result = []
-    names: Counter[str] = Counter()
-    total = basic = ace = 0
+def validate_deck(deck: Iterable[DeckEntry], catalog: CardCatalog, *, format: str = 'free',
+                  standard_marks: Iterable[str] | None = None) -> list[DeckEntry]:
+    """Resolve trusted catalog facts once. Phase 3 demo decks use free play."""
+    result, lines, facts = [], [], {}
     for entry in deck:
         if not isinstance(entry, DeckEntry) or type(entry.count) is not int or entry.count <= 0:
             raise DeckValidationError('Expected positive integer card counts')
@@ -27,24 +31,20 @@ def validate_deck(deck: Iterable[DeckEntry], catalog: CardCatalog) -> list[DeckE
         pid = entry.printing_id or catalog.default_printing_id(key)
         if pid not in catalog.printings or catalog.get_printing(pid)['logical_card_key'] != key:
             raise DeckValidationError('Printing does not match logical card')
-        row = catalog.get_core(key)
-        if row['supertype'] != 'energy' or 'Basic Energy' not in row['subtypes']:
-            name = normalized(catalog.name(key)) or key
-            names[name] += entry.count
-            if names[name] > 4:
-                raise DeckValidationError(f'Maximum 4 copies: {catalog.name(key)}')
-        if row['supertype'] == 'pokemon' and row['stage'] == 'Basic':
-            basic += entry.count
-        if catalog.rules(key).ace_spec:
-            ace += entry.count
+        facts[pid] = {**catalog.get_core(key), **catalog.get_printing(pid), 'name': catalog.name(key),
+                      'ace_spec': catalog.rules(key).ace_spec}
         result.append(DeckEntry(key, pid, entry.count))
-        total += entry.count
-    if total != 60:
-        raise DeckValidationError(f'Expected exactly 60 cards, got {total}')
-    if ace > 1:
-        raise DeckValidationError('Maximum 1 ACE SPEC per deck')
-    if not basic:
-        raise DeckValidationError('Deck needs a Basic Pokémon')
+        lines.append({'printingId': pid, 'qty': entry.count})
+    report = contract.validate_deck(lines, fmt=format, card_lookup=facts, standard_marks=standard_marks)
+    if not report['ok']:
+        messages = {'max_copies': 'Maximum 4 copies per name', 'ace_spec_limit': 'Maximum 1 ACE SPEC per deck',
+                    'radiant_limit': 'Maximum 1 Radiant Pokémon per deck', 'no_basic_pokemon': 'Deck needs a Basic Pokémon',
+                    'deck_size': f"Expected exactly 60 cards, got {report['total_cards']}",
+                    'rotation': 'Card outside Standard rotation'}
+        issues = [messages.get(v['code'], v['code']) for v in report['violations']]
+        if report['unverified_cards']:
+            issues.append('Unverified card legality')
+        raise DeckValidationError('; '.join(issues))
     return result
 
 
@@ -68,34 +68,27 @@ def _lines(text: str) -> Iterable[Json]:
             yield {'name': ref, 'count': int(count)}
 
 
-def adapt_deck_builder_payload(payload: Json | str | list[Json], catalog: CardCatalog) -> list[DeckEntry]:
-    if isinstance(payload, str):
-        rows = list(_lines(payload))
-    else:
-        rows = payload.get('cards') if isinstance(payload, dict) else payload
-    if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
-        raise DeckValidationError('Expected a cards array')
+def adapt_deck_builder_payload(payload: Json | str | list[Json], catalog: CardCatalog, *,
+                               format: str = 'free', standard_marks: Iterable[str] | None = None) -> list[DeckEntry]:
+    norm = (contract.normalize_deck_entries(list(_lines(payload)), source_hint='lines') if isinstance(payload, str)
+            else contract.normalize_deck_entries(payload))
+    if norm['errors']:
+        raise DeckValidationError(f"Invalid deck: {norm['errors'][0]['code']}")
     entries: Counter[tuple[str, str]] = Counter()
-    for row in rows:
-        count = row.get('count', 1)
-        if isinstance(count, str) and count.isdecimal():
-            count = int(count)
-        if type(count) is not int or not 1 <= count <= 60:
-            raise DeckValidationError('Invalid card count')
+    for line in norm['entries']:
+        row = line['card']
         try:
-            pid = row.get('printing_id') or ''
-            legacy = row.get('card_id')
-            if legacy not in (None, ''):
-                legacy_pid = catalog.printing_for_legacy(legacy)
-                if pid and pid != legacy_pid:
+            pid = catalog.printing_for_legacy(line['printingId']) if line['printingId'] else ''
+            for field in ('printing_id', 'card_id'):
+                if row.get(field) not in (None, '') and catalog.printing_for_legacy(row[field]) != pid:
                     raise DeckValidationError('Conflicting card IDs')
-                pid = legacy_pid
             key = row.get('logical_card_key') or (catalog.get_printing(pid)['logical_card_key'] if pid
                                                   else catalog.resolve_by_name(row['name']))
-            entries[key, pid or catalog.default_printing_id(key)] += count
+            entries[key, pid or catalog.default_printing_id(key)] += line['qty']
         except (KeyError, AttributeError, TypeError) as exc:
             raise DeckValidationError('Unknown card reference') from exc
-    return validate_deck((DeckEntry(key, pid, n) for (key, pid), n in entries.items()), catalog)
+    deck = (DeckEntry(key, pid, n) for (key, pid), n in entries.items())
+    return validate_deck(deck, catalog, format=format, standard_marks=standard_marks)
 
 
 DEMO_DECK_NAMES = ('噴火龍ex・音速搜索', '水君V・水雷快攻')

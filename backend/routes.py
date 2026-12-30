@@ -28,7 +28,7 @@ import uuid
 
 import config
 import database
-from services import update_http, update_jobs as jobs
+from services import deck_contract, update_http, update_jobs as jobs
 from services.card_identity import _db, export_contract_from_db, export_tw_deck_to_ptcgl, run_full_backfill
 from services.card_identity.hooks import try_hub
 from services.card_identity.keys import make_jp_pivot_key, parse_ptcgl_line
@@ -4059,18 +4059,52 @@ def get_japanese_deck_content(deck_code):
 # [新增] PTCG Live 轉換工具 API
 # ==========================================
 
+def validate_deck_for_format(conn, deck, *, fmt='standard'):
+    """Read-only Wave 4.4B gate: resolve catalog evidence in bulk, never from the client."""
+    norm = deck_contract.normalize_deck_entries(deck)
+    ids = sorted({line['printingId'] for line in norm['lines']})
+    facts = {}
+    if ids and not norm['errors']:
+        # Legacy TW IDs may predate the Hub. Only a same-rule official sibling
+        # can attest to a legal reprint; a translated name alone cannot.
+        rows = _db.rows(conn, """
+            SELECT r.pid, c.card_id, c.name, c.card_type, c.sub_type, c.evolution_stage,
+                   c.japanese_name, c.rarity, c.regulation_mark, l.logical_card_key,
+                   l.canonical_tw_name, l.canonical_jp_name, l.canonical_en_name,
+                   l.card_supertype, l.card_subtype, l.stage,
+                   ARRAY(SELECT s.regulation_mark FROM card_printings s
+                         WHERE s.logical_card_key = l.logical_card_key AND s.source_system = 'official_tw'
+                           AND NOT s.is_provisional AND s.regulation_mark <> '') AS regulation_marks
+              FROM unnest(%s::text[]) AS r(pid)
+              LEFT JOIN cards c ON c.card_id = regexp_replace(r.pid, '^tw:', '')
+                   AND c.replaced_by IS NULL AND COALESCE(c.source, 'official') <> 'replaced'
+              LEFT JOIN card_printings p ON p.printing_id = CASE
+                   WHEN strpos(r.pid, ':') > 0 THEN r.pid
+                   WHEN starts_with(r.pid, 'jp') THEN 'jp:' || r.pid
+                   WHEN starts_with(r.pid, 'prov_') THEN 'prov:' || r.pid
+                   ELSE 'tw:' || r.pid END
+              LEFT JOIN logical_cards l USING (logical_card_key)
+             WHERE c.card_id IS NOT NULL OR l.logical_card_key IS NOT NULL
+        """, ids)
+        for row in rows:
+            row['legality_verified'] = bool(row['regulation_marks'])
+            facts[row['pid']] = row
+    return deck_contract.validate_deck(deck, fmt=fmt, card_lookup=facts)
+
+
 def _live_items(conn, deck):
-    """The UI sends one uniqueId per copy, including imported rows retaining their old count."""
+    norm = deck_contract.normalize_deck_entries(deck)
+    if norm['errors'] or not norm['total']:
+        raise deck_contract.DeckContractError('Invalid Live deck', norm['errors'])
     items = {}
-    for card in deck:
-        cid = str(card.get('card_id') or card.get('id') or (card.get('image_file') or '').split('.')[0])
-        key = cid or (card.get('name'), card.get('set_code'), card.get('set_number'))
+    for line in norm['entries']:
+        card = line['card']
+        cid = line['printingId'].removeprefix('tw:')
+        name = card.get('name') or card.get('card_name') or ''
+        key = cid or (name, card.get('set_code'), card.get('set_number'))
         if key not in items:
-            items[key] = {**card, 'card_id': cid, 'count': 0, 'name': card.get('name') or ''}
-        count = 1 if card.get('uniqueId') is not None else int(card.get('count', 1))
-        if count <= 0:
-            raise ValueError('Invalid count')
-        items[key]['count'] += count
+            items[key] = {**card, 'card_id': cid, 'count': 0, 'name': name}
+        items[key]['count'] += line['qty']
 
     # Slim and old saved decks can omit the type (needed for the Live section).
     ids = [cid for cid, item in items.items() if item['card_id'] and not (item['name'] and item.get('card_type'))]
@@ -4122,9 +4156,9 @@ def convert_to_live():
     """Export locally first; never send locally resolved deck entries to ptcgtw.shop."""
     data = request.json
     deck = data.get('deck') if isinstance(data, dict) else None
-    if not isinstance(deck, list) or not deck:
+    if not deck:
         return jsonify({'success': False, 'error': '牌組為空'}), 400
-    if not all(isinstance(item, dict) for item in deck):
+    if not isinstance(deck, (list, dict)):
         return jsonify({'success': False, 'error': '牌組格式無效'}), 400
     conn = database.get_db_connection()
     if not conn:

@@ -8,6 +8,7 @@ import uuid
 from collections import Counter
 from typing import Any
 
+from services import deck_contract as contract
 from . import job_store
 from .client import (
     AIClientError,
@@ -648,7 +649,7 @@ def _compact_card_context(card: Any) -> dict[str, Any] | None:
     if not isinstance(card, dict):
         return None
     name = str(card.get("name") or card.get("card_name") or card.get("jp_card_name") or "").strip()
-    card_id = str(card.get("card_id") or card.get("id") or "").strip()
+    card_id = contract.printing_id_of(card)
     if not name and not card_id:
         return None
     return {
@@ -685,25 +686,15 @@ def _compact_referenced_cards(value: Any, limit: int = 24) -> list[dict[str, Any
 
 
 def _compact_referenced_deck_cards(value: Any, limit: int = 80) -> list[dict[str, Any]]:
-    if not isinstance(value, list):
-        return []
-    grouped: dict[str, dict[str, Any]] = {}
-    order: list[str] = []
-    for item in value:
-        card = _compact_card_context(item)
+    grouped: dict[tuple, dict[str, Any]] = {}
+    for line in contract.normalize_deck_entries(value)["entries"]:
+        card = _compact_card_context(line["card"])
         if not card:
             continue
-        key = f"{card.get('language')}:{card.get('card_id') or card.get('name')}:{card.get('set_number')}"
-        if key not in grouped:
-            grouped[key] = card
-            grouped[key]["count"] = 0
-            order.append(key)
-        try:
-            count = int(item.get("count") or 1) if isinstance(item, dict) else 1
-        except Exception:
-            count = 1
-        grouped[key]["count"] += max(1, count)
-    return [grouped[key] for key in order[:limit]]
+        key = (card["language"], card["card_id"] or card["name"], card["set_number"])
+        item = grouped.setdefault(key, {**card, "count": 0})
+        item["count"] += line["qty"]
+    return list(grouped.values())[:limit]
 
 
 def _compact_referenced_tabs(value: Any, max_tabs: int = 6, max_cards_per_tab: int = 80) -> list[dict[str, Any]]:
@@ -713,12 +704,9 @@ def _compact_referenced_tabs(value: Any, max_tabs: int = 6, max_cards_per_tab: i
     for item in value[:max_tabs]:
         if not isinstance(item, dict):
             continue
-        raw_deck = item.get("deck") if isinstance(item.get("deck"), list) else []
+        raw_deck = item.get("deck", [])
         cards = _compact_referenced_deck_cards(raw_deck, max_cards_per_tab)
-        try:
-            count = int(item.get("count") or len(raw_deck) or sum(int(card.get("count") or 0) for card in cards))
-        except Exception:
-            count = len(raw_deck) or sum(int(card.get("count") or 0) for card in cards)
+        count = contract.total_cards(raw_deck)
         tabs.append({
             "id": str(item.get("id") or ""),
             "title": str(item.get("title") or "Untitled Deck"),
@@ -860,7 +848,7 @@ def _analyze_deck_play_plan(source: dict[str, Any], source_type: str, language: 
     raw_cards = source.get("cards") if isinstance(source.get("cards"), list) else []
     cards = _normalize_decklist_cards(raw_cards)
     cards = _enrich_cards_for_play_analysis(cards, language)
-    total = sum(_card_count(card) for card in cards)
+    total = contract.total_cards(cards, source_hint="lines")
 
     section_counts: Counter[str] = Counter()
     for card in cards:
@@ -1601,7 +1589,7 @@ def _usable_decklist(decklist: Any) -> bool:
     if not isinstance(decklist, dict):
         return False
     cards = _normalize_decklist_cards(decklist.get("cards") or [])
-    total = sum(int(card.get("count") or 0) for card in cards)
+    total = contract.total_cards(cards, source_hint="lines")
     return len(cards) >= 10 and total >= 40
 
 
@@ -1628,7 +1616,7 @@ def _normalize_output_decklists(decklists: Any) -> list[dict[str, Any]]:
 
 def _decklist_summary_lines(decklist: dict[str, Any]) -> list[str]:
     cards = _normalize_decklist_cards(decklist.get("cards") or [])
-    total = sum(int(card.get("count") or 0) for card in cards)
+    total = contract.total_cards(cards, source_hint="lines")
     if not cards or total < 40:
         return []
 
@@ -1832,7 +1820,7 @@ def _ensure_deck_recommendation_answer(answer: str, decklists: list[dict[str, An
         return answer
 
     cards = _normalize_decklist_cards(usable.get("cards") or [])
-    total = sum(int(card.get("count") or 0) for card in cards)
+    total = contract.total_cards(cards, source_hint="lines")
     title = str(usable.get("name") or usable.get("deck_id") or "")
     answer_text = _strip_visual_decklist_text(answer)
     already_specific = title and title in answer_text and (str(total) in answer_text or "完整" in answer_text or "牌表" in answer_text)
@@ -1845,22 +1833,22 @@ def _ensure_deck_recommendation_answer(answer: str, decklists: list[dict[str, An
 
 
 def _normalize_decklist_cards(cards: Any) -> list[dict[str, Any]]:
-    normalized: list[dict[str, Any]] = []
-    if not isinstance(cards, list):
-        return normalized
-    for card in cards:
-        if not isinstance(card, dict):
-            continue
-        name = str(card.get("name") or card.get("card_name") or card.get("jp_card_name") or "").strip()
+    # The meta tool returns genuine quantity lines. Present one row per
+    # printing so a second analysis of an A/B/A deck cannot discard weights.
+    grouped = {}
+    for line in contract.normalize_deck_entries(cards)["entries"]:
+        card = line["card"]
+        name = _card_name(card) or line["printingId"]
         if not name:
+            continue
+        key = line["printingId"] or (name, card.get('set_code'), card.get('set_number'))
+        if key in grouped:
+            grouped[key]["count"] += line["qty"]
             continue
         item = dict(card)
         item["name"] = name
         item["card_name"] = item.get("card_name") or name
-        try:
-            item["count"] = max(0, int(item.get("count") or 0))
-        except Exception:
-            item["count"] = 0
+        item["count"] = line["qty"]
         section = str(item.get("section") or "").lower()
         if section not in ("pokemon", "trainer", "energy", "unknown"):
             ctype = str(item.get("card_type") or "").lower()
@@ -1871,8 +1859,8 @@ def _normalize_decklist_cards(cards: Any) -> list[dict[str, Any]]:
             else:
                 section = "trainer"
         item["section"] = section
-        normalized.append(item)
-    return normalized
+        grouped[key] = item
+    return list(grouped.values())
 
 
 def _normalize_final(
@@ -1926,10 +1914,8 @@ def _normalize_final(
         merged_decklists,
         deck_request,
     )
-    if actions:
+    if actions or not diff:
         diff = build_deck_diff(context.get("deck") or [], actions)
-    if not diff:
-        diff = {"current_total": len(context.get("deck") or []), "projected_total": len(context.get("deck") or []), "additions": [], "removals": [], "warnings": []}
 
     return {
         "success": True,
@@ -2058,8 +2044,10 @@ def run_assistant(messages: list[dict[str, Any]], context: dict[str, Any] | None
     if language not in ("tw", "jp"):
         language = "tw"
     context["language"] = language
-    if not isinstance(context.get("deck"), list):
+    if not isinstance(context.get("deck"), (list, dict)):
         context["deck"] = []
+    current_deck = _compact_referenced_deck_cards(context["deck"])
+    current_count = contract.total_cards(context["deck"])
     context["referenced_tabs"] = _compact_referenced_tabs(context.get("referenced_tabs"))
     context["referenced_cards"] = _compact_referenced_cards(context.get("referenced_cards"))
     if context["referenced_tabs"] or context["referenced_cards"]:
@@ -2090,8 +2078,8 @@ def run_assistant(messages: list[dict[str, Any]], context: dict[str, Any] | None
             "content": json.dumps(
                 {
                     "task": user_text,
-                    "current_deck_count": len(context.get("deck") or []),
-                    "current_deck": context.get("deck") or [],
+                    "current_deck_count": current_count,
+                    "current_deck": current_deck,
                     "referenced_tabs": context.get("referenced_tabs") or [],
                     "referenced_cards": context.get("referenced_cards") or [],
                     "standard_marks": context["standard_marks"],
@@ -2191,8 +2179,8 @@ def run_assistant(messages: list[dict[str, Any]], context: dict[str, Any] | None
                             {
                                 "label": "reference_context",
                                 "value": {
-                                    "current_deck_count": len(context.get("deck") or []),
-                                    "current_deck": context.get("deck") or [],
+                                    "current_deck_count": current_count,
+                                    "current_deck": current_deck,
                                     "referenced_tabs": context.get("referenced_tabs") or [],
                                     "referenced_cards": context.get("referenced_cards") or [],
                                     "referenced_tab_analysis": context.get("referenced_tab_analysis") or [],

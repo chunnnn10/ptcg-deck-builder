@@ -7,6 +7,7 @@ from contextlib import closing
 
 import config
 import database
+from services.deck_contract import expand_instances, parse_qty
 from services.card_identity import _db
 from services.card_identity.backfill import link_limitless_pair
 from services.card_identity.hooks import local_identity, try_hub
@@ -2091,6 +2092,7 @@ def import_deck(deck_id: str, language: str = "tw", mode: str = "normal", *, use
                        tw.name AS tw_name,
                        tw.card_type AS tw_card_type,
                        tw.sub_type AS tw_sub_type,
+                       tw.regulation_mark AS tw_regulation_mark,
                        tw.hp AS tw_hp,
                        tw.element_type AS tw_element_type,
                        tw.image_file AS tw_image_file,
@@ -2146,14 +2148,20 @@ def import_deck(deck_id: str, language: str = "tw", mode: str = "normal", *, use
             missing = []
             for row in joined_rows:
                 tw_card = resolved.get(row.get("id"))
-                count = int(row.get("count") or 0)
+                count = parse_qty(row.get("count"))
+                if count is None or count > 60:
+                    return {"success": False, "error": "牌表張數無效", "code": "invalid_qty"}
                 if tw_card:
                     item = dict(tw_card)
                     item["name"] = item.get("name") or row.get("tw_name") or row.get("card_name")
                     item["card_name"] = item.get("card_name") or item.get("name")
                     item["logic"] = logic_map.get(str(item.get("card_id")))
-                    for _ in range(max(0, count)):
-                        imported.append(dict(item))
+                    # The joined id identifies the Limitless line, never the printing.
+                    item["id"] = item["card_id"]
+                    if row.get("tw_card_id"):
+                        item["regulation_mark"] = row.get("tw_regulation_mark")
+                        item["image_file"] = row.get("tw_image_file")
+                    imported.extend(expand_instances([{"card": item, "qty": count}]))
                 else:
                     missing.append({
                         "count": row.get("count"),

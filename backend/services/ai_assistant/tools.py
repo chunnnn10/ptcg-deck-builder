@@ -20,7 +20,7 @@ from .predicates import (
 )
 from services.logic_extractor.adapter import EXTRACTOR_VERSION as LOGIC_EXTRACTOR_VERSION
 from services.card_roles.tagger import FILTERABLE_PARAM_KEYS
-from services.card_name_overrides import lookup_energy_name
+from services import deck_contract as contract
 from services.regulation import standard_marks as _standard_marks
 
 
@@ -1056,8 +1056,7 @@ def get_card_detail(card_id: str, language: str = "tw") -> dict[str, Any] | None
             return None
         marks = _standard_marks()
         if str(row.get("regulation_mark") or "").strip().upper() not in marks:
-            basic = row.get("card_type") == "Energy" and _is_basic_energy_name(row.get("name"))
-            if not basic:
+            if not contract.is_basic_energy(row):
                 # Preserve the exact artwork referenced by Limitless. A deck reference
                 # alone is not proof of legality, nor is a Pokémon name alone.
                 cursor.execute(
@@ -1434,7 +1433,7 @@ def get_meta_deck_cards(deck_id: str, language: str = "tw", mode: str = "normal"
 
     deck = result.get("deck") if isinstance(result.get("deck"), dict) else {}
     cards = [_normalize_limitless_deck_card(card, language) for card in (result.get("cards") or [])]
-    total_count = sum(int(card.get("count") or 0) for card in cards)
+    total_count = contract.total_cards(cards, source_hint="lines")
     section_counts = Counter()
     for card in cards:
         section_counts[str(card.get("section") or "unknown")] += int(card.get("count") or 0)
@@ -1474,7 +1473,7 @@ def _normalize_limitless_deck_card(card: dict[str, Any], language: str) -> dict[
         "name": name,
         "card_name": merged.get("card_name") or name,
         "card_id": merged.get("card_id") or local_id or None,
-        "id": merged.get("id") or merged.get("card_id") or local_id or None,
+        "id": local_id or None,
         "language": language,
         "source": "limitless",
         "image_url": merged.get("image_url") or merged.get("limitless_image_url") or "",
@@ -1519,48 +1518,41 @@ def summarize_meta_archetype(query: str) -> dict[str, Any]:
     }
 
 
+def _over_four(report):
+    return [{"name": v["names"][0], "card_id": v["printingId"] or None, "count": v["count"]}
+            for v in report["violations"] if v["code"] == "max_copies"]
+
+
 def analyze_current_deck(deck: list[dict[str, Any]]) -> dict[str, Any]:
-    deck = deck if isinstance(deck, list) else []
-    names = Counter(str(card.get("name") or "").strip() for card in deck if card.get("name"))
-    types = Counter()
-    marks = Counter()
-    for card in deck:
-        ctype = str(card.get("card_type") or "").lower()
-        if "energy" in ctype:
-            types["energy"] += 1
-        elif "pok" in ctype:
-            types["pokemon"] += 1
-        else:
-            types["trainer"] += 1
+    standard = set(_standard_marks())
+    report = contract.validate_deck(deck, standard_marks=standard)
+    names, types, marks = Counter(), Counter(), Counter()
+    non_standard = []
+    for line in contract.normalize_deck_entries(deck)["entries"]:
+        card, qty = line["card"], line["qty"]
+        name = card.get("name") or card.get("card_name") or line["printingId"]
+        names[str(name)] += qty
+        types[contract.card_supertype(card) or "trainer"] += qty
         mark = str(card.get("regulation_mark") or "").strip().upper()
         if mark:
-            marks[mark] += 1
-    over_four = [
-        {"name": name, "count": count}
-        for name, count in names.items()
-        if count > 4 and not _is_basic_energy_name(name)
-    ]
-    standard = set(_standard_marks())
-    non_standard = [
-        {"name": card.get("name"), "regulation_mark": card.get("regulation_mark")}
-        for card in deck
-        if str(card.get("regulation_mark") or "").strip().upper() not in standard
-        and not _is_basic_energy_name(card.get("name"))
-    ]
+            marks[mark] += qty
+        if not contract.is_basic_energy(card) and not contract.regulation_marks(card) & standard:
+            non_standard.append({"name": name, "regulation_mark": mark})
     return {
-        "card_count": len(deck),
+        "card_count": report["total_cards"],
         "type_counts": dict(types),
         "regulation_counts": dict(marks),
         "top_counts": [{"name": name, "count": count} for name, count in names.most_common(30)],
-        "over_four": over_four,
+        "over_four": _over_four(report),
         "non_standard": non_standard[:30],
-        "available_slots": max(0, 60 - len(deck)),
+        "available_slots": max(0, 60 - report["total_cards"]),
+        "violations": report["violations"],
+        "unverified_cards": report["unverified_cards"],
     }
 
 
 def _is_basic_energy_name(name: Any) -> bool:
-    text = str(name or "").strip()
-    return bool(lookup_energy_name(text) or re.fullmatch(r"基本.*(?:能量|エネルギー)|Basic .*Energy", text, re.I))
+    return contract.is_basic_energy({"name": name})
 
 
 def _find_card_for_action(name: str, language: str = "tw") -> dict[str, Any] | None:
@@ -1615,9 +1607,8 @@ def _resolve_deck_card(name: str, deck: list[dict[str, Any]]) -> tuple[dict[str,
     """
     cleaned = str(name or "").strip()
     matches = []
-    for card in deck or []:
-        if not isinstance(card, dict):
-            continue
+    for line in contract.normalize_deck_entries(deck)["entries"]:
+        card = line["card"]
         card_name = str(card.get("name") or card.get("card_name") or "").strip()
         if card_name == cleaned:
             matches.append(card)
@@ -1710,70 +1701,67 @@ def _resolve_card_exact(name: str, language: str = "tw", allow_any_mark: bool = 
         conn.close()
 
 
-def _plan_legality(deck: list[dict[str, Any]], actions: list[dict[str, Any]]) -> dict[str, Any]:
-    """基本合法性檢查：總張數 60、非基本能量卡最多 4 張。
-
-    以 card_id 為主要 key（冇 card_id 就用名稱），同名但唔同 card_id 嘅重印卡
-    唔會被錯誤合併計數。
-    """
-    projected: dict[str, dict[str, Any]] = {}
-
-    def key_for(card_id: Any, name: Any) -> str:
-        cid = str(card_id or "").strip()
-        return f"id:{cid}" if cid else f"name:{str(name or '').strip()}"
-
-    def bump(card_id: Any, name: Any, delta: int, card_type: str = "") -> None:
-        key = key_for(card_id, name)
-        entry = projected.setdefault(
-            key,
-            {
-                "card_id": str(card_id or "").strip() or None,
-                "name": str(name or "").strip(),
-                "count": 0,
-                "card_type": str(card_type or ""),
-            },
-        )
-        entry["count"] += delta
-        if card_type and not entry.get("card_type"):
-            entry["card_type"] = str(card_type)
-
-    for card in deck or []:
-        if isinstance(card, dict):
-            bump(card.get("card_id") or card.get("id"), card.get("name") or card.get("card_name"), 1, str(card.get("card_type") or ""))
-
+def _project_actions(deck, actions):
+    """Edit per printing, then let the shared rules count *names* across printings."""
+    norm = contract.normalize_deck_entries(deck)
+    lines = norm["entries"]
+    additions, removals, warnings = [], [], []
     for action in actions or []:
         if not isinstance(action, dict):
             continue
-        card = action.get("card") if isinstance(action.get("card"), dict) else {}
-        count = max(0, int(action.get("count") or 0))
-        card_id = action.get("card_id") or card.get("card_id") or card.get("id")
-        name = action.get("card_name") or action.get("name") or card.get("name")
-        card_type = str(card.get("card_type") or action.get("card_type") or "")
-        if action.get("type") in ("remove_card", "remove"):
-            # 同 build_deck_diff 一致：移除數量唔可以超過牌組實際擁有嘅數量。
-            available = max(0, int(projected.get(key_for(card_id, name), {}).get("count") or 0))
-            bump(card_id, name, -min(count, available), card_type)
-        elif action.get("type") in ("add_card", "add"):
-            bump(card_id, name, count, card_type)
-
-    total = sum(max(0, int(entry.get("count") or 0)) for entry in projected.values())
-    violations: list[dict[str, Any]] = []
-    over_four: list[dict[str, Any]] = []
-    for entry in projected.values():
-        count = max(0, int(entry.get("count") or 0))
-        if count <= 0:
+        count = contract.parse_qty(action.get("count"))
+        if not count:
             continue
-        name = str(entry.get("name") or "")
-        if count > 4 and not _is_basic_energy_name(name):
-            item = {"name": name, "card_id": entry.get("card_id"), "count": count}
-            over_four.append(item)
-            violations.append({"type": "max_copies", **item})
+        card = dict(action["card"]) if isinstance(action.get("card"), dict) else {}
+        pid = str(action.get("card_id") or contract.printing_id_of(card))
+        name = str(action.get("card_name") or action.get("name") or card.get("name") or "").strip()
+        if action.get("type") in ("remove_card", "remove"):
+            available = 0
+            for line in lines:
+                current = line["card"]
+                if pid:
+                    if pid not in (line["printingId"], str(current.get("card_id") or "")):
+                        continue
+                elif not name or name != (current.get("name") or current.get("card_name")):
+                    continue
+                before = line["qty"]
+                line["qty"] -= min(before, max(0, count - available))
+                available += before
+            if available < count:
+                warnings.append(f"{name} only has {available} copy/copies in the current deck.")
+            removals.append({"card_name": name, "count": count, "available": available})
+        elif action.get("type") in ("add_card", "add"):
+            if pid:
+                card["card_id"] = pid
+            card["name"] = name
+            card.setdefault("card_type", action.get("card_type"))
+            lines.append({"printingId": pid, "qty": count, "card": card})
+            additions.append({"card_name": name, "count": count, "card": action.get("card")})
+    projected = [{"card": line["card"], "qty": line["qty"]} for line in lines if line["qty"]]
+    total = sum(line["qty"] for line in projected)
+    if total > 60:
+        warnings.append(f"Projected deck has {total} cards, over the 60-card limit.")
+    diff = {"current_total": norm["total"], "projected_total": total, "additions": additions,
+            "removals": removals, "warnings": warnings}
+    return diff, projected, norm["errors"]
+
+
+def _plan_legality(deck: list[dict[str, Any]], actions: list[dict[str, Any]]) -> dict[str, Any]:
+    """AI drafts can be incomplete; do not mistake this for the publication gate."""
+    diff, projected, errors = _project_actions(deck, actions)
+    report = contract.validate_deck(projected, fmt="free", source_hint="lines")
+    total = report["total_cards"]
+    over_four = _over_four(report)
+    violations = [{"type": "max_copies", **item} for item in over_four]
+    for issue in errors + report["violations"]:
+        if issue["code"] not in ("max_copies", "deck_size", "no_basic_pokemon"):
+            violations.append({"type": issue["code"], **issue})
     if total > 60:
         violations.append({"type": "over_60", "projected_total": total})
     return {
         "ok": not violations,
         "violations": violations,
-        "current_total": len(deck or []),
+        "current_total": diff["current_total"],
         "projected_total": total,
         "total_ok": total == 60,
         "over_four": over_four,
@@ -1792,7 +1780,7 @@ def propose_deck_patch(
     絕對唔會再由 retrieved_context 亂咁砌 action（舊版 bug）。
     """
     intent = str(intent or "")
-    deck = deck if isinstance(deck, list) else []
+    deck = deck if isinstance(deck, (list, dict)) else []
     language = language if language in ("tw", "jp") else "tw"
     actions: list[dict[str, Any]] = []
     unresolved: list[dict[str, Any]] = []
@@ -1853,7 +1841,7 @@ def propose_deck_patch(
         if not card:
             unresolved.append({"card_name": energy_name, "role": "fill", "reason": reason})
         else:
-            current = len(deck) + sum(a.get("count", 0) for a in actions if a.get("type") == "add_card") - sum(a.get("count", 0) for a in actions if a.get("type") == "remove_card")
+            current = build_deck_diff(deck, actions)["projected_total"]
             count = max(0, 60 - current)
             actions.append({
                 "type": "add_card",
@@ -1902,36 +1890,7 @@ def _clean_card_name(value: str) -> str:
 
 
 def build_deck_diff(deck: list[dict[str, Any]], actions: list[dict[str, Any]]) -> dict[str, Any]:
-    current = Counter(str(card.get("name") or "").strip() for card in deck if card.get("name"))
-    projected = Counter(current)
-    additions = []
-    removals = []
-    warnings = []
-    for action in actions or []:
-        name = str(action.get("card_name") or action.get("name") or "").strip()
-        count = max(0, int(action.get("count") or 0))
-        if not name or count <= 0:
-            continue
-        if action.get("type") in ("remove_card", "remove"):
-            actual = min(projected.get(name, 0), count)
-            if actual < count:
-                warnings.append(f"{name} only has {projected.get(name, 0)} copy/copies in the current deck.")
-            projected[name] -= actual
-            removals.append({"card_name": name, "count": count, "available": current.get(name, 0)})
-        elif action.get("type") in ("add_card", "add"):
-            projected[name] += count
-            additions.append({"card_name": name, "count": count, "card": action.get("card")})
-    current_total = len(deck)
-    projected_total = current_total + sum(item["count"] for item in additions) - sum(min(item["count"], item.get("available", 0)) for item in removals)
-    if projected_total > 60:
-        warnings.append(f"Projected deck has {projected_total} cards, over the 60-card limit.")
-    return {
-        "current_total": current_total,
-        "projected_total": projected_total,
-        "additions": additions,
-        "removals": removals,
-        "warnings": warnings,
-    }
+    return _project_actions(deck, actions)[0]
 
 
 def search_card_roles(
