@@ -102,7 +102,7 @@ class BattleEngine:
             state.finish(state.opponent(p.player_id).player_id, 'DECK_OUT')
         else:
             p.draw(1)
-            state.event('START_TURN', player_id=p.player_id)
+            state.event('START_TURN', player_id=p.player_id, count=1)
 
     def _advance(self, state: MatchState) -> None:
         while state.effect_queue and not state.pending_prompt and state.phase != Phase.GAME_OVER:
@@ -217,7 +217,6 @@ class BattleEngine:
         elif kind == 'RESPOND_PROMPT':
             respond(result, self.catalog, player_id, command)
         else:
-            result.event(kind, player_id=player_id)
             self._apply_main(result, command)
         result.command_log.append({'player_id': player_id, 'command': deepcopy(command)})
         self._advance(result)
@@ -226,20 +225,38 @@ class BattleEngine:
     def _apply_main(self, state: MatchState, cmd: Command) -> None:
         p, kind = state.current, cmd['type']
         if kind == 'PASS_TURN':
+            state.event(kind, player_id=p.player_id)
             state.enqueue(rule('END_TURN'))
         elif kind == 'DECLARE_ATTACK':
+            state.event(kind, player_id=p.player_id,
+                        card_key=p.active.top.logical_card_key,
+                        printing_id=p.active.top.printing_id,
+                        target_id=p.active.instance_id,
+                        attack_index=cmd['attack_index'])
             attack(state, self.catalog, cmd['attack_index'])
         elif kind == 'RETREAT':
+            state.event(kind, player_id=p.player_id,
+                        card_key=p.active.top.logical_card_key,
+                        printing_id=p.active.top.printing_id,
+                        target_id=p.active.instance_id)
             p.retreated_this_turn = True
             state.enqueue(rule('ENERGY_DISCARD', count=retreat_cost(p, self.catalog), reason='retreat'),
                           rule('PROMOTE', player_id=p.player_id))
         elif kind == 'RETURN_DOLL':
+            state.event(kind, player_id=p.player_id,
+                        card_key=p.active.top.logical_card_key,
+                        printing_id=p.active.top.printing_id)
             p.deck.append(p.active.top)
             p.discard.extend(p.active.attached_energy + p.active.attached_tools)
             p.active = None
             state.enqueue(rule('PROMOTE', player_id=p.player_id))
         elif kind == 'USE_ABILITY':
             mon = p.pokemon(cmd['pokemon_id'])
+            state.event(kind, player_id=p.player_id,
+                        card_key=mon.top.logical_card_key,
+                        printing_id=mon.top.printing_id,
+                        target_id=mon.instance_id,
+                        ability_index=cmd['ability_index'])
             step = self.catalog.rules(mon.top.logical_card_key).abilities[cmd['ability_index']]
             mon.ability_used_this_turn = True
             if step.get('once'):
@@ -248,30 +265,67 @@ class BattleEngine:
                 p.powers_used.append(step['power'])
             state.enqueue(step)
         elif kind == 'USE_STADIUM':
+            state.event(kind, player_id=p.player_id,
+                        card_key=state.stadium.logical_card_key,
+                        printing_id=state.stadium.printing_id)
             state.turn_flags['stadium_used'] = True
             state.enqueue(self.catalog.rules(state.stadium.logical_card_key).trainer)
         else:
             card = take(p.hand, cmd['card_id'])
             if kind == 'PLAY_BASIC':
                 p.play_basic(card, state.turn_number)
+                state.event(kind, player_id=p.player_id,
+                            card_key=card.logical_card_key,
+                            printing_id=card.printing_id,
+                            target_id=card.instance_id, target_zone='bench')
             elif kind == 'EVOLVE':
-                evolve(state, self.catalog, p.pokemon(cmd['target_id']), card)
+                mon = p.pokemon(cmd['target_id'])
+                from_key = mon.top.logical_card_key
+                evolve(state, self.catalog, mon, card)
+                state.event(kind, player_id=p.player_id,
+                            card_key=card.logical_card_key,
+                            printing_id=card.printing_id,
+                            from_key=from_key,
+                            target_id=mon.instance_id,
+                            target_zone='active' if mon is p.active else 'bench')
             elif kind == 'ATTACH_ENERGY':
                 mon = p.pokemon(cmd['target_id'])
                 mon.attached_energy.append(card)
                 p.energy_attached_this_turn = True
+                state.event(kind, player_id=p.player_id,
+                            card_key=card.logical_card_key,
+                            printing_id=card.printing_id,
+                            target_key=mon.top.logical_card_key,
+                            target_id=mon.instance_id,
+                            target_zone='active' if mon is p.active else 'bench')
                 if mon is not p.active and energy_kind(card, self.catalog) == 'jet':
                     p.promote(mon.instance_id)
             elif kind == 'PLAY_TRAINER':
                 trainer_type = self.catalog.rules(card.logical_card_key).trainer_type
                 if trainer_type == 'Pokémon Tool':
-                    p.pokemon(cmd['target_id']).attached_tools.append(card)
+                    mon = p.pokemon(cmd['target_id'])
+                    mon.attached_tools.append(card)
+                    state.event(kind, player_id=p.player_id,
+                                card_key=card.logical_card_key,
+                                printing_id=card.printing_id,
+                                trainer_type=trainer_type,
+                                target_key=mon.top.logical_card_key,
+                                target_id=mon.instance_id,
+                                target_zone='active' if mon is p.active else 'bench')
                 elif trainer_type == 'Stadium':
                     discard_stadium(state)
                     state.stadium = card
                     p.stadium_played_this_turn = True
                     state.turn_flags.pop('stadium_used', None)
+                    state.event(kind, player_id=p.player_id,
+                                card_key=card.logical_card_key,
+                                printing_id=card.printing_id,
+                                trainer_type=trainer_type)
                 else:
+                    state.event(kind, player_id=p.player_id,
+                                card_key=card.logical_card_key,
+                                printing_id=card.printing_id,
+                                trainer_type=trainer_type)
                     if self.catalog.rules(card.logical_card_key).trainer.get('op') == 'PLAY_DOLL':
                         p.play_basic(card, state.turn_number)
                         return

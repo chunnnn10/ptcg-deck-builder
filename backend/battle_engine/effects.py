@@ -248,24 +248,42 @@ def run_effect(state: MatchState, catalog: CardCatalog, step: Json) -> None:
         count = step['count']
         if 'bonus_name' in step:
             count += 2 * sum(catalog.name(c.logical_card_key) == step['bonus_name'] for c in p.discard[:-1])
+        drawn = min(count, len(p.deck))
         p.draw(count)
+        if drawn:
+            state.event('DRAW', player_id=pid, count=drawn)
     elif op == 'DRAW_UNTIL':
-        p.draw(max(0, _draw_limit(state, step) - len(p.hand)))
+        needed = max(0, _draw_limit(state, step) - len(p.hand))
+        drawn = min(needed, len(p.deck))
+        p.draw(needed)
+        if drawn:
+            state.event('DRAW', player_id=pid, count=drawn)
     elif op == 'DISCARD_HAND_DRAW':
         p.discard.extend(p.hand)
         p.hand.clear()
+        drawn = min(step['count'], len(p.deck))
         p.draw(step['count'])
+        if drawn:
+            state.event('DRAW', player_id=pid, count=drawn)
     elif op == 'SHUFFLE_DRAW':
         p.deck.extend(p.hand)
         p.hand.clear()
         state.shuffle(p.deck)
-        p.draw(step.get('six_prizes', step['count']) if len(p.prizes) == 6 else step['count'])
+        target_draw = step.get('six_prizes', step['count']) if len(p.prizes) == 6 else step['count']
+        drawn = min(target_draw, len(p.deck))
+        p.draw(target_draw)
+        if drawn:
+            state.event('DRAW', player_id=pid, count=drawn)
     elif op == 'IONO_SHUFFLE_DRAW':
         for player, side in [(p, 'own'), (opp, 'other')]:
             state.shuffle(player.hand)
             player.deck.extend(player.hand)
             player.hand.clear()
-            player.draw(step.get(side, len(player.prizes)))
+            target_draw = step.get(side, len(player.prizes))
+            drawn = min(target_draw, len(player.deck))
+            player.draw(target_draw)
+            if drawn:
+                state.event('DRAW', player_id=player.player_id, count=drawn)
     elif op == 'SHUFFLE':
         state.shuffle(p.deck)
     elif op in ('SEARCH_DECK', 'RECOVER_DISCARD', 'ATTACH_ENERGY_FROM_DECK'):
@@ -304,7 +322,16 @@ def run_effect(state: MatchState, catalog: CardCatalog, step: Json) -> None:
         ask(state, Q.CHOOSE_CARDS, pid, '選擇2階進化寶可夢', cards, rule('CANDY_FINISH', target=mon.instance_id),
             zone='hand', filter='stage2')
     elif op == 'CANDY_FINISH':
-        evolve(state, catalog, p.pokemon(step['target']), take(p.hand, selected[0]))
+        mon = p.pokemon(step['target'])
+        from_key = mon.top.logical_card_key
+        card = take(p.hand, selected[0])
+        evolve(state, catalog, mon, card)
+        state.event('EVOLVE', player_id=pid,
+                    card_key=card.logical_card_key,
+                    printing_id=card.printing_id,
+                    from_key=from_key,
+                    target_id=mon.instance_id,
+                    target_zone='active' if mon is p.active else 'bench')
     elif op == 'ATTACH_SELECTED':
         _attach_selected(state, catalog, step)
     elif op == 'ATTACH_TO_TARGET':
@@ -317,7 +344,13 @@ def run_effect(state: MatchState, catalog: CardCatalog, step: Json) -> None:
         ask(state, kind, chooser, '選擇新的戰鬥寶可夢', ids(_switch_targets(owner, catalog, step)),
             rule('SWAP', owner=owner.player_id), side='own' if owner.player_id == chooser else 'opponent')
     elif op == 'SWAP':
-        state.players[step['owner']].promote(selected[0])
+        owner = state.players[step['owner']]
+        owner.promote(selected[0])
+        if owner.active:
+            state.event('PROMOTE', player_id=owner.player_id,
+                        card_key=owner.active.top.logical_card_key,
+                        printing_id=owner.active.top.printing_id,
+                        target_id=owner.active.instance_id, target_zone='active')
     elif op == 'ENERGY_DISCARD':
         energy_prompt(state, catalog, step['count'], step.get('reason', 'attack'))
     elif op == 'PAY_ENERGY':
@@ -327,9 +360,15 @@ def run_effect(state: MatchState, catalog: CardCatalog, step: Json) -> None:
             {**step, 'op': 'HEAL_TARGET'}, side='own')
     elif op in ('HEAL_TARGET', 'HEAL_SELF'):
         mon = p.pokemon(selected[0]) if selected else p.active
+        healed = min(mon.total_damage, step['amount'])
         mon.damage_counters = max(0, mon.damage_counters - step['amount'] // 10)
         if step.get('cure'):
             mon.special_conditions.clear()
+        if healed > 0:
+            state.event('HEAL', player_id=pid, amount=healed,
+                        target_key=mon.top.logical_card_key,
+                        target_id=mon.instance_id,
+                        target_zone='active' if mon is p.active else 'bench')
     elif op == 'DISCARD_STADIUM':
         if state.stadium:
             ask(state, Q.CHOOSE_OPTION, pid, '丟棄競技場嗎？', [{'id': 'yes', 'label': '是'}, {'id': 'no', 'label': '否'}],

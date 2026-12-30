@@ -1,9 +1,9 @@
 <!DOCTYPE html>
-<html lang="zh-Hant-HK">
+<html lang="zh-Hant-TW">
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>對戰沙盒 · Chun Deck Builder</title>
+    <title>對戰沙盒 · Battle Arena v2 · Chun Deck Builder</title>
     <link rel="icon" href="/favicon.ico">
     <script src="/js/vendor/tailwind-3.4.17.js" integrity="sha384-igm5BeiBt36UU4gqwWS7imYmelpTsZlQ45FZf+XBn9MuJbn4nQr7yx1yFydocC/K"></script>
     <script src="/js/tailwind-config.js"></script>
@@ -11,107 +11,261 @@
     <link rel="stylesheet" href="/css/battle.css">
     <script defer src="/js/battle_client.js"></script>
 </head>
-<body class="bg-gray-900 text-gray-100 font-sans">
-    <header class="topbar bg-gray-800 border-b border-gray-700">
-        <a href="/" class="brand text-yellow-400"><span class="ms" aria-hidden="true">layers</span>Chun Deck Builder</a>
-        <span class="crumb">對戰沙盒</span>
-        <a href="/" class="btn quiet"><span class="ms" aria-hidden="true">arrow_back</span>返回組牌器</a>
+<body class="battle-body text-gray-100 font-sans">
+    <header class="topbar">
+        <a href="/" class="brand">
+            <span class="ms" aria-hidden="true">layers</span>
+            <span>Chun Deck Builder</span>
+        </a>
+        <span class="crumb">對戰沙盒 <em class="v2-badge">Arena v2</em></span>
+        <div class="topbar-right">
+            <span id="auth-pill" class="auth-pill" hidden></span>
+            <a href="/" class="btn quiet">
+                <span class="ms" aria-hidden="true">arrow_back</span>返回組牌器
+            </a>
+        </div>
     </header>
+
     <noscript>請啟用 JavaScript 以使用對戰沙盒。</noscript>
-    <main>
+
+    <main class="arena-main">
         <div id="notice" role="alert" hidden></div>
+
+        <!-- ══════════ Lobby / Match Setup ══════════ -->
         <section id="lobby" aria-labelledby="lobby-title">
             <div class="row heading">
-                <h1 id="lobby-title"><span class="ms" aria-hidden="true">swords</span>對戰沙盒</h1>
-                <button class="btn quiet" id="load-replay"><span class="ms" aria-hidden="true">fact_check</span>匯入重播驗證</button>
+                <div class="heading-copy">
+                    <h1 id="lobby-title"><span class="ms" aria-hidden="true">swords</span>對戰沙盒 · Battle Arena</h1>
+                    <p class="subtitle">完整繁中卡圖牌桌、即時傷害預估、組牌器一鍵開戰與雲端牌組直連</p>
+                </div>
+                <button type="button" class="btn quiet" id="load-replay">
+                    <span class="ms" aria-hidden="true">fact_check</span>匯入重播驗證
+                </button>
                 <input type="file" id="replay-file" accept=".json,application/json" hidden>
             </div>
+
+            <div id="bridge-banner" class="bridge-banner" role="status" hidden></div>
+
             <fieldset class="modes">
                 <legend class="sr-only">對戰模式</legend>
-                <label><input type="radio" name="mode" value="pve" checked>
-                    <span class="ms" aria-hidden="true">smart_toy</span><span>對戰 AI<small>（PvE）</small></span></label>
-                <label><input type="radio" name="mode" value="hotseat">
-                    <span class="ms" aria-hidden="true">group</span><span>雙人熱座<small>（Hotseat）</small></span></label>
-                <label><input type="radio" name="mode" value="bot_vs_bot">
-                    <span class="ms" aria-hidden="true">visibility</span><span>AI 觀戰<small>（Bot vs Bot）</small></span></label>
+                <label class="mode-card">
+                    <input type="radio" name="mode" value="pve" checked>
+                    <span class="mode-icon"><span class="ms" aria-hidden="true">smart_toy</span></span>
+                    <span class="mode-text">
+                        <strong>單人 PvE（對戰 AI）</strong>
+                        <small>實戰對決規則 AI，支援分步調速演出</small>
+                    </span>
+                </label>
+                <label class="mode-card">
+                    <input type="radio" name="mode" value="hotseat">
+                    <span class="mode-icon"><span class="ms" aria-hidden="true">group</span></span>
+                    <span class="mode-text">
+                        <strong>本地雙人自測（Hotseat）</strong>
+                        <small>自由切換 P1 / P2 視角，雙邊操作測試</small>
+                    </span>
+                </label>
+                <label class="mode-card">
+                    <input type="radio" name="mode" value="bot_vs_bot">
+                    <span class="mode-icon"><span class="ms" aria-hidden="true">visibility</span></span>
+                    <span class="mode-text">
+                        <strong>AI 觀戰演示</strong>
+                        <small>單步或自動播放觀看雙方 AI 展開對戰</small>
+                    </span>
+                </label>
+                <label class="mode-card">
+                    <input type="radio" name="mode" value="solo_practice">
+                    <span class="mode-icon"><span class="ms" aria-hidden="true">target</span></span>
+                    <span class="mode-text">
+                        <strong>起手與展開練習</strong>
+                        <small>單人測試起手與 combo，對手僅待命</small>
+                    </span>
+                </label>
             </fieldset>
 
             <div class="matchup">
-                <article class="deck-side" id="side1" data-deck="fire">
-                    <div class="sleeve" aria-hidden="true"></div>
-                    <div class="deck-info">
-                        <label for="deck1"><b>P1</b><span id="role1">玩家 1</span></label>
-                        <div class="deck-select"><select id="deck1" disabled><option>載入牌組…</option></select><span class="ms" aria-hidden="true">expand_more</span></div>
-                        <button class="deck-list" id="list1" disabled><span class="ms" aria-hidden="true">style</span>查看牌表</button>
+                <article class="seat-card" id="side1" data-seat="1">
+                    <div class="seat-head">
+                        <span class="seat-badge p1">P1</span>
+                        <span id="role1" class="seat-role">玩家 1</span>
+                        <span id="seat-summary-1" class="seat-summary"></span>
                     </div>
+                    <div class="source-tabs" role="tablist" aria-label="P1 牌組來源" id="source-tabs-1">
+                        <button type="button" class="source-tab" role="tab" data-seat="1" data-source="builder">
+                            <span class="ms" aria-hidden="true">local_fire_department</span>組牌器帶入
+                        </button>
+                        <button type="button" class="source-tab" role="tab" data-seat="1" data-source="workspace">
+                            <span class="ms" aria-hidden="true">cloud_done</span>雲端牌組
+                        </button>
+                        <button type="button" class="source-tab" role="tab" data-seat="1" data-source="demo">
+                            <span class="ms" aria-hidden="true">bolt</span>示範牌組
+                        </button>
+                        <button type="button" class="source-tab" role="tab" data-seat="1" data-source="custom">
+                            <span class="ms" aria-hidden="true">content_paste</span>JSON / 文字
+                        </button>
+                    </div>
+                    <div class="seat-body" id="seat-body-1"></div>
                 </article>
+
                 <span class="versus" aria-hidden="true">VS</span>
-                <article class="deck-side" id="side2" data-deck="water">
-                    <div class="sleeve" aria-hidden="true"></div>
-                    <div class="deck-info">
-                        <label for="deck2"><b>P2</b><span id="role2">電腦 2</span></label>
-                        <div class="deck-select"><select id="deck2" disabled><option>載入牌組…</option></select><span class="ms" aria-hidden="true">expand_more</span></div>
-                        <button class="deck-list" id="list2" disabled><span class="ms" aria-hidden="true">style</span>查看牌表</button>
+
+                <article class="seat-card" id="side2" data-seat="2">
+                    <div class="seat-head">
+                        <span class="seat-badge p2">P2</span>
+                        <span id="role2" class="seat-role">電腦 2</span>
+                        <span id="seat-summary-2" class="seat-summary"></span>
                     </div>
+                    <div class="source-tabs" role="tablist" aria-label="P2 牌組來源" id="source-tabs-2">
+                        <button type="button" class="source-tab" role="tab" data-seat="2" data-source="builder">
+                            <span class="ms" aria-hidden="true">local_fire_department</span>組牌器帶入
+                        </button>
+                        <button type="button" class="source-tab" role="tab" data-seat="2" data-source="workspace">
+                            <span class="ms" aria-hidden="true">cloud_done</span>雲端牌組
+                        </button>
+                        <button type="button" class="source-tab" role="tab" data-seat="2" data-source="demo">
+                            <span class="ms" aria-hidden="true">bolt</span>示範牌組
+                        </button>
+                        <button type="button" class="source-tab" role="tab" data-seat="2" data-source="custom">
+                            <span class="ms" aria-hidden="true">content_paste</span>JSON / 文字
+                        </button>
+                    </div>
+                    <div class="seat-body" id="seat-body-2"></div>
                 </article>
             </div>
 
-            <details id="imports" class="panel">
-                <summary><span class="ms" aria-hidden="true">upload_file</span>匯入自訂牌組
-                    <small>貼上牌組文字或 JSON ／ 載入組牌器牌組</small><span class="ms" aria-hidden="true">expand_more</span>
-                </summary>
-                <div class="import-grid" id="import-fields"></div>
-                <p class="hint">每副牌組必須有 60 張卡，包括至少 1 隻基礎寶可夢。只支援目前卡池內的卡牌。選回示範牌組即可取消匯入。</p>
-            </details>
-            <div class="row settings">
-                <label>先攻<select id="first-player"><option value="P1">P1</option><option value="P2">P2</option></select></label>
-                <label>隨機種子<input id="seed" type="number" step="1" placeholder="選填"></label>
-                <button class="btn quiet" id="resume" hidden>返回牌桌</button>
-                <button class="btn primary" id="start" disabled><span class="ms ms-fill" aria-hidden="true">play_arrow</span>開始新對局</button>
+            <div class="row settings lobby-footer panel">
+                <label class="setting-field">
+                    <span>先攻</span>
+                    <select id="first-player">
+                        <option value="P1">P1 先攻</option>
+                        <option value="P2">P2 先攻</option>
+                    </select>
+                </label>
+                <label class="setting-field">
+                    <span>AI 演出速度</span>
+                    <select id="lobby-speed">
+                        <option value="normal" selected>正常節奏</option>
+                        <option value="fast">快速節奏</option>
+                        <option value="instant">立即完成</option>
+                    </select>
+                </label>
+                <label class="setting-field">
+                    <span>隨機種子</span>
+                    <input id="seed" type="number" step="1" placeholder="留空自動隨機">
+                </label>
+                <div class="lobby-cta">
+                    <button type="button" class="btn quiet" id="resume" hidden>
+                        <span class="ms" aria-hidden="true">table_restaurant</span>返回牌桌
+                    </button>
+                    <button type="button" class="btn primary cta-start" id="start" disabled>
+                        <span class="ms ms-fill" aria-hidden="true">play_arrow</span>開始對戰
+                    </button>
+                </div>
             </div>
+
             <p class="catalog"><span class="ms" aria-hidden="true">database</span><span id="catalog">正在載入離線卡池…</span></p>
             <p id="file-result" class="verification" role="status"></p>
         </section>
 
+        <!-- ══════════ Battle Tabletop ══════════ -->
         <section id="table" aria-label="對戰牌桌" hidden>
             <div class="row toolbar">
-                <button id="settings" class="btn quiet"><span class="ms" aria-hidden="true">tune</span>對局設定</button>
-                <h1 id="table-mode"></h1>
-                <div id="viewers" class="row" aria-label="切換視角" hidden>
-                    <button class="btn" data-viewer="P1">切換 P1</button>
-                    <button class="btn" data-viewer="P2">切換 P2</button>
-                    <button class="btn" data-viewer="spectator">觀戰視角</button>
+                <button type="button" id="settings" class="btn quiet">
+                    <span class="ms" aria-hidden="true">tune</span>對局大廳
+                </button>
+                <div class="toolbar-title">
+                    <h1 id="table-mode"></h1>
+                    <span id="toolbar-turn" class="turn-pill"></span>
                 </div>
+
+                <div id="viewers" class="row segmented" aria-label="切換視角" hidden>
+                    <button type="button" class="btn" data-viewer="P1">P1 視角</button>
+                    <button type="button" class="btn" data-viewer="P2">P2 視角</button>
+                    <button type="button" class="btn" data-viewer="spectator">觀戰</button>
+                </div>
+
                 <div id="playback" class="row" hidden>
-                    <button id="step" class="btn"><span class="ms" aria-hidden="true">skip_next</span>單步執行</button>
-                    <button id="play" class="btn primary">自動播放</button>
+                    <button type="button" id="step" class="btn"><span class="ms" aria-hidden="true">skip_next</span>單步</button>
+                    <button type="button" id="play" class="btn primary"><span class="ms" aria-hidden="true">play_arrow</span>自動播放</button>
                 </div>
-                <button class="btn quiet" id="refresh" title="重新整理牌桌" aria-label="重新整理牌桌"><span class="ms" aria-hidden="true">refresh</span></button>
+
+                <div id="speed-control" class="row segmented" aria-label="AI 演出速度" hidden>
+                    <span class="speed-label"><span class="ms" aria-hidden="true">speed</span>AI</span>
+                    <button type="button" class="btn speed-btn" data-speed="normal">正常</button>
+                    <button type="button" class="btn speed-btn" data-speed="fast">快速</button>
+                    <button type="button" class="btn speed-btn" data-speed="instant">立即</button>
+                </div>
+
+                <button type="button" id="redeal-btn" class="btn" hidden title="以新隨機種子重新測試起手">
+                    <span class="ms" aria-hidden="true">casino</span>重抽起手
+                </button>
+
+                <button type="button" id="mobile-inspector-btn" class="btn quiet mobile-only" aria-label="開啟卡牌詳情與紀錄">
+                    <span class="ms" aria-hidden="true">style</span>詳情 / 紀錄
+                </button>
+
+                <button type="button" class="btn quiet" id="refresh" title="重新整理牌桌" aria-label="重新整理牌桌">
+                    <span class="ms" aria-hidden="true">refresh</span>
+                </button>
             </div>
-            <div id="result" role="status" hidden></div>
-            <div class="game-grid">
-                <div class="board panel">
-                    <section id="opponent" class="field" aria-label="上方場區"></section>
-                    <section class="row middle" aria-label="回合資訊">
-                        <strong id="turn"></strong><span id="phase" class="tag"></span>
-                        <div id="stadium"></div>
-                        <span id="status" role="status"></span>
-                    </section>
-                    <section id="player" class="field" aria-label="下方場區"></section>
-                    <section id="hand" aria-label="手牌"></section>
+
+            <div id="result" class="result-banner" role="status" hidden></div>
+
+            <div class="arena-grid">
+                <div class="playmat-column">
+                    <div class="playmat-stage">
+                        <div id="turn-banner" class="turn-banner" aria-live="polite" hidden></div>
+                        <div id="ai-bubble" class="ai-bubble" role="status" hidden></div>
+
+                        <div class="playmat">
+                            <section id="opponent" class="field opponent-field" aria-label="對手場區"></section>
+
+                            <section class="center-lane" aria-label="中場與回合資訊">
+                                <div id="stadium" class="stadium-zone"></div>
+                                <div class="center-hud">
+                                    <strong id="turn"></strong>
+                                    <span id="phase" class="tag"></span>
+                                </div>
+                                <div class="center-status">
+                                    <span id="status" role="status"></span>
+                                </div>
+                            </section>
+
+                            <section id="player" class="field player-field" aria-label="我方場區"></section>
+                        </div>
+                    </div>
+
+                    <div id="target-banner" class="target-banner" role="status" hidden></div>
+                    <section id="action-dock" class="action-dock" aria-label="快捷行動列"></section>
+                    <section id="hand" class="hand-tray-wrap" aria-label="手牌"></section>
                 </div>
-                <aside>
-                    <section class="panel action-panel">
-                        <h2><span class="ms" aria-hidden="true">bolt</span>可用行動</h2>
-                        <div id="actions"></div>
-                    </section>
-                    <section class="panel log-panel">
-                        <h2><span class="ms" aria-hidden="true">history</span>對戰記錄</h2>
-                        <ol id="log" aria-label="對戰記錄"></ol>
-                    </section>
-                    <section class="replay panel" aria-label="重播工具">
-                        <button class="btn" id="export"><span class="ms" aria-hidden="true">download</span>匯出 Replay JSON</button>
-                        <button class="btn" id="verify"><span class="ms" aria-hidden="true">fact_check</span>驗證決定性重播</button>
+
+                <aside id="side-dock" class="side-dock panel" aria-label="卡牌詳情與對戰紀錄">
+                    <div class="side-tabs">
+                        <button type="button" id="tab-inspector" class="side-tab active" aria-selected="true">
+                            <span class="ms" aria-hidden="true">search</span>卡牌詳情
+                        </button>
+                        <button type="button" id="tab-log" class="side-tab" aria-selected="false">
+                            <span class="ms" aria-hidden="true">history</span>對戰紀錄
+                            <span id="log-count" class="count-pill">0</span>
+                        </button>
+                        <button type="button" id="close-drawer" class="btn quiet mobile-only" aria-label="關閉面板">
+                            <span class="ms" aria-hidden="true">close</span>
+                        </button>
+                    </div>
+
+                    <div id="inspector-pane" class="side-pane">
+                        <div id="inspector-content" class="inspector-content"></div>
+                    </div>
+
+                    <div id="log-pane" class="side-pane" hidden>
+                        <ol id="log" class="rich-log" aria-label="對戰記錄"></ol>
+                    </div>
+
+                    <section class="replay-bar" aria-label="重播工具">
+                        <div class="row replay-buttons">
+                            <button type="button" class="btn" id="export"><span class="ms" aria-hidden="true">download</span>匯出 Replay</button>
+                            <button type="button" class="btn" id="verify"><span class="ms" aria-hidden="true">fact_check</span>驗證重播</button>
+                        </div>
                         <p id="replay-hint" class="hint"></p>
                         <p id="verification" class="verification" role="status"></p>
                     </section>
@@ -120,26 +274,22 @@
         </section>
     </main>
 
-    <template id="import-template">
-        <div>
-            <label><strong></strong><textarea rows="4" spellcheck="false" placeholder="例：小火龍 4張&#10;基本火能量 56張"></textarea></label>
-            <div class="row">
-                <input type="text" placeholder="分享碼或組牌器分享連結" aria-label="組牌器分享碼或連結">
-                <button class="btn">載入組牌器牌組</button>
-            </div>
-        </div>
-    </template>
+    <div id="drawer-backdrop" class="drawer-backdrop" hidden></div>
+
     <dialog id="modal" aria-labelledby="modal-title">
         <div class="row modal-head">
             <h2 id="modal-title"></h2>
-            <button id="close" class="btn quiet" aria-label="關閉並查看牌桌"><span class="ms" aria-hidden="true">close</span></button>
+            <button type="button" id="close" class="btn quiet" aria-label="關閉並查看牌桌">
+                <span class="ms" aria-hidden="true">close</span>
+            </button>
         </div>
         <div id="modal-body"></div>
+        <div id="modal-preview" class="modal-preview" hidden></div>
         <p id="modal-error" role="alert" hidden></p>
         <div id="modal-actions" class="row"></div>
     </dialog>
 
-    <!-- Original elemental motifs for the two demo deck sleeves. -->
+    <!-- Local self-contained SVG symbols: zero external dependencies -->
     <svg xmlns="http://www.w3.org/2000/svg" width="0" height="0" aria-hidden="true" class="absolute">
         <symbol id="fire" viewBox="0 0 120 150">
             <path fill="#ff6734" d="M56 3Q105 29 92 69Q103 65 105 53Q137 124 66 143Q5 142 6 87Q7 67 22 49Q19 70 35 73C22 45 64 34 56 3Z"/>
@@ -153,6 +303,53 @@
             <path fill="#baf7ff" d="M13 95Q37 68 64 87T111 78Q119 141 56 144Q16 141 13 95Z"/>
             <path fill="#1564dd" d="M8 106Q27 85 60 101T119 85Q111 147 54 144Q18 138 8 106Z"/>
             <path fill="#f2fcff" d="M0 114Q23 97 55 111Q91 127 111 105C87 150 24 97 0 114ZM6 56Q2 36 11 31Q25 47 6 56ZM96 49L110 22L113 42Z"/>
+        </symbol>
+        <symbol id="card-back-motif" viewBox="0 0 126 176">
+            <defs>
+                <radialGradient id="cb-bg" cx="50%" cy="50%" r="65%">
+                    <stop offset="0%" stop-color="#1e4d92"/>
+                    <stop offset="55%" stop-color="#102754"/>
+                    <stop offset="100%" stop-color="#08132b"/>
+                </radialGradient>
+                <linearGradient id="cb-rim" x1="0" y1="0" x2="1" y2="1">
+                    <stop offset="0%" stop-color="#7cd4ff"/>
+                    <stop offset="50%" stop-color="#2c6ad8"/>
+                    <stop offset="100%" stop-color="#fbc53b"/>
+                </linearGradient>
+            </defs>
+            <rect x="2" y="2" width="122" height="172" rx="10" fill="url(#cb-bg)" stroke="url(#cb-rim)" stroke-width="3.5"/>
+            <rect x="9" y="9" width="108" height="158" rx="6" fill="none" stroke="#60a5fa" stroke-opacity="0.35" stroke-width="1.5"/>
+            <ellipse cx="63" cy="88" rx="44" ry="58" fill="none" stroke="#38bdf8" stroke-opacity="0.28" stroke-width="2" transform="rotate(-18 63 88)"/>
+            <ellipse cx="63" cy="88" rx="44" ry="58" fill="none" stroke="#fbbf24" stroke-opacity="0.22" stroke-width="1.5" transform="rotate(18 63 88)"/>
+            <circle cx="63" cy="88" r="29" fill="#0d1b38" stroke="#93c5fd" stroke-width="2.5"/>
+            <path d="M34 88 A29 29 0 0 1 92 88 Z" fill="#dc2626" fill-opacity="0.9"/>
+            <path d="M34 88 A29 29 0 0 0 92 88 Z" fill="#e2e8f0" fill-opacity="0.92"/>
+            <line x1="34" y1="88" x2="92" y2="88" stroke="#0f172a" stroke-width="4.5"/>
+            <circle cx="63" cy="88" r="9.5" fill="#0f172a" stroke="#e2e8f0" stroke-width="2.5"/>
+            <circle cx="63" cy="88" r="4.5" fill="#fef08a"/>
+        </symbol>
+        <symbol id="crest-pokemon" viewBox="0 0 80 80">
+            <circle cx="40" cy="40" r="32" fill="none" stroke="currentColor" stroke-opacity="0.35" stroke-width="2"/>
+            <circle cx="40" cy="40" r="22" fill="none" stroke="currentColor" stroke-width="3.5"/>
+            <path d="M18 40 A22 22 0 0 1 62 40 Z" fill="currentColor" fill-opacity="0.28"/>
+            <line x1="18" y1="40" x2="62" y2="40" stroke="currentColor" stroke-width="3.5"/>
+            <circle cx="40" cy="40" r="7" fill="#0b131e" stroke="currentColor" stroke-width="3"/>
+            <circle cx="40" cy="40" r="2.8" fill="currentColor"/>
+        </symbol>
+        <symbol id="crest-trainer" viewBox="0 0 80 80">
+            <polygon points="40,10 66,25 66,55 40,70 14,55 14,25" fill="currentColor" fill-opacity="0.18" stroke="currentColor" stroke-width="3"/>
+            <polygon points="40,21 56,31 56,49 40,59 24,49 24,31" fill="none" stroke="currentColor" stroke-opacity="0.6" stroke-width="2"/>
+            <circle cx="40" cy="40" r="8" fill="currentColor" fill-opacity="0.85"/>
+        </symbol>
+        <symbol id="crest-stadium" viewBox="0 0 80 80">
+            <ellipse cx="40" cy="48" rx="28" ry="15" fill="currentColor" fill-opacity="0.2" stroke="currentColor" stroke-width="3"/>
+            <path d="M16 44 L24 22 L40 28 L56 22 L64 44" fill="none" stroke="currentColor" stroke-width="3" stroke-linejoin="round"/>
+            <circle cx="40" cy="48" r="6" fill="currentColor"/>
+        </symbol>
+        <symbol id="crest-tool" viewBox="0 0 80 80">
+            <rect x="18" y="18" width="44" height="44" rx="12" fill="currentColor" fill-opacity="0.18" stroke="currentColor" stroke-width="3" transform="rotate(45 40 40)"/>
+            <circle cx="40" cy="40" r="10" fill="none" stroke="currentColor" stroke-width="3"/>
+            <circle cx="40" cy="40" r="4" fill="currentColor"/>
         </symbol>
     </svg>
 </body>

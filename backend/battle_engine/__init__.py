@@ -15,7 +15,8 @@ send only type, prompt_id and selection. Authenticate the player separately and
 serialize writes per match. Never expose serialize_state or ReplayLog to clients.
 """
 from .bot import choose_bot_command
-from .catalog import CardCatalog, normalize_energy_type
+from .catalog import CardCatalog, normalize_energy_type, resolve_image_urls
+from .combat import estimate_attack_damage
 from .deck_adapter import (DEMO_DECK_NAMES, DeckValidationError, adapt_deck_builder_payload,
                            build_demo_decks, validate_deck)
 from .energy import (EnergyUnit, can_pay_energy_cost, can_pay_retreat_cost, compute_energy_damage_modifier,
@@ -29,6 +30,7 @@ from .state import project_view
 
 __all__ = [
     'BattleEngine', 'Command', 'RuleError', 'CardCatalog', 'CardRuleFacts', 'AttackFacts', 'normalize_energy_type',
+    'resolve_image_urls', 'estimate_attack_damage',
     'DeckEntry', 'DeckValidationError', 'validate_deck', 'adapt_deck_builder_payload', 'build_demo_decks',
     'DEMO_DECK_NAMES', 'CardInstance', 'PokemonInPlay', 'PlayerState', 'MatchState', 'Phase', 'Prompt',
     'PromptType', 'project_view', 'choose_bot_command', 'EnergyUnit', 'extract_energy_units',
