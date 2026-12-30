@@ -1,7 +1,8 @@
 import threading
 import queue
-import time
-import requests
+import tempfile
+from datetime import datetime, timezone
+from services import update_http, update_jobs as jobs
 import os
 import json
 import re
@@ -112,7 +113,7 @@ def _safe_get(url, headers=None, timeout=10, stream=False):
     ok, err = validate_fetch_url(url)
     if not ok:
         raise ValueError('不安全的 URL：%s' % err)
-    resp = requests.get(url, headers=headers, timeout=timeout, stream=stream)
+    resp = update_http.request(url, headers=headers, timeout=timeout, stream=stream, max_bytes=MAX_RESPONSE_BYTES)
     cl = resp.headers.get('Content-Length')
     if cl and cl.isdigit() and int(cl) > MAX_RESPONSE_BYTES:
         resp.close()
@@ -141,97 +142,18 @@ def load_local_meta():
     return {'total_cards': 0, 'last_update': 'N/A'}
 
 def save_local_meta(count):
-    try:
-        with open(config.META_FILE_PATH, 'w', encoding='utf-8') as f:
-            json.dump({
-                'total_cards': count, 
-                'last_update': time.strftime('%Y-%m-%d %H:%M:%S')
-            }, f)
-    except Exception as e:
-        print(f"Save meta error: {e}")
-
-def ensure_schema_updates():
-    """
-    確保資料庫包含所有最新欄位與表格
-    對應新的需求：儲存 expansion_sets 以及 card table 的額外資訊
-    """
-    conn = database.get_db_connection()
-    if not conn: return
-    cursor = conn.cursor()
-    
-    # 1. 建立擴充包列表 Table (含 series / sort_order 欄位)
-    cursor.execute("""
-    CREATE TABLE IF NOT EXISTS expansion_sets (
-        set_code TEXT PRIMARY KEY,
-        set_name TEXT,
-        series TEXT DEFAULT '',
-        sort_order INTEGER DEFAULT 999999,
-        last_updated TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-    )
-    """)
-    # 補齊舊表的 series / sort_order 欄位
-    # 注意：必須立刻 commit，否則之後 new_columns 迴圈的 rollback 會連這裡一齊回滾，
-    # 導致 sort_order 明明 ALTER 過但實際上冇建立。
-    try:
-        cursor.execute("ALTER TABLE expansion_sets ADD COLUMN IF NOT EXISTS series TEXT DEFAULT ''")
-    except Exception:
-        conn.rollback()
-    try:
-        cursor.execute("ALTER TABLE expansion_sets ADD COLUMN IF NOT EXISTS sort_order INTEGER DEFAULT 999999")
-    except Exception:
-        conn.rollback()
-    try:
-        conn.commit()
-    except Exception:
-        pass
-
-    # 1b. 自愈：清走重複 set_code、確保有唯一索引（否則 ON CONFLICT (set_code) 會失效）
-    try:
-        database._ensure_expansion_table_ready(cursor, 'expansion_sets')
-        conn.commit()
-    except Exception:
+    # This file is only the selector's display cache, never a scheduler cursor.
+    path = config.META_FILE_PATH
+    with tempfile.NamedTemporaryFile(mode='w', dir=os.path.dirname(path), delete=False,
+                                     encoding='utf-8') as temp:
         try:
-            conn.rollback()
-        except Exception:
-            pass
+            json.dump({'total_cards': count, 'last_update': datetime.now(timezone.utc).isoformat()}, temp)
+            temp.close()
+            os.replace(temp.name, path)
+        except BaseException:
+            os.unlink(temp.name)
+            raise
 
-    # 2. 檢查 cards 表的新欄位
-    # 注意：regulation_flags 用來儲存 'Standard', 'Expanded' 等標記
-    new_columns = [
-        ('japanese_name', 'TEXT'),
-        ('evolution_stage', 'TEXT'),
-        ('evolves_from', 'TEXT'),
-        ('set_code', 'TEXT'),      # 官方系列代碼 (如 M3)
-        ('set_name', 'TEXT'),      # 官方系列名稱 (如 擴充包「虛無歸零」)
-        ('set_number', 'TEXT'),
-        ('jp_id', 'TEXT'),
-        ('regulation_flags', 'TEXT'),  # Standard / Expanded
-        ('regulation_mark', 'TEXT'),   # 賽季字母 (F/G/H/I/J)
-        ('description', 'TEXT'),        # 訓練家卡效果文字
-    ]
-    
-    for col_name, col_type in new_columns:
-        try:
-            cursor.execute(f"ALTER TABLE cards ADD COLUMN {col_name} {col_type}")
-        except:
-            conn.rollback()  # 修復：交易中斷後必須 rollback，否則後續 SQL 全部報錯
-            pass
-
-    # 3. regulation_settings 表
-    cursor.execute("""
-    CREATE TABLE IF NOT EXISTS regulation_settings (
-        mark VARCHAR PRIMARY KEY,
-        is_standard BOOLEAN DEFAULT FALSE
-    )
-    """)
-    cursor.execute("""
-    INSERT INTO regulation_settings (mark, is_standard)
-    VALUES ('F', TRUE), ('G', TRUE), ('H', TRUE), ('I', TRUE), ('J', TRUE)
-    ON CONFLICT (mark) DO NOTHING
-    """)
-
-    conn.commit()
-    conn.close()
 
 def extract_type_from_img(img_tag):
     """從 <img> 標籤的 src 檔名提取能量屬性。防禦: 若非 Tag 物件則返回 None。"""
@@ -264,7 +186,7 @@ def download_image(url, filename):
         if os.path.exists(file_path) and os.path.getsize(file_path) > 1000:
             return filename
 
-        response = requests.get(url, headers=config.HEADERS, stream=True, timeout=15)
+        response = update_http.request(url, headers=config.HEADERS, stream=True, timeout=15)
         if response.status_code == 200:
             file_path = os.path.join(config.IMAGE_FOLDER, filename)
             with open(file_path, 'wb') as f:
@@ -335,7 +257,7 @@ def _parse_expansion_modal(soup):
     return expansions
 
 
-def fetch_expansion_meta():
+def fetch_expansion_meta(*, live_only=False):
     """
     從 HK 官網動態抓取 #productSelectorModal 中的完整擴充包列表。
     若即時抓取失敗，fallback 到參考 HTML 檔案。
@@ -347,7 +269,7 @@ def fetch_expansion_meta():
     # 1) 嘗試即時抓取 HK 站
     url = "https://asia.pokemon-card.com/hk/card-search/list/"
     try:
-        response = requests.get(url, headers=config.HEADERS, timeout=15)
+        response = update_http.request(url, headers=config.HEADERS, timeout=6, attempts=1, budget=8)
         if response.status_code == 200:
             soup = BeautifulSoup(response.text, 'html.parser')
             log_update("成功連線至 HK 官網")
@@ -360,7 +282,7 @@ def fetch_expansion_meta():
     expansion_list = _parse_expansion_modal(soup) if soup else []
 
     # 3) Fallback：若即時抓取結果為空，使用參考 HTML
-    if not expansion_list:
+    if not expansion_list and not live_only:
         log_update("即時抓取擴充包列表為空，嘗試讀取參考 HTML...")
         try:
             if os.path.exists(_REFERENCE_HTML_PATH):
@@ -378,7 +300,7 @@ def fetch_expansion_meta():
         log_update("HK modal 解析失敗，嘗試 TW 站舊方法...")
         try:
             tw_url = "https://asia.pokemon-card.com/tw/card-search/list/"
-            resp = requests.get(tw_url, headers=config.HEADERS, timeout=15)
+            resp = update_http.request(tw_url, headers=config.HEADERS, timeout=6, attempts=1, budget=8)
             if resp.status_code == 200:
                 tw_soup = BeautifulSoup(resp.text, 'html.parser')
                 for inp in tw_soup.find_all('input', class_='expansionCode'):
@@ -400,37 +322,17 @@ def fetch_expansion_meta():
     if not conn:
         return {}
 
-    # 自愈：確保表有 sort_order、set_code 唯一約束，並清走重複行。
-    # 生產舊庫可能缺欄位或有重複，會令以下所有 UPSERT 靜默失敗。
     try:
         cursor = conn.cursor()
-        database._ensure_expansion_table_ready(cursor, 'expansion_sets')
-        conn.commit()
-    except Exception as e:
-        log_update(f"整理 expansion_sets 表時出錯（繼續嘗試寫入）: {e}")
-        try:
-            conn.rollback()
-        except Exception:
-            pass
-
-    cursor = conn.cursor()
-    expansion_map = {}
-    count = 0
-    for idx, exp in enumerate(expansion_list):
-        code = exp['code']
-        name = exp['name']
-        series = exp.get('series', '')
-        # sort_order：官網列表出現次序（0 = 最新），無提供時退回列舉次序
-        sort_order = exp.get('sort_order', idx)
-        expansion_map[code] = {'name': name, 'series': series}
-        try:
-            # 只在資料真正有變時才刷新 last_updated，避免每次同步把所有舊系列
-            # 一律標成「剛剛更新」，令 last_updated 失去「新系列」排序意義。
+        expansion_map = {}
+        for idx, exp in sorted(enumerate(expansion_list), key=lambda pair: pair[1]['code']):
+            code, name, series = exp['code'], exp['name'], exp.get('series', '')
+            sort_order = exp.get('sort_order', idx)
             cursor.execute(
-                """INSERT INTO expansion_sets (set_code, set_name, series, sort_order, last_updated)
-                   VALUES (%s, %s, %s, %s, CURRENT_TIMESTAMP)
+                """INSERT INTO expansion_sets (set_code, set_name, series, sort_order, last_updated, checked_at)
+                   VALUES (%s, %s, %s, %s, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
                    ON CONFLICT (set_code) DO UPDATE
-                   SET set_name = EXCLUDED.set_name,
+                   SET checked_at = CURRENT_TIMESTAMP, set_name = EXCLUDED.set_name,
                        series = EXCLUDED.series,
                        sort_order = EXCLUDED.sort_order,
                        last_updated = CASE
@@ -442,18 +344,15 @@ def fetch_expansion_meta():
                        END""",
                 (code, name, series, sort_order)
             )
-            count += 1
-        except Exception as e:
-            log_update(f"寫入擴充包 {code} 失敗: {e}")
-            try:
-                conn.rollback()
-            except Exception:
-                pass
-
-    conn.commit()
-    conn.close()
-    log_update(f"已同步 {count} 個擴充包資訊 (含系列分組)")
-    return expansion_map
+            expansion_map[code] = {'name': name, 'series': series}
+        conn.commit()
+        log_update(f"已同步 {len(expansion_map)} 個擴充包資訊 (含系列分組)")
+        return {exp['code']: expansion_map[exp['code']] for exp in expansion_list}
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
 
 # HK/TW rarity[] values. Only use filters explicitly selected for this card;
 # the first option of an unfiltered search page says nothing about rarity.
@@ -504,7 +403,7 @@ def parse_detail_page(card_id):
     """
     url = f"https://asia.pokemon-card.com/tw/card-search/detail/{card_id}/"
     try:
-        response = requests.get(url, headers=config.HEADERS, timeout=15)
+        response = update_http.request(url, headers=config.HEADERS, timeout=15)
         if response.status_code != 200: return None
         soup = BeautifulSoup(response.text, 'html.parser')
 
@@ -947,7 +846,7 @@ def save_card_with_context(data, context):
 
     conn = database.get_db_connection()
     if not conn:
-        return
+        raise RuntimeError('TW database unavailable')
 
     try:
         cursor = conn.cursor()
@@ -1037,40 +936,46 @@ def save_card_with_context(data, context):
         # 喺多 worker 併發下仲會因「存在檢查」競態而穩定產生幽靈卡，
         # 污染搜尋、系列統計同 AI 對應。真實卡本身已有 evolves_from 文字欄位，
         # 前端進化鏈顯示靠佢就夠，毋須假卡。
-        pass
+        return 'updated' if existing_row else 'inserted'
     except Exception as e:
         conn.rollback()
         log_update(f"DB寫入失敗 {data['name']}: {e}")
+        raise
     finally:
         conn.close()
 
-def worker_robot(worker_id, q):
+
+def _consume(q, process):
+    outcomes = []
     while True:
         try:
-            # 任務現在包含上下文信息: {'id': '123', 'set_code': 'M3', 'set_name': '...', 'regulation': 1}
-            task = q.get(timeout=3)
-            card_id = task['id']
-
-            log_update(f"機器人 #{worker_id} 處理: {card_id} ({task.get('set_code', 'CUSTOM')})")
-            card_data = parse_detail_page(card_id)
-
-            if card_data:
-                save_card_with_context(card_data, task)
-                # log_update(f"✅ {card_data['name']} 更新完成")
-            
+            task = q.get(timeout=1)
+        except queue.Empty:
+            break
+        try:
+            if task is None:
+                break
+            jobs.checkpoint()
+            try:
+                outcomes.append(process(task) or 'failed')
+            except Exception as exc:
+                outcomes.append('failed')
+                log_update(f'Worker error: {exc}')
             with update_lock:
                 UPDATE_STATE['completed_tasks'] += 1
                 total = UPDATE_STATE['total_tasks']
-                if total > 0:
-                    # 分配進度條：官網更新佔 80%
-                    scan_download_progress = (UPDATE_STATE['completed_tasks'] / total) * 80
-                    UPDATE_STATE['progress'] = min(80, scan_download_progress)
-
+                if total:
+                    UPDATE_STATE['progress'] = min(99, UPDATE_STATE['completed_tasks'] * 100 / total)
+        finally:
             q.task_done()
-        except queue.Empty:
-            break
-        except Exception as e:
-            log_update(f"Worker Error: {e}")
+    return outcomes
+
+
+def worker_robot(worker_id, q):
+    def process(task):
+        card = parse_detail_page(task['id'])
+        return save_card_with_context(card, task) if card else 'failed'
+    return _consume(q, process)
 
 
 def _ptcgsp_match(cards_summary, set_code, set_number):
@@ -1098,7 +1003,7 @@ def fetch_japanese_data(chinese_name, set_code=None, set_number=None):
     if not chinese_name: return None, None
     try:
         params = {"keyword": chinese_name, "page": 1, "keywordType": '["n","e"]'}
-        resp_list = requests.get(JP_API_SEARCH_URL, headers=JP_HEADERS, params=params, timeout=10)
+        resp_list = update_http.request(JP_API_SEARCH_URL, headers=JP_HEADERS, params=params, timeout=10)
         
         if resp_list.status_code != 200: return None, None
         cards_summary = resp_list.json().get('data', {}).get('cards', [])
@@ -1108,7 +1013,7 @@ def fetch_japanese_data(chinese_name, set_code=None, set_number=None):
         uid = _ptcgsp_match(cards_summary, set_code, set_number).get('uid')
         if not uid: return None, None
         
-        resp_detail = requests.get(f"{JP_API_DETAIL_URL}{uid}", headers=JP_HEADERS, timeout=10)
+        resp_detail = update_http.request(f"{JP_API_DETAIL_URL}{uid}", headers=JP_HEADERS, timeout=10)
         
         if resp_detail.status_code == 200:
             name_j = resp_detail.json().get('data', {}).get('name_j')
@@ -1119,37 +1024,24 @@ def fetch_japanese_data(chinese_name, set_code=None, set_number=None):
     return None, None
 
 def jp_worker_robot(worker_id, q):
-    while True:
+    def process(task):
+        card_id, name, *printing = task
+        jp_name, jp_id = fetch_japanese_data(name, *printing)
+        if not (jp_name or jp_id):
+            return 'failed'
+        conn = database.get_db_connection()
+        if not conn:
+            raise RuntimeError('DB unavailable')
         try:
-            task = q.get(timeout=3)
-            card_id, name, *printing = task
-            
-            # log_update(f"日文機器人 #{worker_id}: {name}")
-            jp_name, jp_id = fetch_japanese_data(name, *printing)
-            
-            if jp_name or jp_id:
-                conn = database.get_db_connection()
-                try:
-                    cur = conn.cursor()
-                    cur.execute("UPDATE cards SET japanese_name = %s, jp_id = %s WHERE card_id = %s", (jp_name, jp_id, card_id))
-                    _sync_tw_identity(conn, card_id)
-                    conn.commit()
-                    conn.close()
-                    # log_update(f"🇯🇵 已補完: {name} -> {jp_name}")
-                except:
-                    if conn: conn.close()
-            
-            with update_lock:
-                UPDATE_STATE['completed_tasks'] += 1
-                total = UPDATE_STATE['total_tasks']
-                if total > 0:
-                     # 官網更新佔前 80%，日文更新是後面的累加
-                    current_prog = (UPDATE_STATE['completed_tasks'] / total) * 100
-                    UPDATE_STATE['progress'] = min(99, current_prog)
-                    
-            q.task_done()
-        except queue.Empty:
-            break
+            conn.cursor().execute('UPDATE cards SET japanese_name=%s, jp_id=%s WHERE card_id=%s',
+                                  (jp_name, jp_id, card_id))
+            _sync_tw_identity(conn, card_id)
+            conn.commit()
+            return 'updated'
+        finally:
+            conn.close()
+    return _consume(q, process)
+
 
 # ==========================================
 # 主流程控制
@@ -1176,38 +1068,33 @@ def construct_filtered_url(base_url, page_no, expansion_code, regulation):
 
 
 def _detect_total_pages(first_url):
-    """偵測列表頁總頁數。失敗回傳 1。"""
-    try:
-        res = _safe_get(first_url, headers=config.HEADERS, timeout=10)
-        if res.status_code == 200:
-            soup = BeautifulSoup(res.text, 'html.parser')
-            page_tag = soup.find('p', class_='resultTotalPages')
-            if page_tag:
-                txt = page_tag.get_text(strip=True)
-                m = re.search(r'(\d+)', txt)
-                if m:
-                    return int(m.group(1))
-    except Exception as e:
-        log_update(f"頁數偵測失敗: {e}")
-    return 1
+    res = _safe_get(first_url, headers=config.HEADERS, timeout=10)
+    if res.status_code != 200:
+        raise RuntimeError(f'TW page count unavailable: HTTP {res.status_code}')
+    soup = BeautifulSoup(res.text, 'html.parser')
+    page_tag = soup.find('p', class_='resultTotalPages')
+    if page_tag:
+        match = re.search(r'(\d+)', page_tag.get_text(strip=True))
+        if match:
+            return int(match.group(1))
+    if soup.find('li', class_='card') and not page_tag:
+        return 1
+    raise RuntimeError('Unverified TW page count')
 
 
 def _extract_list_ids(list_url):
+    resp = _safe_get(list_url, headers=config.HEADERS, timeout=10)
+    if resp.status_code != 200:
+        raise RuntimeError(f'TW list unavailable: HTTP {resp.status_code}')
+    soup = BeautifulSoup(resp.text, 'html.parser')
     ids = []
-    try:
-        resp = _safe_get(list_url, headers=config.HEADERS, timeout=10)
-        if resp.status_code != 200:
-            return ids
-        soup = BeautifulSoup(resp.text, 'html.parser')
-        for item in soup.find_all('li', class_='card'):
-            link = item.find('a')
-            if not link:
-                continue
-            match = re.search(r'/detail/(\d+)/', link.get('href', ''))
-            if match:
-                ids.append(match.group(1))
-    except Exception as e:
-        log_update(f"列表掃描錯誤: {e}")
+    for item in soup.find_all('li', class_='card'):
+        link = item.find('a')
+        match = link and re.search(r'/detail/(\d+)/', link.get('href', ''))
+        if match:
+            ids.append(match.group(1))
+    if not ids:
+        raise RuntimeError('Unexpected empty TW list page')
     return ids
 
 
@@ -1250,7 +1137,7 @@ def _existing_card_ids(card_ids):
         return set()
     conn = database.get_db_connection()
     if not conn:
-        return set()
+        raise RuntimeError('TW database unavailable')
     have = set()
     try:
         cursor = conn.cursor()
@@ -1259,51 +1146,22 @@ def _existing_card_ids(card_ids):
             cursor.execute("SELECT card_id FROM cards WHERE card_id = ANY(%s)", (chunk,))
             for row in cursor.fetchall():
                 have.add(str(row['card_id'] if isinstance(row, dict) else row[0]))
-    except Exception:
-        try:
-            conn.rollback()
-        except Exception:
-            pass
     finally:
         conn.close()
     return have
 
 
-def _scan_list_page(list_url, task_queue, found_ids, task_payload_template):
-    """掃描單頁卡牌列表，把符合的 card_id 推入 task_queue。
-    task_payload_template 提供 set_code/set_name/regulation/skip_images，本函式只填 id。
-    回傳本頁新增的卡片數。
-    """
-    added = 0
+def run_update_process(*args, **kwargs):
+    with update_lock:
+        UPDATE_STATE.update(running=True, progress=0, completed_tasks=0, total_tasks=0, logs=[])
     try:
-        resp = _safe_get(list_url, headers=config.HEADERS, timeout=10)
-        if resp.status_code != 200:
-            return 0
-        soup = BeautifulSoup(resp.text, 'html.parser')
-        card_items = soup.find_all('li', class_='card')
-        for item in card_items:
-            link = item.find('a')
-            if not link:
-                continue
-            match = re.search(r'/detail/(\d+)/', link.get('href', ''))
-            if not match:
-                continue
-            c_id = match.group(1)
-            if c_id in found_ids:
-                continue
-            found_ids.add(c_id)
-            payload = dict(task_payload_template)
-            payload['id'] = c_id
-            task_queue.put(payload)
-            with update_lock:
-                UPDATE_STATE['total_tasks'] += 1
-            added += 1
-    except Exception as e:
-        log_update(f"列表掃描錯誤: {e}")
-    return added
+        return _run_update_process(*args, **kwargs)
+    finally:
+        with update_lock:
+            UPDATE_STATE['running'] = False
 
 
-def run_update_process(target_expansion_codes=None, target_regulations=None,
+def _run_update_process(target_expansion_codes=None, target_regulations=None,
                       update_japanese=True, skip_images=True,
                       custom_url=None, custom_set_code=None, custom_set_name=None):
     """
@@ -1316,10 +1174,12 @@ def run_update_process(target_expansion_codes=None, target_regulations=None,
         custom_set_name (str): 自定義模式寫入 cards.set_name 的名稱（預設 'Custom URL Import'）。
     """
     global UPDATE_STATE
-    ensure_schema_updates()
+    outcomes = []
 
     # 1. 確保擁有最新的擴充包代碼對照表
-    expansion_map = fetch_expansion_meta()
+    expansion_map = fetch_expansion_meta(live_only=True)
+    if not expansion_map and not custom_url:
+        raise RuntimeError('TW expansion detection unavailable')
 
     # 決定 base URL
     if custom_url:
@@ -1385,8 +1245,7 @@ def run_update_process(target_expansion_codes=None, target_regulations=None,
             exp_name = exp_info_obj.get('name', 'Unknown Set')
             effective_code = exp_code
 
-        if not UPDATE_STATE['running']:
-            break
+        jobs.checkpoint()
         scan_exp_code = None if use_custom_mode else exp_code
         log_update(f"對照官方列表: [{effective_code}] {exp_name}")
         official_ids = collect_official_ids(base_list_url, scan_exp_code, target_regulations)
@@ -1396,8 +1255,10 @@ def run_update_process(target_expansion_codes=None, target_regulations=None,
             f"[{effective_code}] 官方 {len(official_ids)} 張，本地已有 {len(local_ids)} 張，缺 {len(missing_ids)} 張"
         )
         if not official_ids:
-            log_update(f"[{effective_code}] 官方列表係空，略過")
+            outcomes.append('failed')
+            log_update(f"[{effective_code}] 官方列表係空")
             continue
+        outcomes.extend(['unchanged'] * len(local_ids))
         if not missing_ids:
             log_update(f"[{effective_code}] 數量齊，唔打詳情、唔下載圖")
             continue
@@ -1423,42 +1284,27 @@ def run_update_process(target_expansion_codes=None, target_regulations=None,
     # 階段二：詳情下載與 DB 更新
     # ==========================
     if not task_queue.empty():
-        workers = []
-        num_workers = 5
-        for i in range(num_workers):
-            t = threading.Thread(target=worker_robot, args=(i+1, task_queue))
-            t.daemon = True
-            t.start()
-            workers.append(t)
-        task_queue.join()
+        for batch in jobs.drain(task_queue, worker_robot, 5):
+            outcomes.extend(batch)
 
-    # ==========================
-    # 階段三：日文補完 (依參數 skip)
-    # ==========================
     if update_japanese:
-        log_update("檢查日文缺漏...")
         jp_queue = queue.Queue()
         conn = database.get_db_connection()
-        if conn:
+        if not conn:
+            raise RuntimeError('JP supplement DB unavailable')
+        try:
             cursor = conn.cursor()
-            # 這裡只檢查本次更新範圍內的卡片，或者全域檢查，看需求
-            # 為簡單起見，檢查所有缺資料的
-            cursor.execute("SELECT card_id, name, set_code, set_number FROM cards WHERE (japanese_name IS NULL OR japanese_name = '')")
+            cursor.execute("SELECT card_id, name, set_code, set_number FROM cards WHERE japanese_name IS NULL OR japanese_name = ''")
             jp_missing = cursor.fetchall()
-            if jp_missing:
-                 with update_lock: UPDATE_STATE['total_tasks'] += len(jp_missing)
-                 for row in jp_missing:
-                     jp_queue.put((row['card_id'], row['name'], row.get('set_code'), row.get('set_number')))
+        finally:
             conn.close()
-
-        if not jp_queue.empty():
-            workers = []
-            for i in range(5):
-                t = threading.Thread(target=jp_worker_robot, args=(i+1, jp_queue))
-                t.daemon = True
-                t.start()
-                workers.append(t)
-            jp_queue.join()
+        with update_lock:
+            UPDATE_STATE['total_tasks'] += len(jp_missing)
+        for row in jp_missing:
+            jp_queue.put((row['card_id'], row['name'], row.get('set_code'), row.get('set_number')))
+        if jp_missing:
+            for batch in jobs.drain(jp_queue, jp_worker_robot, 5):
+                outcomes.extend(batch)
     else:
         log_update("已略過日文補完。")
 
@@ -1485,8 +1331,9 @@ def run_update_process(target_expansion_codes=None, target_regulations=None,
     except Exception as e:
         log_update(f"更新 server_meta.json 時出錯（非致命）: {e}")
 
+    failed = outcomes.count('failed') or int(not outcomes)
+    message = f'任務結束：{failed} 失敗' if failed else '任務完成'
     with update_lock:
-        UPDATE_STATE['running'] = False
-        UPDATE_STATE['progress'] = 100
-        UPDATE_STATE['message'] = "任務完成"
-    log_update("🎉 所有更新已完成！")
+        UPDATE_STATE.update(progress=100, message=message)
+    return jobs.result(inserted=outcomes.count('inserted'), updated=outcomes.count('updated'),
+                       unchanged=outcomes.count('unchanged'), failed=failed, message=message)

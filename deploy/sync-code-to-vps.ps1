@@ -54,7 +54,7 @@ try {
         '--exclude=.git'
         '--exclude=.reasonix'
         '--exclude=.codex'
-        '--exclude=data'
+        '--exclude=/data/'
         '--exclude=__pycache__'
         '--exclude=.pytest_cache'
         '--exclude=.mypy_cache'
@@ -64,6 +64,7 @@ try {
         '--exclude=build'
         '--exclude=*.pyc'
         '--exclude=*.dump'
+        '--include=/backend/migrations/*.sql'
         '--exclude=*.sql'
         '--exclude=*.backup'
         '--exclude=*.zip'
@@ -80,7 +81,7 @@ try {
         '-avz'
         '--delete'
         '--partial'
-        '--append-verify'
+        '--checksum'
         '--info=progress2'
     ) + $RsyncExcludes + @(
         './'
@@ -101,7 +102,7 @@ try {
     }
 
     Write-Host "[3/3] Verifying API"
-    $RemoteCheck = 'curl -fsS http://127.0.0.1:5577/api/decks/japanese/list?page=1 > /dev/null'
+    $RemoteCheck = 'for i in $(seq 1 60); do curl --max-time 8 -fsS http://127.0.0.1:5577/api/ready > /dev/null && exit 0; sleep 2; done; exit 1'
     & ssh -p $VpsPort "$VpsUser@$VpsHost" $RemoteCheck
     if ($LASTEXITCODE -ne 0) {
         throw "API verification failed with exit code $LASTEXITCODE."

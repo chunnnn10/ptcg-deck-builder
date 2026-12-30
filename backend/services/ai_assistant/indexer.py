@@ -13,7 +13,6 @@ from services.regulation import standard_marks
 
 from .embeddings import content_hash, embed_texts, vector_literal
 from .predicates import parse_predicates, predicate_lines
-from .schema import ai_schema_sql
 from services.logic_extractor.adapter import EXTRACTOR_VERSION as LOGIC_EXTRACTOR_VERSION
 
 
@@ -35,7 +34,7 @@ def ensure_ai_schema(conn=None) -> None:
         return
     try:
         cursor = conn.cursor()
-        cursor.execute(ai_schema_sql())
+        cursor.execute("SELECT embedding FROM ai_embeddings LIMIT 0")
         if owns_conn:
             conn.commit()
     except Exception:
@@ -523,6 +522,7 @@ def rebuild_embeddings(source_type: str = "all", batch_size: int = 64, max_items
                     stale_removed += stale
                     skipped += unchanged
                     if changed_docs:
+                        conn.commit()  # do not hold row locks across the model call
                         vectors = embed_texts([doc["content"] for doc in changed_docs])
                         _upsert_docs(cursor, changed_docs, vectors, model)
                         processed += len(changed_docs)

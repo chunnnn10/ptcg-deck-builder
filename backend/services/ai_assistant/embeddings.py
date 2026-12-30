@@ -5,6 +5,7 @@ from typing import Any
 from urllib.parse import urlparse
 
 import requests
+from services import update_http
 
 from .client import AIClientError, AIConfigError, _env, get_ai_config
 
@@ -245,7 +246,8 @@ def embed_texts(texts: list[str]) -> list[list[float]]:
             payload["dimensions"] = int(dimensions)
 
     try:
-        resp = requests.post(url, headers=headers, json=payload, timeout=cfg["timeout"])
+        resp = update_http.request(url, method="post", headers=headers, json=payload, attempts=1,
+                                   timeout=float(cfg["timeout"]), budget=float(cfg["timeout"]))
     except requests.RequestException as exc:
         raise AIClientError(_embedding_error(cfg, f"request failed: {exc}")) from exc
 

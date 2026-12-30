@@ -3,9 +3,9 @@ from __future__ import annotations
 import config
 
 
-def ai_schema_sql() -> str:
+def ai_schema_sql(*, vector=True) -> str:
     dimensions = int(getattr(config, "AI_EMBEDDING_DIMENSIONS", 1536) or 1536)
-    return f"""
+    sql = f"""
     CREATE EXTENSION IF NOT EXISTS vector;
 
     CREATE TABLE IF NOT EXISTS ai_embeddings (
@@ -76,3 +76,6 @@ def ai_schema_sql() -> str:
     CREATE INDEX IF NOT EXISTS idx_ai_assistant_messages_thread ON ai_assistant_messages(thread_id, id);
     CREATE INDEX IF NOT EXISTS idx_ai_assistant_messages_created ON ai_assistant_messages(created_at);
     """
+    if not vector:
+        sql = sql[sql.index('CREATE TABLE IF NOT EXISTS ai_embedding_jobs'):]
+    return sql

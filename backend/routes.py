@@ -2,7 +2,8 @@ import json
 import random
 import secrets
 import string
-import threading
+import math
+import logging
 import os
 import re
 import requests
@@ -19,11 +20,12 @@ import security
 import ai_settings
 from flask_login import login_user, logout_user, login_required, current_user
 from werkzeug.utils import secure_filename
-from datetime import datetime
+from datetime import datetime, timezone
 import uuid
 
 import config
 import database
+from services import update_http, update_jobs as jobs
 from services.card_identity import _db, export_contract_from_db, export_tw_deck_to_ptcgl, run_full_backfill
 from services.card_identity.hooks import try_hub
 from services.card_identity.keys import make_jp_pivot_key, parse_ptcgl_line
@@ -32,7 +34,7 @@ from services.regulation import invalidate_standard_marks
 from models import User
 from services.tcgdex.bridge import find_chinese_card, find_japanese_card, get_bridge, record_tcgdex_card_to_hub
 from services.tcgdex.client import API_BASE as TCGDEX_API_BASE, get_client as get_tcgdex_client
-from services.deck_importer.card_resolver import resolve_variant, card_row_to_payload
+from services.deck_importer.card_resolver import resolve_variant, card_row_to_payload, prefetch_variants
 from services.deck_persistence import (
     build_clear_imported_decks_sql,
     build_public_deck_search_params,
@@ -113,7 +115,7 @@ def _fetch_ptcgtw_set_info(variant_id: int) -> dict | None:
     """從 ptcgtw API 取得 variant 的 set_name + set_no。"""
     url = f"{PTCGTW_CARD_API}{PTCGTW_API_PARAMS}{variant_id}"
     try:
-        resp = requests.get(url, timeout=10, headers={
+        resp = update_http.request(url, session=requests, timeout=10, headers={
             "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
         })
         if resp.status_code == 200:
@@ -169,6 +171,84 @@ def admin_required(f):
             return jsonify({'success': False, 'error': '權限不足，僅限管理員使用'}), 403
         return f(*args, **kwargs)
     return decorated_function
+
+
+def _job_errors(fn):
+    @wraps(fn)
+    def submit(*args, **kwargs):
+        try:
+            return fn(*args, **kwargs)
+        except jobs.Conflict as exc:
+            holder = exc.holder
+            if str(exc) == 'Duplicate run':
+                return jsonify({'success': holder.get('status') in (*jobs.ACTIVE, *jobs.SUCCESS),
+                                'duplicate': True, 'run_id': holder['run_id'], 'status': holder['status']})
+            return jsonify({'success': False, 'status': 'error', 'msg': str(exc), 'message': str(exc),
+                            'holder': holder, 'run_id': holder.get('run_id')}), 409
+        except (ValueError, TypeError) as exc:
+            return jsonify({'success': False, 'status': 'error', 'error': str(exc), 'msg': str(exc)}), 400
+        except Exception:
+            logging.exception('Update service unavailable')
+            return jsonify({'success': False, 'error': '更新服務暫時無法使用'}), 503
+    return submit
+
+
+def _claim():
+    key = getattr(request, 'headers', {}).get('Idempotency-Key')
+    if not isinstance(key, str):
+        key = None
+    elif not key.strip() or len(key) > 200:
+        raise ValueError('Invalid Idempotency-Key')
+    return {'actor': str(getattr(current_user, 'id', '')), 'idempotency_key': key}
+
+
+def _payload():
+    data = request.get_json(silent=True)
+    if data is None and not request.content_length:
+        return {}
+    if not isinstance(data, dict):
+        raise ValueError('請提供 JSON 物件')
+    return data
+
+
+def _accepted(run_id, message='更新任務已啟動', *, crawler=False):
+    status = 'success' if crawler else {'run_id': run_id, 'running': True, 'job_status': 'queued', 'message': message}
+    return jsonify({'success': True, 'message': message, 'msg': message, 'run_id': run_id,
+                    'status': status, 'job_status': 'queued'}), 202
+
+
+def _codes(values):
+    if not isinstance(values, list) or len(values) > 500 or any(
+            not isinstance(v, str) or not v.strip() or len(v) > 64 for v in values):
+        raise ValueError('Invalid expansion codes')
+    return list(dict.fromkeys(values))
+
+
+def _write_route(pipeline, scope):
+    """Keep the response shape of synchronous legacy admin mutations."""
+    def wrap(fn):
+        @wraps(fn)
+        @_job_errors
+        def run(*args, **kwargs):
+            response = []
+
+            def work():
+                value = fn(*args, **kwargs)
+                response.append(value)
+                body, status = value[:2] if isinstance(value, tuple) else (value, 200)
+                data = body if isinstance(body, dict) else body.get_json()
+                ok = status < 400 and data.get('success', True)
+                return jobs.result(updated=int(ok), failed=int(not ok),
+                                   message=data.get('message') or data.get('error', ''))
+
+            result = jobs.run(pipeline, scope, work, params={'path': request.path,
+                              'body': request.get_json(silent=True), 'query': dict(request.args),
+                              'form': dict(request.form)}, **_claim())
+            if not response or result['status'] == 'cancelled':
+                return jsonify({'success': False, 'run_id': result['run_id']}), 500
+            return response[0]
+        return run
+    return wrap
 
 
 def ai_access_required(f):
@@ -1758,6 +1838,7 @@ def get_card_variants(card_id):
 
 @main_bp.route('/api/card/refresh/<card_id>', methods=['POST'])
 @login_required
+@_write_route('cards.refresh_card_detail', 'cards:tw')
 def refresh_card_detail(card_id):
     """Refresh one Traditional Chinese card detail from the official page."""
     card_id = str(card_id or '').strip()
@@ -1899,7 +1980,9 @@ def get_public_decks():
 # ==========================================
 @main_bp.route('/api/card/add', methods=['POST'])
 @admin_required  # [新增] 權限檢查
+@_write_route('cards.add_card', 'cards:tw')
 def add_card():
+    conn = None
     try:
         if 'image' not in request.files: return jsonify({'success': False, 'error': 'No image file uploaded'}), 400
         file = request.files['image']
@@ -1943,11 +2026,14 @@ def add_card():
             cursor.execute(sql, (name, card_id, new_filename, hp, element_type, card_type, sub_type, skills_json))
         
         conn.commit()
-        conn.close()
         return jsonify({'success': True, 'message': 'Card added successfully', 'image_url': f"/images/{new_filename}"})
     except Exception as e:
         print(f"Error: {e}")
         return jsonify({'success': False, 'error': '伺服器內部錯誤，請稍後再試'}), 500
+
+    finally:
+        if conn:
+            conn.close()
 
 # ==========================================
 # [修改] 更新功能 API - 需要 Admin 權限
@@ -1963,7 +2049,7 @@ def check_version():
     official_pages = 0
     
     try:
-        response = requests.get(list_url, headers=config.HEADERS, timeout=10)
+        response = update_http.request(list_url, session=requests, headers=config.HEADERS, timeout=10)
         if response.status_code == 200:
             soup = BeautifulSoup(response.text, 'html.parser')
             num_tag = soup.find('p', class_='resultNumber')
@@ -1990,116 +2076,70 @@ def check_version():
 
 @main_bp.route('/api/crawler/start', methods=['POST'])
 @admin_required
+@_job_errors
 def start_update():
-    """啟動後台更新任務 (支援指定擴充包、賽制、與自定義 URL 舊版更新方法)"""
-    if crawler.UPDATE_STATE['running']:
-        return jsonify({'success': False, 'message': '更新已在進行中'})
-
-    data = request.json or {}
-    # 支援新的參數格式
-    target_expansion_codes = data.get('target_expansion_codes', []) # e.g. ['M3', 'AS6b']
-    target_regulations = data.get('target_regulations', [1, 2])     # e.g. [1, 2]
-    update_japanese = data.get('update_japanese', False)            # default False
-    skip_images = data.get('skip_images', True)                     # 預設唔下載圖，只補缺卡
-
-    # 舊版更新方法：自定義列表 URL（修復指定 URL 卻被強制要求選系列的問題）
-    custom_url = (data.get('custom_url') or '').strip()
-    custom_set_code = (data.get('custom_set_code') or '').strip()
-    custom_set_name = (data.get('custom_set_name') or '').strip()
-
-    # SSRF 防護：使用者提供的自定義 URL 必須通過白名單驗證才可交給爬蟲
-    if custom_url:
-        ok, err = validate_crawler_url(custom_url)
+    data = _payload()
+    codes = _codes(data.get('target_expansion_codes', []))
+    regs = data.get('target_regulations', [1, 2])
+    if not isinstance(regs, list) or not 1 <= len(regs) <= 2:
+        raise ValueError('Invalid regulations')
+    regs = [jobs.integer(v, 'regulation', 1, 2) for v in regs]
+    for key in ('custom_url', 'custom_set_code', 'custom_set_name'):
+        if data.get(key) is not None and not isinstance(data[key], str):
+            raise ValueError('Invalid ' + key)
+    url = (data.get('custom_url') or '').strip()
+    if url:
+        ok, err = validate_crawler_url(url)
         if not ok:
-            return jsonify({'success': False, 'error': f'不允許的自定義 URL：{err}'}), 400
+            raise ValueError(f'不允許的自定義 URL：{err}')
+    elif not codes:
+        raise ValueError('請選擇擴充包或指定 URL')
 
-    # 啟動執行緒
-    t = threading.Thread(
-        target=crawler.run_update_process,
-        args=(target_expansion_codes, target_regulations, update_japanese, skip_images),
-        kwargs={
-            'custom_url': custom_url or None,
-            'custom_set_code': custom_set_code or None,
-            'custom_set_name': custom_set_name or None,
-        },
-    )
-    t.daemon = True
-    t.start()
-
-    if custom_url and not target_expansion_codes:
-        msg = f'自定義 URL 更新任務已啟動：{custom_url}'
-    else:
-        msg = '更新任務已啟動'
-    return jsonify({'success': True, 'message': msg})
+    def work():
+        return crawler.run_update_process(codes, regs, _parse_bool_flag(data.get('update_japanese')),
+            _parse_bool_flag(data.get('skip_images'), default=True), custom_url=url or None,
+            custom_set_code=data.get('custom_set_code'), custom_set_name=data.get('custom_set_name'))
+    return _accepted(jobs.run('cards.tw', 'cards:tw', work, params=data, background=True, **_claim()), crawler=True)
 
 
-# ==========================================
-# JP 爬蟲控制 API
-# ==========================================
 from services.crawler import jp_crawler
+
 
 @main_bp.route('/api/jp/crawler/status')
 @admin_required
 def jp_crawler_status():
     """取得 JP 爬蟲狀態"""
-    return jsonify(jp_crawler.JP_UPDATE_STATE)
+    return jsonify(jobs.progress(jp_crawler.JP_UPDATE_STATE, 'cards.jp', 'card_db'))
 
 
 @main_bp.route('/api/jp/crawler/expansions')
 @admin_required
+@_job_errors
 def jp_expansion_list():
-    """取得 JP 擴充包列表 (從搜尋頁 JS 資料解析)。
-    持久化進 jp_expansion_sets 表以供每日自動偵測新系列使用。
-    """
-    expansions = jp_crawler.fetch_jp_expansion_meta(persist=True)
-    return jsonify(expansions)
+    return jsonify(jp_crawler.fetch_jp_expansion_meta(persist=False))
 
 
 @main_bp.route('/api/jp/crawler/start', methods=['POST'])
 @admin_required
+@_job_errors
 def start_jp_update():
-    """啟動 JP 爬蟲"""
-    if jp_crawler.JP_UPDATE_STATE['running']:
-        return jsonify({'success': False, 'message': 'JP 更新已在進行中'})
+    data = _payload()
+    codes = _codes(data.get('expansions', []))
+    workers = jobs.integer(data.get('workers', 30), 'workers')
+    skip = _parse_bool_flag(data.get('skip_images'))
+    if not codes:
+        start = jobs.integer(data.get('start_id', 1), 'start_id', 1, 999999)
+        end = jobs.integer(data.get('end_id', 52000), 'end_id', start, min(999999, start + 99999))
 
-    data = request.json or {}
-    expansion_codes = data.get('expansions', [])  # 優先：按系列爬取
-    start_id = data.get('start_id', None)
-    end_id = data.get('end_id', None)
-    num_workers = data.get('workers', 30)
-    skip_images = data.get('skip_images', False)
-
-    if expansion_codes:
-        # JP 搜尋頁是 Vue SPA，無法直接解析。改用 ID 範圍。
-        # 系列選擇僅作為 UI 參考，背後仍用 ID 範圍爬取。
-        sid = start_id if start_id is not None else 1
-        eid = end_id if end_id is not None else 52000
-        t = threading.Thread(
-            target=jp_crawler.crawl_card_range,
-            args=(sid, eid),
-            kwargs={'num_workers': num_workers, 'skip_images': skip_images}
-        )
-        msg = f'JP 更新已啟動 ({len(expansion_codes)} 個系列, ID {sid}→{eid})'
-    else:
-        sid = start_id if start_id is not None else 1
-        eid = end_id if end_id is not None else 52000
-        t = threading.Thread(
-            target=jp_crawler.crawl_card_range,
-            args=(sid, eid),
-            kwargs={'num_workers': num_workers, 'skip_images': skip_images}
-        )
-        msg = f'JP 更新已啟動 (ID {sid} → {eid})'
-
-    t.daemon = True
-    t.start()
-
-    return jsonify({'success': True, 'message': msg})
+    def work():
+        if codes:
+            return jp_crawler.crawl_by_expansions(codes, num_workers=workers, skip_images=skip)
+        return jp_crawler.crawl_card_range(start, end, num_workers=workers, skip_images=skip)
+    return _accepted(jobs.run('cards.jp', 'cards:jp', work, params=data, background=True, **_claim()), crawler=True)
 
 
-# ==========================================
-# Limitless JP 爬蟲 API
-# ==========================================
 from services.crawler import limitless_jp_crawler as ljp
+
 
 @main_bp.route('/api/limitless-jp/test', methods=['POST'])
 @admin_required
@@ -2146,63 +2186,34 @@ def limitless_jp_sets():
 
 @main_bp.route('/api/limitless-jp/start', methods=['POST'])
 @admin_required
+@_job_errors
 def limitless_jp_start():
-    """啟動 Limitless JP 批量爬取
-    支援格式: {target: 'all'} 或 {target: 'SV8', card_count: 137}
-    或 {targets: ['SV8', 'SV9'], card_counts: {'SV8':137, 'SV9':132}}
-    """
-    data = request.json or {}
-    target = data.get('target', 'all')
-    targets = data.get('targets', [])
-    workers = int(data.get('workers', 5))
+    data = _payload()
+    workers = jobs.integer(data.get('workers', 5), 'workers')
     delay = float(data.get('delay', 0.3))
-    card_count = int(data.get('card_count', 999))
-    card_counts = data.get('card_counts', {})
-
-    # 檢查並原子佔用爬蟲狀態鎖，避免同時啟動多個爬取任務
-    if not ljp.state_lock.acquire(blocking=False):
-        return jsonify({"status": "error", "msg": "JP 卡牌爬取已在進行中"}), 409
-    try:
-        if ljp.UPDATE_STATE['running']:
-            return jsonify({"status": "error", "msg": "JP 卡牌爬取已在進行中"}), 409
-        ljp.UPDATE_STATE['running'] = True
-
-        def _run():
-            try:
-                if target == 'all':
-                    ljp.crawl_all(workers=workers, delay=delay)
-                elif targets:
-                    for code in targets:
-                        cnt = card_counts.get(code, 999) if isinstance(card_counts, dict) else 999
-                        ljp.crawl_set(code, cnt, num_workers=workers, delay=delay, save=True)
-                else:
-                    ljp.crawl_set(target, card_count, num_workers=workers, delay=delay, save=True)
-            finally:
-                with ljp.state_lock:
-                    ljp.UPDATE_STATE['running'] = False
-
-        t = threading.Thread(target=_run, daemon=True)
-        t.start()
-    finally:
-        ljp.state_lock.release()
-
-    desc = target if not targets else f"{len(targets)} 個系列 ({targets[0]}...)"
-    return jsonify({"status": "success", "msg": f"任務已啟動: {desc}"})
+    if not math.isfinite(delay) or not 0 <= delay <= 30:
+        raise ValueError('Invalid delay')
+    codes = _codes(data.get('targets', []))
+    target = data.get('target')
+    if not codes and target != 'all':
+        codes = _codes([target])
+    counts = data.get('card_counts', {})
+    if not isinstance(counts, dict):
+        raise ValueError('Invalid card_counts')
+    sets = [{'code': code, 'card_count': jobs.integer(counts.get(code, data.get('card_count', 999)),
+                                                     'card_count', 1, 5000)} for code in codes]
+    return _accepted(jobs.run('cards.limitless_jp', 'cards:jp',
+        lambda: ljp.crawl_all(workers=workers, delay=delay, sets=sets or None),
+        params=data, background=True, **_claim()), crawler=True)
 
 
 @main_bp.route('/api/limitless-jp/status', methods=['GET'])
 @admin_required
 def limitless_jp_status():
     """取得 Limitless JP 爬蟲進度"""
-    return jsonify({
-        "is_running": ljp.UPDATE_STATE['running'],
-        "progress": ljp.UPDATE_STATE['progress'],
-        "message": ljp.UPDATE_STATE['message'],
-        "current_set": ljp.UPDATE_STATE['current_set'],
-        "completed_sets": ljp.UPDATE_STATE['completed_sets'],
-        "total_sets": ljp.UPDATE_STATE['total_sets'],
-        "logs": ljp.UPDATE_STATE['logs'],
-    })
+    status = jobs.progress(ljp.UPDATE_STATE, 'cards.limitless_jp')
+    status['is_running'] = status['running']
+    return jsonify(status)
 
 
 # ==========================================
@@ -2270,172 +2281,86 @@ def update_regulation_settings():
         return jsonify({'success': False, 'error': '伺服器內部錯誤，請稍後再試'}), 500
 
 
+def _expansion_snapshot():
+    conn = database.get_db_connection()
+    try:
+        cursor = conn.cursor()
+        cursor.execute("""SELECT set_code, set_name, series, MAX(checked_at) OVER () AS synced
+            FROM expansion_sets ORDER BY COALESCE(sort_order,999999),last_updated DESC,set_code""")
+        rows = cursor.fetchall()
+        return rows, rows[0]['synced'] if rows else None
+    finally:
+        if conn:
+            conn.close()
+
+
+def _refresh_tw():
+    expansions = crawler.fetch_expansion_meta()
+    if not expansions:
+        raise RuntimeError('No TW expansion metadata')
+    return jobs.result(updated=len(expansions))
+
+
 @main_bp.route('/api/crawler/expansions', methods=['GET'])
 @admin_required
+@_job_errors
 def get_expansions():
-    """取得擴充包列表 (用於更新選擇器)，按系列分組。
-
-    修復 1：資料庫非空但官網已推出新系列時，dropdown 不會自動同步。
-    現在會檢查 expansion_sets.last_updated 是否超過 EXPANSION_META_RESYNC_INTERVAL_SECONDS
-    （預設 24h），超過就在本次請求內呼叫 fetch_expansion_meta() 重新同步官網，
-    讓 dropdown 能即時反映新系列。可透過 ?force_sync=1 強制立刻重新同步。
-    """
-    try:
-        conn = database.get_db_connection()
-        cursor = conn.cursor()
-
-        # 確保 expansion_sets 表存在
-        _exp_sql = (
-            "SELECT set_code, set_name, series, sort_order, last_updated "
-            "FROM expansion_sets "
-            "ORDER BY COALESCE(sort_order, 999999) ASC, last_updated DESC"
-        )
+    rows, synced = _expansion_snapshot()  # released before claiming or fetching
+    force = _parse_bool_flag(request.args.get('force_sync'))
+    ttl = config.EXPANSION_META_RESYNC_INTERVAL_SECONDS
+    stale = not synced or (datetime.now(timezone.utc).replace(tzinfo=None) - synced).total_seconds() >= ttl
+    refresh = None
+    if force or not rows or stale:
+        async_refresh = bool(rows) and not force
         try:
-            cursor.execute(_exp_sql)
-            rows = cursor.fetchall()
-        except Exception:
-            conn.rollback()
-            crawler.ensure_schema_updates()
-            try:
-                cursor.execute(_exp_sql)
-                rows = cursor.fetchall()
-            except Exception:
-                rows = []
+            refresh = jobs.run('cards.expansions', 'cards:tw', _refresh_tw, background=async_refresh,
+                               timeout=25, params={'force': force}, **_claim())
+        except jobs.Conflict:
+            if not async_refresh:
+                raise
+        if not async_refresh:
+            if not refresh['success']:
+                return jsonify({'success': False, 'error': '無法同步系列', 'run_id': refresh['run_id']}), 503
+            rows, synced = _expansion_snapshot()
+    flat, groups = [], {}
+    for row in rows:
+        series = row.get('series') or '其他'
+        item = {'code': row['set_code'], 'name': row['set_name']}
+        groups.setdefault(series, []).append(item)
+        flat.append(dict(item, series=series))
+    return jsonify({'success': True, 'expansions': flat,
+                    'grouped': [{'series': k, 'expansions': v} for k, v in groups.items()],
+                    'last_synced': synced.isoformat() if synced else None,
+                    'run_id': refresh.get('run_id') if isinstance(refresh, dict) else refresh})
 
-        need_sync = False
-        if not rows:
-            need_sync = True
-        else:
-            force_sync = request.args.get('force_sync', '') in ('1', 'true', 'yes')
-            if force_sync:
-                need_sync = True
-            else:
-                resync_seconds = int(getattr(config, 'EXPANSION_META_RESYNC_INTERVAL_SECONDS', 86400) or 86400)
-                try:
-                    last_updated = rows[0].get('last_updated')
-                    if last_updated:
-                        age_seconds = (datetime.utcnow() - last_updated).total_seconds()
-                        # last_updated 可能是 naive (DB DEFAULT CURRENT_TIMESTAMP 通常 naive UTC)
-                        # 或 tz-aware；統一取絕對值避免時區誤判
-                        if age_seconds < 0:
-                            age_seconds = -age_seconds
-                        if age_seconds > resync_seconds:
-                            need_sync = True
-                except Exception as e:
-                    print(f"expansion_sets last_updated 檢查失敗，採保守同步: {e}")
-                    need_sync = True
-
-        if need_sync:
-            print("擴充包列表過期或為空，正在同步官網...")
-            try:
-                crawler.fetch_expansion_meta()
-                cursor.execute(_exp_sql)
-                rows = cursor.fetchall()
-            except Exception as e:
-                try:
-                    conn.rollback()
-                except Exception:
-                    pass
-                print(f"sync_expansion_meta 失敗（沿用舊資料）: {e}")
-
-        # 取最新同步時間（最新一筆 last_updated）
-        last_synced = None
-        if rows:
-            try:
-                last_synced = rows[0].get('last_updated')
-                if last_synced and hasattr(last_synced, 'isoformat'):
-                    last_synced = last_synced.isoformat()
-            except Exception:
-                last_synced = None
-
-        conn.close()
-
-        # 按系列分組
-        series_order = []         # 保持系列出現順序
-        series_groups = {}        # series_name -> [expansions]
-        flat_list = []            # 向後相容的扁平列表
-
-        for r in rows:
-            code = r['set_code']
-            name = r['set_name']
-            series = r.get('series') or '其他'
-
-            flat_list.append({'code': code, 'name': name, 'series': series})
-
-            if series not in series_groups:
-                series_groups[series] = []
-                series_order.append(series)
-            series_groups[series].append({'code': code, 'name': name})
-
-        grouped = [{'series': s, 'expansions': series_groups[s]} for s in series_order]
-
-        return jsonify({
-            'success': True,
-            'expansions': flat_list,       # 向後相容
-            'grouped': grouped,            # 新版分組格式
-            'last_synced': last_synced,    # 上次同步時間（方便 UI 顯示）
-        })
-
-    except Exception as e:
-        print(f"Get expansions error: {e}")
-        return jsonify({'success': False, 'error': '伺服器內部錯誤，請稍後再試'}), 500
 
 @main_bp.route('/api/crawler/status', methods=['GET'])
 @admin_required  # [新增] 權限檢查
 def get_update_status():
     """獲取當前更新狀態"""
-    return jsonify(crawler.UPDATE_STATE)
+    return jsonify(jobs.progress(crawler.UPDATE_STATE, 'cards.tw', 'card_db'))
 
 
 @main_bp.route('/api/crawler/expansions/sync', methods=['POST'])
 @admin_required
+@_job_errors
 def sync_expansions_now():
-    """立即重新同步中/日文官網擴充包列表（不執行卡牌爬蟲）。
-    用於修復 admin dropdown 停滯問題，讓管理者不必等每日排程就能拿到最新系列。
-    """
-    payload = {'tw': 0, 'jp': 0, 'errors': []}
+    from services.card_db_auto_update import sync_expansion_meta
 
-    try:
-        tw_map = crawler.fetch_expansion_meta()
-        payload['tw'] = len(tw_map) if tw_map else 0
-    except Exception as e:
-        print(f"Error: {e}")
-        payload['errors'].append('tw: 同步失敗')
+    def work():
+        tw, jp = sync_expansion_meta()
+        return jobs.result(updated=tw + jp, message=f'已同步 TW={tw} / JP={jp} 個擴充包',
+                           stats={'tw': tw, 'jp': jp, 'errors': []})
+    result = jobs.run('cards.expansion_sync', 'cards:all', work, timeout=90, **_claim())
+    return jsonify(result), 200 if result['success'] else 502
 
-    try:
-        jp_list = jp_crawler.fetch_jp_expansion_meta(persist=True)
-        payload['jp'] = len(jp_list) if jp_list else 0
-    except Exception as e:
-        print(f"Error: {e}")
-        payload['errors'].append('jp: 同步失敗')
-
-    return jsonify({
-        'success': True,
-        'message': f"已同步 TW={payload['tw']} / JP={payload['jp']} 個擴充包",
-        'stats': payload,
-    })
-
-
-# ==========================================
-# [新增] 牌組對照表管理 API
-# ==========================================
 
 @main_bp.route('/api/admin/deck-mapping/start', methods=['POST'])
 @admin_required
+@_job_errors
 def start_deck_mapping():
-    """啟動卡牌對照表批次更新（ptcgtw variant_id → local card_id）"""
-    from services.deck_importer.card_mapping import run_mapping, get_mapping_status
-
-    data = request.json or {}
-    bot_count = int(data.get('bot_count', 5))
-    bot_count = max(1, bot_count)  # 最少 1，上限自行決定
-
-    success, message = run_mapping(worker_count=bot_count)
-    return jsonify({
-        'success': success,
-        'message': message,
-        'status': get_mapping_status()
-    })
+    from services.deck_importer.card_mapping import run_mapping
+    return _accepted(run_mapping(_payload().get('bot_count', 5), **_claim()))
 
 
 @main_bp.route('/api/admin/deck-mapping/status', methods=['GET'])
@@ -2445,7 +2370,7 @@ def get_deck_mapping_status():
     from services.deck_importer.card_mapping import get_mapping_status
     return jsonify({
         'success': True,
-        'status': get_mapping_status()
+        'status': jobs.progress(get_mapping_status(), 'jp_decks.mapping')
     })
 
 
@@ -2661,6 +2586,7 @@ def review_card_roles():
 
 @main_bp.route('/api/admin/card-roles/clear', methods=['POST'])
 @admin_required
+@_write_route('admin.clear_roles', 'admin:clear')
 def clear_card_roles():
     """清空指定狀態的佇列（pending/rejected）"""
     data = request.json or {}
@@ -2689,26 +2615,22 @@ def clear_card_roles():
 
 @main_bp.route('/api/admin/deck-update/daily', methods=['POST'])
 @admin_required
+@_job_errors
 def start_daily_update():
-    """啟動每日牌組更新（只匯入今日牌組）"""
-    from services.deck_importer.deck_updater import run_daily_update, get_update_status
-    data = request.json or {}
-    bot_count = int(data.get('bot_count', 3))
-    bot_count = max(1, bot_count)  # 最少 1，上限自行決定
-    success, message = run_daily_update(worker_count=bot_count)
-    return jsonify({'success': success, 'message': message, 'status': get_update_status()})
+    from services.deck_importer.deck_updater import start_shop
+    data = _payload()
+    return _accepted(start_shop('daily', data.get('bot_count', 3),
+                                **_claim()))
 
 
 @main_bp.route('/api/admin/deck-update/full', methods=['POST'])
 @admin_required
+@_job_errors
 def start_full_update():
-    """啟動完整牌組列表更新（先探測來源最後一頁，再由第 1 頁掃到最後一頁）"""
-    from services.deck_importer.deck_updater import run_full_update, get_update_status
-    data = request.json or {}
-    bot_count = int(data.get('bot_count', 5))
-    bot_count = max(1, bot_count)  # 最少 1，上限自行決定
-    success, message = run_full_update(worker_count=bot_count)
-    return jsonify({'success': success, 'message': message, 'status': get_update_status()})
+    from services.deck_importer.deck_updater import start_shop
+    data = _payload()
+    return _accepted(start_shop('full', data.get('bot_count', 5),
+                                **_claim()))
 
 
 @main_bp.route('/api/admin/deck-update/status', methods=['GET'])
@@ -2721,46 +2643,56 @@ def get_deck_update_status():
 
 @main_bp.route('/api/admin/deck-update/gap-fill', methods=['POST'])
 @admin_required
+@_job_errors
 def start_deck_gap_fill():
-    """手動觸發輪轉增量缺漏偵測（預設掃 10 頁，補齊從未匯入的牌組）"""
-    from services.deck_importer.deck_updater import run_gap_fill_update, get_update_status
-    data = request.json or {}
-    bot_count = int(data.get('bot_count', config.JP_DECK_AUTO_UPDATE_WORKERS))
-    pages = int(data.get('pages', config.JP_DECK_GAP_FILL_PAGES))
-    success, message = run_gap_fill_update(worker_count=bot_count, pages_per_run=pages)
-    return jsonify({'success': success, 'message': message, 'status': get_update_status()})
+    from services.deck_importer.deck_updater import start_shop
+    data = _payload()
+    return _accepted(start_shop('gap_fill', data.get('bot_count', 3),
+                                pages_per_run=data.get('pages', config.JP_DECK_GAP_FILL_PAGES), **_claim()))
 
 
 @main_bp.route('/api/admin/deck-update/detail-backfill', methods=['POST'])
 @admin_required
+@_job_errors
 def start_deck_detail_backfill():
-    """手動觸發詳情補齊：對 DB 中卡片資料缺失或超過 stale_days 天未更新的
-    牌組抓詳情（增量策略，上限 max_decks，避免打爆來源站）"""
-    from services.deck_importer.deck_updater import run_detail_backfill, get_update_status
-    data = request.json or {}
-    bot_count = max(1, int(data.get('bot_count', 3)))
-    max_decks = data.get('max_decks')
-    stale_days = data.get('stale_days')
-    success, message = run_detail_backfill(
-        worker_count=bot_count,
-        max_decks=int(max_decks) if max_decks else None,
-        stale_days=int(stale_days) if stale_days else None,
-    )
-    return jsonify({'success': success, 'message': message, 'status': get_update_status()})
+    from services.deck_importer.deck_updater import start_shop
+    data = _payload()
+    return _accepted(start_shop('detail_backfill', data.get('bot_count', 3),
+                                max_decks=data.get('max_decks'), stale_days=data.get('stale_days'), **_claim()))
 
 
 @main_bp.route('/api/admin/auto-update/runs', methods=['GET'])
 @admin_required
+@_job_errors
 def get_auto_update_runs():
     """查詢自動更新執行歷史（JP 牌組 / Limitless 的每次執行結果）"""
     from services.auto_update_runs import list_runs
     service = request.args.get('service')
     try:
-        limit = min(int(request.args.get('limit', 50)), 200)
+        limit = max(1, min(int(request.args.get('limit', 50)), 200))
     except (TypeError, ValueError):
         limit = 50
     runs = list_runs(service=service, limit=limit)
     return jsonify({'success': True, 'runs': runs, 'note': '時間為 UTC'})
+
+
+@main_bp.route('/api/admin/auto-update/jobs/<run_id>')
+@admin_required
+@_job_errors
+def update_job_status(run_id):
+    row = jobs.coordinator().get(run_id)
+    if not row:
+        return jsonify({'success': False, 'error': 'Unknown run'}), 404
+    row['summary'] = json.loads(row.pop('summary_json') or '{}')
+    return jsonify({'success': True, 'job': row})
+
+
+@main_bp.route('/api/admin/auto-update/jobs/<run_id>/cancel', methods=['POST'])
+@admin_required
+@_job_errors
+def cancel_update_job(run_id):
+    accepted = jobs.coordinator().cancel(run_id)
+    return jsonify({'success': accepted, 'cancel_requested': accepted, 'run_id': run_id}), 202 if accepted else 409
 
 
 @main_bp.route('/api/admin/data-health', methods=['GET'])
@@ -2790,10 +2722,10 @@ def ack_data_health():
 
 @main_bp.route('/api/admin/data-health/repair', methods=['POST'])
 @admin_required
+@_job_errors
 def start_data_health_repair():
-    from services.data_health import start_repair, get_status, latest_report
-    ok, message = start_repair(latest_report())
-    return jsonify({'success': ok, 'message': message, 'status': get_status()}), (200 if ok else 409)
+    from services.data_health import start_repair
+    return _accepted(start_repair(**_claim()), '已開始背景修復')
 
 
 @main_bp.route('/api/admin/provisional/extract', methods=['POST'])
@@ -2913,6 +2845,7 @@ def review_card_binding():
 
 @main_bp.route('/api/admin/deck-update/clear', methods=['POST'])
 @admin_required
+@_job_errors
 def clear_all_imported_decks():
     """刪除所有已匯入的牌組資料（imported_decks + deck_cards + deck_search_index）。
 
@@ -2927,26 +2860,24 @@ def clear_all_imported_decks():
         payload.get('clear_id_mapping', request.args.get('clear_id_mapping')),
         default=False,
     )
-    conn = database.get_db_connection()
-    if not conn:
-        return jsonify({'success': False, 'error': '資料庫錯誤'}), 500
-    try:
-        cursor = conn.cursor()
-        statements = build_clear_imported_decks_sql(clear_id_mapping=clear_mapping)
-        for sql in statements:
-            cursor.execute(sql)
-        conn.commit()
-        conn.close()
-        if clear_mapping:
-            message = '已清除所有日本牌組資料（deck_cards + id_mapping + imported_decks）'
-        else:
-            message = '已清除所有日本牌組資料（deck_cards + imported_decks）；id_mapping 已保留以維持 PTCG Live 匯出'
-        return jsonify({'success': True, 'message': message, 'id_mapping_cleared': clear_mapping})
-    except Exception as e:
-        print(f"Error: {e}")
-        conn.rollback()
-        conn.close()
-        return jsonify({'success': False, 'error': '伺服器內部錯誤，請稍後再試'}), 500
+
+    def clear():
+        conn = database.get_db_connection()
+        try:
+            cursor = conn.cursor()
+            # Match detail refresh order even if an old deployment is still draining.
+            if isinstance(getattr(conn, 'server_version', None), int):
+                cursor.execute('SELECT 1 FROM imported_decks ORDER BY id FOR UPDATE')
+            for sql in build_clear_imported_decks_sql(clear_id_mapping=clear_mapping):
+                cursor.execute(sql)
+            conn.commit()
+            return jobs.result(updated=1, id_mapping_cleared=clear_mapping,
+                               message='已清除日本牌組資料；' + ('已清除' if clear_mapping else '保留') + ' id_mapping')
+        finally:
+            if conn:
+                conn.close()
+    result = jobs.run('admin.clear', 'admin:clear', clear, params={'clear_id_mapping': clear_mapping}, **_claim())
+    return jsonify(result) if result['success'] else (jsonify(result), 500)
 
 
 # ==========================================
@@ -3050,6 +2981,7 @@ def revise_limitless_meta_brief(combo_key):
 
 @main_bp.route('/api/admin/limitless-meta/reset', methods=['POST'])
 @admin_required
+@_write_route('admin.reset_meta', 'admin:reset')
 def reset_limitless_meta_data():
     from services.limitless_decks.meta_field import reset_meta_data
 
@@ -3151,11 +3083,10 @@ def import_limitless_deck(deck_id):
 
 @main_bp.route('/api/admin/limitless/update/start', methods=['POST'])
 @admin_required
+@_job_errors
 def start_limitless_update():
-    from services.limitless_decks.updater import get_status, start_update
-
-    success, message = start_update(request.json or {})
-    return jsonify({'success': success, 'message': message, 'status': get_status()})
+    from services.limitless_decks.updater import start_update
+    return _accepted(start_update(_payload(), **_claim()))
 
 
 @main_bp.route('/api/admin/limitless/update/status', methods=['GET'])
@@ -3163,59 +3094,49 @@ def start_limitless_update():
 def get_limitless_update_status():
     from services.limitless_decks.updater import get_status
 
-    return jsonify({'success': True, 'status': get_status()})
+    return jsonify({'success': True, 'status': jobs.progress(get_status(), 'limitless')})
 
 
 @main_bp.route('/api/admin/limitless/update/indexes', methods=['POST'])
 @admin_required
+@_job_errors
 def refresh_limitless_indexes():
-    from services.limitless_decks.updater import refresh_indexes
+    from services.limitless_decks.updater import refresh_indexes, validated_options
+    data = validated_options(_payload())
 
-    data = request.json or {}
-    try:
-        result = refresh_indexes(
-            regions=data.get('regions') or ['global', 'jp'],
-            max_tournaments=data.get('max_tournaments'),
-        )
-        return jsonify({'success': True, 'result': result})
-    except Exception as e:
-        print(f"Error: {e}")
-        return jsonify({'success': False, 'error': '伺服器內部錯誤，請稍後再試'}), 500
+    def work():
+        index = refresh_indexes(data['regions'], data.get('max_tournaments'),
+                                max_pages_per_region=data.get('max_index_pages_per_region'),
+                                max_tournaments_per_region=data.get('max_tournaments_per_region'))
+        return jobs.result(updated=index['tournaments'], failed=int(not index['tournaments']), **index)
+    return _limitless_response('indexes', work, data)
+
+
+def _limitless_response(kind, work, data):
+    result = jobs.run('limitless.' + kind, 'decks:limitless', work, params=data, **_claim())
+    return jsonify({'success': result['success'], 'run_id': result['run_id'], 'result': result,
+                    'error': None if result['success'] else result['message']}), 200 if result['success'] else 502
 
 
 @main_bp.route('/api/admin/limitless/update/tournament/<path:tournament_id>', methods=['POST'])
 @admin_required
+@_job_errors
 def update_limitless_tournament(tournament_id):
-    from services.limitless_decks.updater import update_tournament
-
-    data = request.json or {}
-    try:
-        result = update_tournament(
-            tournament_id,
-            include_bling=bool(data.get('include_bling', False)),
-            stale_hours=int(data.get('stale_hours', 0) or 0),
-            max_decks=data.get('max_decks'),
-            use_tcgdex=_parse_bool_flag(data.get('use_tcgdex'), default=True),
-        )
-        return jsonify({'success': True, 'result': result})
-    except Exception as e:
-        print(f"Error: {e}")
-        return jsonify({'success': False, 'error': '伺服器內部錯誤，請稍後再試'}), 500
+    from services.limitless_decks.updater import update_tournament, validated_options
+    data = validated_options({'stale_hours': 0, **_payload()})
+    return _limitless_response('tournament', lambda: update_tournament(
+        tournament_id, data['include_bling'], data['stale_hours'], data.get('max_decks'),
+        use_tcgdex=data['use_tcgdex']), dict(data, tournament_id=tournament_id))
 
 
 @main_bp.route('/api/admin/limitless/update/deck/<path:deck_id>', methods=['POST'])
 @admin_required
+@_job_errors
 def update_limitless_deck(deck_id):
-    from services.limitless_decks.updater import update_deck
-
-    data = request.json or {}
-    try:
-        result = update_deck(deck_id, include_bling=bool(data.get('include_bling', False)),
-                             use_tcgdex=_parse_bool_flag(data.get('use_tcgdex'), default=True))
-        return jsonify({'success': True, 'result': result})
-    except Exception as e:
-        print(f"Error: {e}")
-        return jsonify({'success': False, 'error': '伺服器內部錯誤，請稍後再試'}), 500
+    from services.limitless_decks.updater import update_deck, validated_options
+    data = validated_options(_payload())
+    return _limitless_response('deck', lambda: update_deck(deck_id, data['include_bling'],
+        use_tcgdex=data['use_tcgdex']), dict(data, deck_id=deck_id))
 
 
 @main_bp.route('/api/admin/limitless/rematch/stats')
@@ -3232,21 +3153,12 @@ def limitless_rematch_stats():
 
 @main_bp.route('/api/admin/limitless/rematch/start', methods=['POST'])
 @admin_required
+@_job_errors
 def start_limitless_rematch():
     from services.limitless_decks.rematcher import start_rematch
-
-    data = request.json or {}
-    try:
-        success, message, status = start_rematch(
-            deck_ids=data.get('deck_ids'),
-            limit=data.get('limit'),
-            use_tcgdex=_parse_bool_flag(data.get('use_tcgdex')),
-            languages=data.get('languages'),
-        )
-        return jsonify({'success': success, 'message': message, 'status': status})
-    except Exception as e:
-        print(f"Error: {e}")
-        return jsonify({'success': False, 'error': '伺服器內部錯誤，請稍後再試'}), 500
+    data = _payload()
+    return _accepted(start_rematch(data.get('deck_ids'), data.get('limit'), data.get('use_tcgdex'),
+                                   data.get('languages'), **_claim()))
 
 
 @main_bp.route('/api/admin/limitless/rematch/status')
@@ -3254,7 +3166,7 @@ def start_limitless_rematch():
 def limitless_rematch_status():
     from services.limitless_decks.rematcher import get_status
 
-    return jsonify({'success': True, 'status': get_status()})
+    return jsonify({'success': True, 'status': jobs.progress(get_status(), 'limitless.rematch')})
 
 
 @main_bp.route('/api/admin/limitless/rematch/stop', methods=['POST'])
@@ -3263,7 +3175,7 @@ def stop_limitless_rematch():
     from services.limitless_decks.rematcher import stop_rematch, get_status
 
     success, message = stop_rematch()
-    return jsonify({'success': success, 'message': message, 'status': get_status()})
+    return jsonify({'success': success, 'message': message, 'status': jobs.progress(get_status(), 'limitless.rematch')})
 
 
 def _deck_variant_aliases(conn, *, card_ids=(), variant_ids=()):
@@ -3558,40 +3470,35 @@ def get_japanese_deck_content(deck_code):
 
         missing_cards = []
         fallback_count = 0
-        resolver_session = requests.Session()
-        resolver_session.headers.update({
-            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
-        })
-        try:
-            for item in card_list:
-                variant_id = item.get('id')
-                count = item.get('c', 1)
-                if not variant_id:
-                    continue
+        conn.close()
+        prefetched = prefetch_variants(item.get('id') for item in card_list)
+        conn = database.get_db_connection()
+        cursor = conn.cursor()
+        for item in card_list:
+            variant_id = item.get('id')
+            count = item.get('c', 1)
+            if not variant_id:
+                continue
 
-                resolved = resolve_variant(
-                    cursor,
-                    variant_id,
-                    session=resolver_session,
-                    write_mapping=True,
-                )
-                if resolved.get('card_row'):
-                    if resolved.get('source') not in ('id_mapping', 'identity_hub'):
-                        fallback_count += 1
-                    output_cards.extend(card_row_to_payload(
-                        resolved['card_row'],
-                        count=count,
-                        include_logic=True,
-                        logic_loader=database.get_card_logic,
-                    ))
-                elif resolved.get('missing'):
-                    missing = dict(resolved['missing'])
-                    missing['count'] = count
-                    missing_cards.append(missing)
-            conn.commit()
-        finally:
-            resolver_session.close()
-
+            resolved = resolve_variant(
+                cursor,
+                variant_id,
+                prefetched=prefetched,
+                write_mapping=False,
+            )
+            if resolved.get('card_row'):
+                if resolved.get('source') not in ('id_mapping', 'identity_hub'):
+                    fallback_count += 1
+                output_cards.extend(card_row_to_payload(
+                    resolved['card_row'],
+                    count=count,
+                    include_logic=True,
+                    logic_loader=database.get_card_logic,
+                ))
+            elif resolved.get('missing'):
+                missing = dict(resolved['missing'])
+                missing['count'] = count
+                missing_cards.append(missing)
         conn.close()
 
         return jsonify({
@@ -3701,7 +3608,8 @@ def convert_to_live():
         conn.rollback()  # end this route's read-only transaction before waiting on PHP
         payload = [{'variant_id': vid, 'copies': item['count'], 'debug_name': item['name']}]
         try:
-            response = requests.post('https://ptcgtw.shop/index_function/api/19_ptcgtw_to_live_api.php',
+            response = update_http.request('https://ptcgtw.shop/index_function/api/19_ptcgtw_to_live_api.php',
+                                     session=requests, method='post', attempts=1,
                                      json=payload, timeout=10, headers={
                                          'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)',
                                          'Content-Type': 'application/json'})

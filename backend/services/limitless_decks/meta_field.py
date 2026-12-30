@@ -148,25 +148,6 @@ STAPLE_FAMILIES = set(_STAPLE_NAMES) | set(_STAPLE_NAMES.values())
 _CACHE_TTL_MINUTES = 20
 
 
-def ensure_schema(conn=None) -> None:
-    owns = conn is None
-    conn = conn or database.get_db_connection()
-    if not conn:
-        return
-    try:
-        cursor = conn.cursor()
-        cursor.execute(SCHEMA_SQL)
-        if owns:
-            conn.commit()
-    except Exception:
-        if owns:
-            conn.rollback()
-        raise
-    finally:
-        if owns and conn:
-            conn.close()
-
-
 def _norm(name: str) -> str:
     text = str(name or "")
     text = re.sub(r"[\'’].+$", "", text)
@@ -481,7 +462,6 @@ def _official_label(archetype: str | None) -> str:
 
 
 def build_field_stats(days: int = 30, fmt: str = "standard", use_cache: bool = True) -> dict[str, Any]:
-    ensure_schema()
     start, end = _window_bounds(days)
     cache_key = f"field:{start}:{end}:{fmt}"
     conn = database.get_db_connection()
@@ -628,7 +608,6 @@ def build_field_stats(days: int = 30, fmt: str = "standard", use_cache: bool = T
 
 
 def list_briefs() -> dict[str, Any]:
-    ensure_schema()
     conn = database.get_db_connection()
     if not conn:
         return {"success": False, "error": "database unavailable", "briefs": []}
@@ -656,7 +635,6 @@ def list_briefs() -> dict[str, Any]:
 
 
 def get_brief(combo_key: str) -> dict[str, Any]:
-    ensure_schema()
     conn = database.get_db_connection()
     if not conn:
         return {"success": False, "error": "database unavailable"}
@@ -686,7 +664,6 @@ def _serialize_brief_row(row: dict[str, Any]) -> dict[str, Any]:
 
 def update_brief(combo_key: str, analysis: dict[str, Any] | None = None, label_zh: str | None = None, note: str = "") -> dict[str, Any]:
     """Create or overwrite a stored brief analysis. Manual edits win."""
-    ensure_schema()
     key = str(combo_key or "").strip()
     if not key:
         return {"success": False, "error": "missing combo_key"}
@@ -879,7 +856,6 @@ def revise_brief_with_ai(combo_key: str, message: str) -> dict[str, Any]:
 
 def run_monthly_briefs(days: int = 30, quota: int = 20, fmt: str = "standard") -> dict[str, Any]:
     """Fill up to `quota` NEW combo briefs from current window ranking. Never re-analyze stored keys."""
-    ensure_schema()
     field = build_field_stats(days=days, fmt=fmt, use_cache=False)
     if not field.get("success"):
         return field
@@ -1462,7 +1438,6 @@ def annotate_brief_with_ai(combo_key: str) -> dict[str, Any]:
 
 def reset_meta_data() -> dict[str, Any]:
     """Wipe cached field stats and all stored briefs. Limitless decklists stay."""
-    ensure_schema()
     conn = database.get_db_connection()
     if not conn:
         return {"success": False, "error": "database unavailable"}

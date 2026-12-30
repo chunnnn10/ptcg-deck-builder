@@ -44,7 +44,7 @@ jobs:
       - name: Sync code
         run: |
           set -euo pipefail
-          rsync -az --delete --partial \
+          rsync -az --checksum --delete --partial \
             --exclude='.env' \
             --exclude='.env.local' \
             --exclude='.env.production' \
@@ -52,7 +52,7 @@ jobs:
             --exclude='.github' \
             --exclude='.reasonix' \
             --exclude='.codex' \
-            --exclude='data' \
+            --exclude='/data/' \
             --exclude='__pycache__' \
             --exclude='.pytest_cache' \
             --exclude='.mypy_cache' \
@@ -62,6 +62,7 @@ jobs:
             --exclude='build' \
             --exclude='*.pyc' \
             --exclude='*.dump' \
+            --include='/backend/migrations/*.sql' \
             --exclude='*.sql' \
             --exclude='*.backup' \
             --exclude='*.zip' \
@@ -78,8 +79,8 @@ jobs:
             set -e
             cd '$VPS_PATH'
             docker compose --env-file .env.production -f docker-compose.prod.yml -f docker-compose.prod.local.yml up -d --build db ptcg-web
-            for i in \$(seq 1 30); do
-              if curl -fsS http://127.0.0.1:5577/api/decks/japanese/list?page=1 > /dev/null; then
+            for i in \$(seq 1 60); do
+              if curl --max-time 8 -fsS http://127.0.0.1:5577/api/ready > /dev/null; then
                 echo 'API verification passed.'
                 exit 0
               fi

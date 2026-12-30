@@ -4,102 +4,27 @@ import psycopg2
 import psycopg2.extras
 import config
 from services.limitless_decks.schema import LIMITLESS_SCHEMA_SQL
-from services.card_identity.schema import ensure_identity_schema
+from migration_bundle import migrations, DIRECTORY
 from services.ai_assistant.schema import ai_schema_sql
 
 # 使用 RealDictCursor 讓查詢結果可以像 dict 一樣用 column name 取值
 def get_db_connection():
     try:
-        conn = psycopg2.connect(config.DATABASE_URL)
+        from services.update_jobs import guard_connection
+        if not config.DATABASE_URL:
+            raise RuntimeError('DATABASE_URL is required')
+        conn = psycopg2.connect(config.DATABASE_URL, connect_timeout=5,
+            options='-c timezone=UTC -c lock_timeout=3000 -c statement_timeout=30000 -c idle_in_transaction_session_timeout=60000')
         conn.cursor_factory = psycopg2.extras.RealDictCursor
         conn.autocommit = False
-        return conn
+        return guard_connection(conn)
     except Exception as e:
         print(f"DB Connection Error: {e}")
         return None
 
 
-def _ensure_expansion_table_ready(cursor, table):
-    """冪等地令系列表具備 sort_order 欄位同 set_code 唯一約束，並清走重複行。
-
-    生產環境舊庫可能冇 sort_order 欄位又或者有重複 set_code（早期冇唯一約束造成），
-    會令之後所有 UPSERT 靜默失敗。呢個函式每次 sync 前都可以安全重跑。
-
-    用 SAVEPOINT 隔離每個步驟，任何一步失敗只回滾該步，唔會拖冧外層交易
-    （例如 init_db 嘅單一交易，裡面仲有其他未 commit 嘅 DDL）。
-    """
-    def _run(sql):
-        try:
-            cursor.execute("SAVEPOINT _ensure_exp")
-        except Exception:
-            return
-        try:
-            cursor.execute(sql)
-            cursor.execute("RELEASE SAVEPOINT _ensure_exp")
-        except Exception:
-            try:
-                cursor.execute("ROLLBACK TO SAVEPOINT _ensure_exp")
-                cursor.execute("RELEASE SAVEPOINT _ensure_exp")
-            except Exception:
-                pass
-
-    _run(f"ALTER TABLE {table} ADD COLUMN IF NOT EXISTS sort_order INTEGER DEFAULT 999999")
-    # 移除重複 set_code，保留 last_updated 最新嘅一行（時間相同時保留實體位置較後者）
-    _run(
-        f"""
-        DELETE FROM {table} a
-        USING {table} b
-        WHERE a.set_code = b.set_code
-          AND (
-                a.last_updated < b.last_updated
-             OR (a.last_updated = b.last_updated AND a.ctid < b.ctid)
-          )
-        """
-    )
-    # 保證 set_code 有唯一索引，令 ON CONFLICT (set_code) 生效
-    _run(f"CREATE UNIQUE INDEX IF NOT EXISTS {table}_set_code_key ON {table} (set_code)")
-
-    if table == 'jp_expansion_sets':
-        # Phase 1：jp_expansion_sets.set_code 係官方搜尋頁 JS 嘅數字 pg（如 "954"），
-        # 但 jp_cards.set_code 係詳情頁 /ex/M5/ 嘅網址 slug（如 "M5"）。
-        # 保留 set_code（= pg，現有 API / crawl_expansion_card_ids 仍用佢做 ?pg=）
-        # 同時新增 pg_id（明確嘅官方數字 ID）同 card_set_code（對應 jp_cards.set_code 嘅 slug）。
-        for sql in JP_EXPANSION_PHASE1_DDL:
-            _run(sql)
-
-
-# Phase 1 (migration 005)：jp_expansion_sets 雙鍵欄位，database.py 同
-# migrations/005_phase1_stability_fixes.sql 必須保持一致。
-JP_EXPANSION_PHASE1_DDL = (
-    "ALTER TABLE jp_expansion_sets ADD COLUMN IF NOT EXISTS pg_id VARCHAR",
-    "ALTER TABLE jp_expansion_sets ADD COLUMN IF NOT EXISTS card_set_code VARCHAR",
-    "UPDATE jp_expansion_sets SET pg_id = set_code WHERE pg_id IS NULL OR pg_id = ''",
-    # 非數字 pg（如 SV-P / M-P）本身已經係 slug
-    """
-    UPDATE jp_expansion_sets SET card_set_code = UPPER(set_code)
-    WHERE COALESCE(card_set_code, '') = ''
-      AND set_code !~ '^[0-9]+$'
-      AND COALESCE(set_code, '') <> ''
-    """,
-    "CREATE INDEX IF NOT EXISTS idx_jp_expansion_sets_card_set_code ON jp_expansion_sets (UPPER(card_set_code))",
-    # 舊資料回填：jp_cards.set_name（詳情頁擴充包連結文字）同官方 label 相同時，
-    # 取該系列最多卡牌使用嘅 slug 作為 card_set_code。
-    """
-    UPDATE jp_expansion_sets s
-    SET card_set_code = m.card_set_code
-    FROM (
-        SELECT DISTINCT ON (c.set_name) c.set_name, UPPER(c.set_code) AS card_set_code
-        FROM jp_cards c
-        WHERE COALESCE(c.set_name, '') <> '' AND COALESCE(c.set_code, '') <> ''
-        GROUP BY c.set_name, UPPER(c.set_code)
-        ORDER BY c.set_name, COUNT(*) DESC, UPPER(c.set_code)
-    ) m
-    WHERE COALESCE(s.card_set_code, '') = ''
-      AND COALESCE(s.set_name, '') <> ''
-      AND m.set_name = s.set_name
-    """,
-)
-
+# Compatibility with Phase 1 tooling; do not keep a second copy of the DDL.
+JP_EXPANSION_PHASE1_DDL = tuple(p.read_text(encoding='utf8') for p in DIRECTORY.glob('005_*.sql'))
 
 # 判斷「某 jp_expansion_sets 行 (alias s) 已經有 jp_cards (alias c) 收錄」嘅共用條件。
 # 優先用 card_set_code slug；兼容舊行（set_code 本身已經係 slug，例如 SV-P）及以
@@ -109,104 +34,6 @@ JP_EXPANSION_CARD_MATCH_SQL = """(
     OR UPPER(c.set_code) = UPPER(s.set_code)
     OR (COALESCE(s.set_name, '') <> '' AND c.set_name = s.set_name)
 )"""
-
-
-def ensure_expansion_table(table):
-    """對外版本：開自己嘅連線去整理指定系列表。回傳是否成功。"""
-    if table not in ('expansion_sets', 'jp_expansion_sets'):
-        return False
-    conn = get_db_connection()
-    if not conn:
-        return False
-    try:
-        cursor = conn.cursor()
-        _ensure_expansion_table_ready(cursor, table)
-        conn.commit()
-        return True
-    except Exception as e:
-        try:
-            conn.rollback()
-        except Exception:
-            pass
-        print(f"ensure_expansion_table({table}) failed: {e}")
-        return False
-    finally:
-        conn.close()
-
-
-def _ensure_schema_integrity(cursor):
-    """冪等修復生產庫嘅 schema 漂移（每次啟動都可安全重跑）：
-    1. jp_cards.set_total 欄位（crawler 一直寫入，但舊 schema 從未建立）
-    2. deck_cards.deck_id 外鍵必須係 ON DELETE CASCADE
-    3. deck_search_index 必須有 (deck_id, card_name) 唯一索引，令 ON CONFLICT DO NOTHING 生效
-
-    每個步驟用 SAVEPOINT 隔離，任何一步失敗只回滾該步，唔會拖凷 init_db 嘅外層交易。
-    """
-    def _run(sql):
-        try:
-            cursor.execute("SAVEPOINT _ensure_schema")
-        except Exception:
-            return
-        try:
-            cursor.execute(sql)
-            cursor.execute("RELEASE SAVEPOINT _ensure_schema")
-        except Exception:
-            try:
-                cursor.execute("ROLLBACK TO SAVEPOINT _ensure_schema")
-                cursor.execute("RELEASE SAVEPOINT _ensure_schema")
-            except Exception:
-                pass
-
-    # 1) jp_cards.set_total（卡牌總張數字串，如 "081"）
-    _run("ALTER TABLE jp_cards ADD COLUMN IF NOT EXISTS set_total VARCHAR")
-
-    # 2) deck_cards.deck_id -> imported_decks(id) ON DELETE CASCADE
-    _run("""
-        DO $$
-        DECLARE r RECORD;
-        BEGIN
-            IF to_regclass('public.deck_cards') IS NULL
-               OR to_regclass('public.imported_decks') IS NULL THEN
-                RETURN;
-            END IF;
-            FOR r IN
-                SELECT c.conname
-                FROM pg_constraint c
-                JOIN pg_class t ON t.oid = c.conrelid
-                JOIN pg_attribute a ON a.attrelid = t.oid AND a.attnum = ANY(c.conkey)
-                WHERE t.relname = 'deck_cards'
-                  AND c.contype = 'f'
-                  AND a.attname = 'deck_id'
-                  AND c.confdeltype <> 'c'
-            LOOP
-                EXECUTE format('ALTER TABLE deck_cards DROP CONSTRAINT %I', r.conname);
-            END LOOP;
-            IF NOT EXISTS (
-                SELECT 1
-                FROM pg_constraint c
-                JOIN pg_class t ON t.oid = c.conrelid
-                JOIN pg_attribute a ON a.attrelid = t.oid AND a.attnum = ANY(c.conkey)
-                WHERE t.relname = 'deck_cards'
-                  AND c.contype = 'f'
-                  AND a.attname = 'deck_id'
-                  AND c.confdeltype = 'c'
-            ) THEN
-                ALTER TABLE deck_cards
-                    ADD CONSTRAINT deck_cards_deck_id_fkey
-                    FOREIGN KEY (deck_id) REFERENCES imported_decks(id) ON DELETE CASCADE NOT VALID;
-            END IF;
-        END $$;
-    """)
-
-    # 3) deck_search_index 去重 + 唯一索引
-    _run("""
-        DELETE FROM deck_search_index a
-        USING deck_search_index b
-        WHERE a.deck_id = b.deck_id
-          AND a.card_name = b.card_name
-          AND a.ctid < b.ctid
-    """)
-    _run("CREATE UNIQUE INDEX IF NOT EXISTS uq_deck_search_index_deck_card ON deck_search_index (deck_id, card_name)")
 
 
 # ==========================================
@@ -701,15 +528,88 @@ def restore_workspace_timeline(item_id, user_id, timeline_id):
     finally:
         conn.close()
 
-def init_db():
-    """Called by app.py on startup — ensure tables exist."""
+def _verify(cursor, bundle):
+    cursor.execute('SELECT name,checksum FROM schema_migrations')
+    if {r['name']: r['checksum'] for r in cursor.fetchall()} != {k: v[0] for k, v in bundle.items()}:
+        raise RuntimeError('Missing, modified or unknown migrations')
+    for table, columns in {
+        'rate_limit_events': 'action,ip,ts',
+        'anon_quota': 'ip,day,count',
+        'processed_cards': 'predicates,source_text_hash,extractor_version',
+        'expansion_sets': 'set_code,set_name,series,sort_order,last_updated,checked_at',
+        'jp_expansion_sets': 'set_code,set_name,series,sort_order,last_updated,pg_id,card_set_code',
+        'jp_cards': 'source_system,set_total',
+        'logical_cards': ('logical_card_key,card_supertype,card_subtype,canonical_jp_name,canonical_tw_name,'
+                          'canonical_en_name,hp,element_type,stage,regulation_marks,rules_fingerprint,'
+                          'processed_card_id,metadata_json,created_at,updated_at'),
+        'card_printings': ('logical_card_key,printing_id,region,source_system,set_code,set_number,normalized_number,'
+                           'jp_pivot_key,regulation_mark,rarity,artist,image_url,local_image_path,is_provisional,'
+                           'legacy_card_id,created_at,updated_at'),
+        'external_card_aliases': ('id,source,external_key,printing_id,logical_card_key,locale,display_name,'
+                                 'set_code,set_number,extra_json,confidence,updated_at'),
+        'card_locale_bindings': ('id,source_key,source_lang,source_set_code,source_set_number,source_name,'
+                                'tw_card_id,tw_name,tw_set_code,tw_set_number,status,method,context,reviewed_by,'
+                                'reviewed_at,created_at,updated_at,printing_id,logical_card_key'),
+        'id_mapping': 'external_variant_id,local_card_id,confidence,score,matched_at,match_detail,source',
+        'update_job_runs': ('run_id,pipeline,scope,slot_key,idempotency_key,params_hash,trigger_source,actor,status,'
+                            'epoch,attempt,retry_at,cancel_requested_at,started_at,finished_at,planned_count,'
+                            'committed_inserted,committed_updated,verified_unchanged,quarantined_count,'
+                            'failed_count,pending_count,summary_json,error_message,created_at,updated_at'),
+        'update_resource_leases': 'scope,owner_id,run_id,epoch,acquired_at,lease_until,heartbeat_at,metadata_json',
+        'update_job_attempts': 'run_id,attempt,epoch,status,finished_at,summary_json',
+        'update_cursors': 'source,next_page',
+        'update_host_limits': 'host,next_at,permits',
+        'auto_update_runs': 'id,run_id,attempt,service,kind,success,message,started_at,finished_at,stats_json,failure_count',
+        'imported_decks': 'card_list,updated_at',
+        'limitless_deck_cards': 'deck_id,mode,language',
+    }.items():
+        cursor.execute(f'SELECT {columns} FROM {table} LIMIT 0')
+    for index in ('uq_update_job_slot','uq_update_job_idempotency','uq_deck_search_index_deck_card',
+                  'idx_update_job_active','idx_id_mapping_confidence','idx_jp_expansion_sets_card_set_code'):
+        cursor.execute('SELECT 1 FROM pg_index WHERE indexrelid=%s::regclass AND indisvalid', (index,))
+        if not cursor.fetchone():
+            raise RuntimeError(f'Missing required index {index}')
+
+
+def verify_schema():
     conn = get_db_connection()
     if not conn:
-        print("Cannot connect to DB for init.")
-        return
+        raise RuntimeError('Database unavailable')
+    try:
+        _verify(conn.cursor(), migrations())
+    finally:
+        conn.close()
+
+
+def init_db():
+    """Serialize the base schema, versioned upgrades and readiness in ONE transaction."""
+    bundle = migrations()
+    conn = get_db_connection()
+    if not conn:
+        raise RuntimeError('Database unavailable during initialization')
     try:
         cursor = conn.cursor()
-
+        cursor.execute("SET LOCAL lock_timeout = '20s'; SET LOCAL statement_timeout = '120s'")
+        cursor.execute('SELECT pg_advisory_xact_lock(2026123001)')
+        cursor.execute("""CREATE TABLE IF NOT EXISTS schema_migrations (
+            name TEXT PRIMARY KEY, checksum TEXT NOT NULL, applied_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP)""")
+        cursor.execute('SELECT name,checksum FROM schema_migrations')
+        applied = {r['name']: r['checksum'] for r in cursor.fetchall()}
+        if (set(applied) != set(list(bundle)[:len(applied)]) or
+                any(bundle.get(k, (None,))[0] != v for k, v in applied.items())):
+            raise RuntimeError('Modified or missing applied migration')
+        if len(applied) == len(bundle):
+            # Never rerun legacy ALTERs or re-create empty tables over a damaged installation.
+            _verify(cursor, bundle)
+            conn.commit()
+            return
+        # Support installations predating both initializers, before creating indexes.
+        cursor.execute("""ALTER TABLE IF EXISTS cards
+            ADD COLUMN IF NOT EXISTS japanese_name VARCHAR, ADD COLUMN IF NOT EXISTS evolution_stage VARCHAR,
+            ADD COLUMN IF NOT EXISTS evolves_from VARCHAR, ADD COLUMN IF NOT EXISTS set_code VARCHAR,
+            ADD COLUMN IF NOT EXISTS set_name VARCHAR, ADD COLUMN IF NOT EXISTS set_number VARCHAR,
+            ADD COLUMN IF NOT EXISTS jp_id VARCHAR, ADD COLUMN IF NOT EXISTS regulation_flags VARCHAR,
+            ADD COLUMN IF NOT EXISTS regulation_mark VARCHAR DEFAULT '', ADD COLUMN IF NOT EXISTS description TEXT DEFAULT ''""")
         cursor.execute("""
         CREATE TABLE IF NOT EXISTS cards (
             card_id VARCHAR PRIMARY KEY,
@@ -822,7 +722,6 @@ def init_db():
             last_updated TIMESTAMP DEFAULT CURRENT_TIMESTAMP
         )
         """)
-        _ensure_expansion_table_ready(cursor, 'expansion_sets')
 
         cursor.execute("""
         CREATE TABLE IF NOT EXISTS jp_cards (
@@ -879,7 +778,6 @@ def init_db():
             card_set_code VARCHAR
         )
         """)
-        _ensure_expansion_table_ready(cursor, 'jp_expansion_sets')
 
         cursor.execute("""
         CREATE TABLE IF NOT EXISTS imported_decks (
@@ -1057,7 +955,16 @@ def init_db():
         """)
 
         cursor.execute(LIMITLESS_SCHEMA_SQL)
-        cursor.execute(ai_schema_sql())
+        from services.limitless_decks.meta_field import SCHEMA_SQL
+        cursor.execute(SCHEMA_SQL)
+        cursor.execute("SELECT 1 FROM pg_available_extensions WHERE name='pg_trgm'")
+        if cursor.fetchone():
+            cursor.execute('CREATE EXTENSION IF NOT EXISTS pg_trgm')
+        cursor.execute("SELECT 1 FROM pg_available_extensions WHERE name='vector'")
+        vector = bool(cursor.fetchone())
+        cursor.execute(ai_schema_sql(vector=vector))
+        if not vector:
+            print('Optional pgvector unavailable: embedding search disabled', flush=True)
 
         cursor.execute("""
         CREATE TABLE IF NOT EXISTS data_health_reports (
@@ -1107,13 +1014,14 @@ def init_db():
         CREATE INDEX IF NOT EXISTS idx_provisional_cards_name
         ON provisional_cards(name)
         """)
-        ensure_identity_schema(conn)  # 006 includes the legacy locale table
-        _ensure_schema_integrity(cursor)
-
+        for name, (checksum, sql) in bundle.items():
+            if name not in applied:
+                cursor.execute(sql)
+                cursor.execute('INSERT INTO schema_migrations(name,checksum) VALUES (%s,%s)', (name, checksum))
+        _verify(cursor, bundle)
         conn.commit()
-        print("Database initialized successfully.")
-    except Exception as e:
+    except BaseException:
         conn.rollback()
-        print(f"Init DB Error: {e}")
+        raise
     finally:
         conn.close()

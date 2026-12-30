@@ -3,54 +3,38 @@
 auto_update_runs 表，供 admin 檢視與排錯。時間統一以 UTC 字串記錄。
 """
 import json
-import time
 
-import database
-
-
-def _utc_now_str(epoch=None):
-    return time.strftime('%Y-%m-%d %H:%M:%S', time.gmtime(epoch if epoch is not None else time.time()))
+from services.card_identity import _db
 
 
-def record_run(service, kind, success, message, stats=None, failure_count=0,
-               started_at=None, finished_at=None):
-    """記錄一次自動更新的執行結果。
-    service: 'jp_decks' / 'limitless'
-    started_at / finished_at: epoch 秒（None 表示取當前 UTC 時間）
-    """
-    conn = database.get_db_connection()
-    if not conn:
-        print(f"[auto_update_runs] record_run failed: no DB connection", flush=True)
-        return
-    try:
-        cursor = conn.cursor()
-        cursor.execute("""
-            INSERT INTO auto_update_runs
-                (service, kind, started_at, finished_at, success, message, stats_json, failure_count)
-            VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
-        """, (
-            service,
-            kind or '',
-            _utc_now_str(started_at) if started_at else None,
-            _utc_now_str(finished_at) if finished_at else None,
-            bool(success),
-            message or '',
-            json.dumps(stats or {}, ensure_ascii=False),
-            int(failure_count or 0),
-        ))
-        conn.commit()
-    except Exception as e:
-        conn.rollback()
-        print(f"[auto_update_runs] record_run failed: {e}", flush=True)
-    finally:
-        conn.close()
+def project(cursor, row, finished, stats, summary):
+    """Compatibility projection: same transaction and exact snapshot as the job."""
+    service, _, kind = row['pipeline'].partition('.')
+    _db.execute(cursor, """INSERT INTO auto_update_runs
+        (run_id,attempt,service,kind,started_at,finished_at,success,message,stats_json,failure_count)
+        VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
+        (row['run_id'], row['attempt'], service[:32], (stats.get('mode') or kind or 'daily')[:32],
+         row['started_at'] or row['created_at'], finished, stats['success'], stats['message'], summary,
+         stats['failed_count'] + stats['pending_count'] + stats['quarantined_count']))
+
+
+def record_run(service, kind, success, message, stats=None, failure_count=0, **kwargs):
+    """Compatibility for legacy callers; managed stages return results instead."""
+    from services import update_jobs as jobs
+    def work():
+        return jobs.result(updated=int(success), failed=max(int(not success), failure_count),
+                           message=message, mode=kind, legacy=stats or {})
+    if jobs.current():
+        return work()
+    return jobs.run(service, 'decks:all', work)
 
 
 def list_runs(service=None, limit=50):
     """列出最近的執行記錄（時間為 UTC）。"""
+    import database
     conn = database.get_db_connection()
     if not conn:
-        return []
+        raise RuntimeError('History database unavailable')
     try:
         cursor = conn.cursor()
         if service:
@@ -72,7 +56,7 @@ def list_runs(service=None, limit=50):
             except Exception:
                 pass
             result.append({
-                'id': row['id'],
+                'id': row['id'], 'run_id': row.get('run_id'), 'attempt': row.get('attempt'),
                 'service': row['service'],
                 'kind': row['kind'],
                 'started_at': row['started_at'],
@@ -83,8 +67,5 @@ def list_runs(service=None, limit=50):
                 'stats': stats,
             })
         return result
-    except Exception as e:
-        print(f"[auto_update_runs] list_runs failed: {e}", flush=True)
-        return []
     finally:
         conn.close()

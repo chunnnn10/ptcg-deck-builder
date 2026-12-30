@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+from contextlib import closing
 import threading
+from services import update_jobs as jobs
 import time
 import traceback
 from collections.abc import Callable
@@ -14,9 +16,9 @@ from . import parser
 from .repository import (
     create_mappings_for_deck,
     deck_needs_fetch,
-    ensure_schema,
     log_event,
     recent_logs,
+    prefetch_tcgdex,
     save_decklist,
     upsert_deck_metadata,
     upsert_tournament_deck_entry,
@@ -95,12 +97,10 @@ class UpdateState:
                 "decks_failed": self.decks_failed,
                 "progress": self.progress,
                 "elapsed": f"{elapsed // 60}m {elapsed % 60}s",
-                "logs": recent_logs(20),
             }
 
 
 update_state = UpdateState()
-_runner_lock = threading.Lock()
 _INDEX_PAGE_SIZE = 500
 _MAX_INDEX_PAGES_PER_REGION = 100
 
@@ -137,7 +137,9 @@ def _fetch_index_pages(
             seen_ids.add(tournament_id)
             tournaments.append(tournament)
             new_count += 1
-        if not page_tournaments or new_count == 0 or len(page_tournaments) < _INDEX_PAGE_SIZE:
+        if not page_tournaments or not new_count:
+            raise RuntimeError(f'Unexpected empty or repeated index {path} page {page}')
+        if len(page_tournaments) < _INDEX_PAGE_SIZE:
             break
     else:
         log_event(
@@ -171,6 +173,8 @@ def _fetch_indexes(
             parser.parse_global_tournament_index,
             max_pages=max_pages,
         )
+        if not region_tournaments:
+            raise RuntimeError("Unexpected empty Limitless tournament index")
         tournaments.extend(_limit_region_tournaments(region_tournaments, max_tournaments))
     if "jp" in regions:
         region_tournaments = _fetch_index_pages(
@@ -179,6 +183,8 @@ def _fetch_indexes(
             parser.parse_jp_tournament_index,
             max_pages=max_pages,
         )
+        if not region_tournaments:
+            raise RuntimeError("Unexpected empty Limitless tournament index")
         tournaments.extend(_limit_region_tournaments(region_tournaments, max_tournaments))
     return tournaments
 
@@ -187,8 +193,9 @@ def refresh_indexes(regions: list[str] | None = None, max_tournaments: int | Non
                     client: LimitlessClient | None = None,
                     max_pages_per_region: int | None = None,
                     max_tournaments_per_region: int | None = None) -> dict:
-    ensure_schema()
-    client = client or LimitlessClient()
+    if client is None:
+        with closing(LimitlessClient()) as owned:
+            return refresh_indexes(regions, max_tournaments, owned, max_pages_per_region, max_tournaments_per_region)
     regions = regions or ["global", "jp"]
     tournaments = _fetch_indexes(
         client,
@@ -217,8 +224,9 @@ def refresh_indexes(regions: list[str] | None = None, max_tournaments: int | Non
 def update_tournament(tournament_id: str, include_bling: bool = False, stale_hours: int = 24,
                       max_decks: int | None = None, client: LimitlessClient | None = None,
                       *, use_tcgdex: bool = True) -> dict:
-    ensure_schema()
-    client = client or LimitlessClient()
+    if client is None:
+        with closing(LimitlessClient()) as owned:
+            return update_tournament(tournament_id, include_bling, stale_hours, max_decks, owned, use_tcgdex=use_tcgdex)
     stale_hours = int(stale_hours or 0)
     max_decks = int(max_decks) if max_decks else None
     url = parser.tournament_url_from_id(tournament_id)
@@ -226,6 +234,8 @@ def update_tournament(tournament_id: str, include_bling: bool = False, stale_hou
     parsed = parser.parse_tournament_detail(html, url)
     tournament = parsed["tournament"]
     decks = parsed["decks"]
+    if not decks:
+        raise RuntimeError("Unexpected empty tournament")
     if tournament.get("tournament_id") and tournament["tournament_id"] != tournament_id:
         tournament_id = tournament["tournament_id"]
 
@@ -252,198 +262,168 @@ def update_tournament(tournament_id: str, include_bling: bool = False, stale_hou
 
     fetched = skipped = failed = 0
     for deck in decks_to_fetch[:max_decks or len(decks_to_fetch)]:
-        conn = database.get_db_connection()
+        jobs.checkpoint()
         try:
-            cursor = conn.cursor()
-            if not deck_needs_fetch(cursor, deck["deck_id"], stale_hours=stale_hours):
-                skipped += 1
-                continue
-        finally:
-            if conn:
-                conn.close()
-        try:
-            update_deck(deck["deck_id"], include_bling=include_bling, client=client, use_tcgdex=use_tcgdex)
+            with closing(database.get_db_connection()) as conn:
+                if not deck_needs_fetch(conn.cursor(), deck["deck_id"], stale_hours=stale_hours,
+                                        include_bling=include_bling):
+                    skipped += 1
+                    continue
+            detail = update_deck(deck["deck_id"], include_bling=include_bling, client=client, use_tcgdex=use_tcgdex)
+            if not detail.get('success') or not detail.get('cards'):
+                raise RuntimeError('Incomplete decklist')
             fetched += 1
-        except Exception as exc:
+        except jobs.Fenced:
+            raise
+        except Exception:
             failed += 1
             log_event("error", deck["deck_id"], "Deck update failed", traceback.format_exc())
-            update_state.update(message=f"Failed {deck['deck_id']}: {exc}")
-    return {
-        "tournament": tournament,
-        "entries": len(decks),
-        "decks": len(decks_to_fetch),
-        "fetched": fetched,
-        "skipped": skipped,
-        "failed": failed,
-    }
+    pending = len(decks_to_fetch) - fetched - skipped - failed
+    return dict(jobs.result(updated=fetched, unchanged=skipped, failed=failed, pending=pending,
+                            message='Tournament incomplete' if failed or pending else 'Tournament committed'),
+                tournament=tournament, entries=len(decks), decks=len(decks_to_fetch),
+                fetched=fetched, skipped=skipped, failed=failed, pending=pending)
 
 
 def update_deck(deck_id: str, include_bling: bool = False, client: LimitlessClient | None = None,
                 *, use_tcgdex: bool = True) -> dict:
-    ensure_schema()
-    client = client or LimitlessClient()
+    if client is None:
+        with closing(LimitlessClient()) as owned:
+            return update_deck(deck_id, include_bling, owned, use_tcgdex=use_tcgdex)
     base_url = parser.deck_url_from_id(deck_id)
-    modes = [("normal", None)]
-    if include_bling:
-        modes.append(("bling", "bling"))
-
+    modes = ('normal', 'bling') if include_bling else ('normal',)
+    payloads = {}
+    for mode in modes:
+        for language in ('jp', 'en'):
+            params = {'lang': language}
+            if mode == 'bling':
+                params['mode'] = mode
+            try:
+                html = client.get_text(base_url, params=params)
+                parsed = parser.parse_decklist(html, language=language, mode=mode)
+                if not parsed.get('cards'):
+                    raise RuntimeError('Empty decklist')
+                payloads[mode, language] = parsed
+            except jobs.Fenced:
+                raise
+            except Exception as exc:
+                log_event('error', deck_id, f'Parse failed {language} {mode}', str(exc))
+    if not payloads:
+        raise RuntimeError('No cards parsed for ' + deck_id)
+    if use_tcgdex:
+        cards = []
+        for (_, lang), parsed in payloads.items():
+            for card in parsed['cards']:
+                card['language'] = lang
+                cards.append(card)
+        prefetch_tcgdex(cards)
     conn = database.get_db_connection()
-    if not conn:
-        raise RuntimeError("Database unavailable")
+    warnings = []
     try:
         cursor = conn.cursor()
-        cursor.execute(
-            """
+        cursor.execute("""
             INSERT INTO limitless_decks (deck_id, deck_url, source_region)
             VALUES (%s, %s, %s)
             ON CONFLICT (deck_id) DO UPDATE SET
                 deck_url = COALESCE(limitless_decks.deck_url, EXCLUDED.deck_url),
                 source_region = COALESCE(limitless_decks.source_region, EXCLUDED.source_region)
-            """,
-            (deck_id, base_url, "jp" if str(deck_id).startswith("jp-") else "global"),
-        )
-        conn.commit()
-
-        parsed_count = 0
-        last_error = None
-        for mode, mode_param in modes:
-            saved_languages = set()
-            for language in ("jp", "en"):
-                params = {"lang": language}
-                if mode_param:
-                    params["mode"] = mode_param
+            """, (deck_id, base_url, 'jp' if str(deck_id).startswith('jp-') else 'global'))
+        for parsed in payloads.values():
+            save_decklist(cursor, deck_id, parsed)
+        for mode in modes:
+            if (mode, 'jp') in payloads and (mode, 'en') in payloads:
                 try:
-                    html = client.get_text(base_url, params=params)
-                    parsed = parser.parse_decklist(html, language=language, mode=mode)
+                    with _db.savepoint(conn):
+                        create_mappings_for_deck(cursor, deck_id, mode)
                 except Exception as exc:
-                    last_error = exc
-                    log_event("error", deck_id, f"Parse failed {language} {mode}", str(exc))
-                    continue
-                if not parsed.get("cards"):
-                    last_error = RuntimeError(f"No cards parsed for {deck_id} {language} {mode}")
-                    log_event("warning", deck_id, str(last_error))
-                    continue
-                save_decklist(cursor, deck_id, parsed, use_tcgdex=use_tcgdex)
-                saved_languages.add(language)
-                parsed_count += len(parsed.get("cards", []))
-            # Never teach a pairing against the previous fetch's stale translation.
-            if saved_languages != {'jp', 'en'}:
-                continue
-            try:
-                with _db.savepoint(conn):
-                    create_mappings_for_deck(cursor, deck_id, mode)
-            except Exception as exc:
-                log_event("warning", deck_id, "Mapping skipped", str(exc))
+                    warnings.append(str(exc))
+        if len(payloads) != 2 * len(modes):
+            # Never stamp a partial update as fresh: a retry must still fetch missing details.
+            cursor.execute('UPDATE limitless_decks SET fetched_at=NULL WHERE deck_id=%s', (deck_id,))
         conn.commit()
-        if parsed_count == 0 and last_error:
-            raise last_error
-        return {"deck_id": deck_id, "cards": parsed_count}
-    except Exception:
-        conn.rollback()
-        raise
     finally:
-        conn.close()
+        if conn:
+            conn.close()
+    for warning in warnings:
+        log_event('warning', deck_id, 'Mapping skipped', warning)
+    missing = 2 * len(modes) - len(payloads)
+    return jobs.result(updated=len(payloads), failed=missing, deck_id=deck_id,
+                       cards=sum(len(p['cards']) for p in payloads.values()),
+                       message='Missing deck language or mode' if missing else 'Deck committed')
 
 
-def _record_run(options: dict, success: bool):
-    """執行結果寫入 auto_update_runs（時間為 UTC）"""
-    try:
-        from services.auto_update_runs import record_run
-        state = update_state.to_dict()
-        record_run(
-            service='limitless',
-            kind=options.get('mode') or 'daily',
-            success=success,
-            message=state.get('message') or '',
-            stats=state,
-            failure_count=state.get('decks_failed', 0),
-            started_at=update_state.started_at,
-            finished_at=update_state.finished_at,
-        )
-    except Exception:
-        log_event("error", "limitless-update", "record run failed", traceback.format_exc())
+def validated_options(options):
+    if not isinstance(options, dict):
+        raise ValueError('Expected JSON object')
+    opts = dict(options)
+    opts['stale_hours'] = jobs.integer(opts.get('stale_hours', 24), 'stale_hours', 0, 87600)
+    for key in ('max_decks', 'max_tournaments', 'max_index_pages_per_region', 'max_tournaments_per_region'):
+        if opts.get(key) is not None:
+            opts[key] = jobs.integer(opts[key], key, 1, 100 if key == 'max_index_pages_per_region' else 50000)
+    regions = opts.get('regions', ['global', 'jp'])
+    if not isinstance(regions, list) or not regions or any(r not in ('global', 'jp') for r in regions):
+        raise ValueError('Invalid regions')
+    opts['regions'] = list(dict.fromkeys(regions))
+    opts['include_bling'] = parse_bool_flag(opts.get('include_bling'))
+    opts['use_tcgdex'] = parse_bool_flag(opts.get('use_tcgdex'), default=True)
+    mode = opts.setdefault('mode', 'daily')
+    if not isinstance(mode, str) or not mode.isprintable() or not 1 <= len(mode) <= 32:
+        raise ValueError('Invalid mode')
+    return opts
 
 
 def _run_update(options: dict):
-    client = LimitlessClient()
-    include_bling = bool(options.get("include_bling", False))
-    regions = options.get("regions") or ["global", "jp"]
-    stale_hours = int(options.get("stale_hours") or 24)
-    max_tournaments = options.get("max_tournaments")
-    max_index_pages_per_region = options.get("max_index_pages_per_region")
-    max_tournaments_per_region = options.get("max_tournaments_per_region")
-    max_decks = options.get("max_decks")
-    max_tournaments = _positive_int(max_tournaments)
-    max_index_pages_per_region = _positive_int(max_index_pages_per_region)
-    max_tournaments_per_region = _positive_int(max_tournaments_per_region)
-    max_decks = _positive_int(max_decks)
-
+    global update_state
+    state = UpdateState()
+    state.reset(options['mode'])
+    update_state = state  # legacy progress only; no result ever read from the global
+    pending = 0
+    message = 'Limitless update failed'
     try:
-        update_state.update(message="Fetching Limitless tournament indexes")
-        tournaments = _fetch_indexes(
-            client,
-            regions,
-            max_pages_per_region=max_index_pages_per_region,
-            max_tournaments_per_region=max_tournaments_per_region,
-        )
-        if max_tournaments:
-            tournaments = tournaments[:max_tournaments]
-        update_state.update(
-            tournaments_found=len(tournaments),
-            message=f"Found {len(tournaments)} tournaments; fetching details and decklists",
-        )
-
-        conn = database.get_db_connection()
-        if not conn:
-            raise RuntimeError("Database unavailable")
-        try:
-            cursor = conn.cursor()
+        with closing(LimitlessClient()) as client:
+            tournaments = _fetch_indexes(client, options['regions'], options.get('max_index_pages_per_region'),
+                                         options.get('max_tournaments_per_region'))[:options.get('max_tournaments')]
+            if not tournaments:
+                raise RuntimeError('Unexpected empty Limitless index')
+            state.update(tournaments_found=len(tournaments))
+            with closing(database.get_db_connection()) as conn:
+                cursor = conn.cursor()
+                for tournament in tournaments:
+                    upsert_tournament(cursor, tournament)
+                conn.commit()
             for tournament in tournaments:
-                upsert_tournament(cursor, tournament)
-            conn.commit()
-        finally:
-            conn.close()
-
-        for tournament in tournaments:
-            update_state.update(message=f"Updating {tournament['title']}")
-            try:
-                result = update_tournament(
-                    tournament["tournament_id"],
-                    include_bling=include_bling,
-                    stale_hours=stale_hours,
-                    max_decks=max_decks,
-                    client=client,
-                    use_tcgdex=parse_bool_flag(options.get('use_tcgdex'), default=True),
-                )
-                update_state.increment(
-                    tournaments_done=1,
-                    decks_found=result["decks"],
-                    decks_fetched=result["fetched"],
-                    decks_skipped=result["skipped"],
-                    decks_failed=result["failed"],
-                )
-            except Exception:
-                log_event("error", tournament["tournament_id"], "Tournament update failed", traceback.format_exc())
-                update_state.increment(tournaments_done=1, decks_failed=1)
-        update_state.finish("Limitless update finished")
-        _record_run(options, success=True)
-    except Exception:
-        log_event("error", "limitless-update", "Update failed", traceback.format_exc())
-        update_state.finish("Limitless update failed")
-        _record_run(options, success=False)
+                jobs.checkpoint()
+                try:
+                    detail = update_tournament(tournament['tournament_id'], options['include_bling'],
+                                               options['stale_hours'], options.get('max_decks'), client,
+                                               use_tcgdex=options['use_tcgdex'])
+                    missed = detail['decks'] - detail['fetched'] - detail['skipped'] - detail['failed']
+                    if (not detail['decks'] or missed < 0 or
+                            (detail.get('success') is False and not (missed or detail['failed']))):
+                        raise ValueError('Invalid deck counts')
+                    pending += missed
+                    state.increment(tournaments_done=1, decks_found=detail['decks'], decks_fetched=detail['fetched'],
+                                    decks_skipped=detail['skipped'], decks_failed=detail['failed'])
+                except jobs.Fenced:
+                    raise
+                except Exception:
+                    state.increment(tournaments_done=1, decks_found=1, decks_failed=1)
+                    log_event('error', tournament.get('tournament_id'), 'Tournament update failed', traceback.format_exc())
+        message = 'Limitless incomplete' if state.decks_failed or pending else 'Limitless update finished'
+    except Exception as exc:
+        state.increment(decks_found=1, decks_failed=1)
+        message = str(exc)
+    finally:
+        state.finish(message)
+    return {**state.to_dict(), **jobs.result(updated=state.decks_fetched, unchanged=state.decks_skipped,
+            failed=state.decks_failed, pending=pending, planned=state.decks_found, message=message)}
 
 
-def start_update(options: dict | None = None) -> tuple[bool, str]:
-    options = options or {}
-    with _runner_lock:
-        if update_state.running:
-            return False, "Limitless update is already running"
-        ensure_schema()
-        update_state.reset(options.get("mode") or "daily")
-        thread = threading.Thread(target=_run_update, args=(options,), daemon=True)
-        thread.start()
-    return True, "Limitless update started"
+def start_update(options=None, *, background=True, **claim):
+    options = validated_options({} if options is None else options)
+    return jobs.run('limitless', 'decks:limitless', lambda: _run_update(options),
+                    background=background, params=options, **claim)
 
 
 def get_status() -> dict:
-    return update_state.to_dict()
+    return dict(update_state.to_dict(), logs=recent_logs(20))

@@ -24,6 +24,7 @@ if _backend_dir not in sys.path:
     sys.path.insert(0, _backend_dir)
 
 import requests
+from services import update_http, update_jobs as jobs
 from bs4 import BeautifulSoup
 
 import database
@@ -91,18 +92,12 @@ def _jp_log(msg: str):
 # ==========================================
 def _fetch(url: str, max_retries: int = 3, timeout: int = 15) -> Optional[str]:
     """GET 頁面，回傳 HTML 字串。404 回傳 None。"""
-    for attempt in range(max_retries):
-        try:
-            resp = requests.get(url, headers=HEADERS, timeout=timeout)
-            if resp.status_code == 404:
-                return None
-            resp.raise_for_status()
-            return resp.text
-        except requests.RequestException as e:
-            logger.debug(f"Request failed ({attempt + 1}/{max_retries}): {url} → {e}")
-            if attempt < max_retries - 1:
-                time.sleep(1.5 * (attempt + 1))
-    return None
+    try:
+        resp = update_http.request(url, headers=HEADERS, timeout=timeout, attempts=max_retries)
+        resp.raise_for_status()
+        return resp.text
+    except requests.RequestException:
+        return None
 
 
 # ==========================================
@@ -540,144 +535,90 @@ def test_single(set_code: str, number, print_result: bool = True):
 # 批量爬取
 # ==========================================
 def crawl_set(set_code: str, card_count: int, num_workers: int = 5,
-              delay: float = 0.3, save: bool = True):
-    """
-    爬取單一系列全部卡片。
-    set_code: 如 'SV8'
-    card_count: 該系列總卡數 (從系列列表取得)
-    """
-    import threading
+              delay: float = 0.3, save: bool = True, *, nested=False):
     import queue
-
-    global UPDATE_STATE
-    UPDATE_STATE['running'] = True
-    UPDATE_STATE['progress'] = 0
-    UPDATE_STATE['current_set'] = set_code
-    UPDATE_STATE['completed_sets'] = 0
-    UPDATE_STATE['total_sets'] = 1
-    UPDATE_STATE['logs'] = []  # 清空舊日誌
-
-    set_code = set_code.upper()
-    _jp_log(f"開始爬取: {set_code} (共 {card_count} 張)")
-    print(f"   Workers: {num_workers}, 延遲: {delay}s, 寫入DB: {save}")
-
-    task_queue = queue.Queue()
-    stats = {"ok": 0, "404": 0, "error": 0}
-    lock = threading.Lock()
-
-    def worker(wid: int):
-        session = requests.Session()
-        session.headers.update(HEADERS)
-        # 每個 worker 重用一條 DB 連線（而唔係每張卡開一條），結束時一定關閉。
-        db_conn = None
-        try:
-            while True:
-                try:
-                    num = task_queue.get_nowait()
-                except queue.Empty:
-                    break
-
-                url = JP_CARD_URL_TPL.format(set_code=set_code, number=num)
-                try:
-                    resp = session.get(url, timeout=15)
-                    if resp.status_code == 404:
-                        with lock:
-                            stats["404"] += 1
-                        task_queue.task_done()
-                        continue
-                    resp.raise_for_status()
-
-                    card = parse_jp_card(resp.text, set_code, str(num))
-                    if card:
-                        if save:
-                            card['set_total'] = str(card_count)  # 系列總張數
-                            if not _connection_usable(db_conn):
-                                if db_conn is not None:
-                                    try:
-                                        db_conn.close()
-                                    except Exception:
-                                        pass
-                                db_conn = database.get_db_connection()
-                            if db_conn is None or not save_to_jp_cards(card, conn=db_conn):
-                                raise RuntimeError("JP card was not saved")
-                        with lock:
-                            stats["ok"] += 1
-                            total_done = stats["ok"] + stats["404"] + stats["error"]
-                            if stats["ok"] % 20 == 0:
-                                pct = int(total_done / card_count * 100) if card_count else 0
-                                UPDATE_STATE['progress'] = pct
-                                _jp_log(f"[{set_code}] {total_done}/{card_count} ({pct}%)")
-                    else:
-                        with lock:
-                            stats["error"] += 1
-                except Exception as e:
-                    with lock:
-                        stats["error"] += 1
-                        if stats["error"] <= 5:
-                            _jp_log(f"⚠️ Worker {wid} #{num}: {e}")
-
-                task_queue.task_done()
-                time.sleep(delay)
-        finally:
-            if db_conn is not None:
-                try:
-                    db_conn.close()
-                except Exception:
-                    pass
-            session.close()
-
-    # 放入佇列
+    num_workers = jobs.integer(num_workers, 'workers')
+    card_count = jobs.integer(card_count, 'card_count', 1, 5000)
+    if not 0 <= delay <= 30:
+        raise ValueError('delay must be 0..30 seconds')
+    tasks = queue.Queue()
     for n in range(1, card_count + 1):
-        task_queue.put(n)
+        tasks.put(n)
+    set_code = set_code.upper()
 
-    # 啟動 workers
-    workers = []
-    for i in range(num_workers):
-        t = threading.Thread(target=worker, args=(i + 1,), daemon=True)
-        t.start()
-        workers.append(t)
+    def worker(wid, tasks):
+        session = requests.Session()
+        conn = None
+        ok = missing = errors = 0
+        try:
+            session.headers.update(HEADERS)
+            while True:
+                num = tasks.get(timeout=2)
+                try:
+                    if num is None:
+                        break
+                    jobs.checkpoint()
+                    try:
+                        url = JP_CARD_URL_TPL.format(set_code=set_code, number=num)
+                        resp = update_http.request(url, session=session, timeout=15)
+                        if resp.status_code == 404:
+                            missing += 1
+                        else:
+                            resp.raise_for_status()
+                            card = parse_jp_card(resp.text, set_code, str(num))
+                            if not card:
+                                raise ValueError('Missing card')
+                            if save:
+                                card['set_total'] = str(card_count)
+                                if not _connection_usable(conn):
+                                    conn = database.get_db_connection()
+                                if not conn or not save_to_jp_cards(card, conn=conn):
+                                    raise RuntimeError('Card was not committed')
+                            ok += 1
+                    except Exception as exc:
+                        if conn:
+                            conn.rollback()
+                        errors += 1
+                        _jp_log(f'Worker {wid} #{num}: {exc}')
+                    time.sleep(delay)
+                finally:
+                    tasks.task_done()
+            return ok, missing, errors
+        finally:
+            try:
+                if conn:
+                    conn.close()
+            finally:
+                session.close()
 
-    task_queue.join()
-    for worker_thread in workers:
-        worker_thread.join()  # 等待 finally 關閉 DB / HTTP 連線
-    UPDATE_STATE['running'] = False
-    UPDATE_STATE['progress'] = 100
-    _jp_log(f"✅ {set_code} 完成！成功: {stats['ok']}, 404: {stats['404']}, 錯誤: {stats['error']}")
-    return stats
+    UPDATE_STATE.update(running=True, current_set=set_code)
+    try:
+        batches = jobs.drain(tasks, worker, num_workers)
+        ok, missing, errors = map(sum, zip(*batches))
+        return jobs.result(updated=ok, failed=missing + errors, planned=card_count,
+                           ok=ok, error=errors, **{'404': missing})
+    finally:
+        if not nested:
+            UPDATE_STATE.update(running=False, progress=100)
 
 
-def crawl_all(workers: int = 10, delay: float = 0.3):
-    """爬取所有日版系列。先取得系列列表，再逐一爬取。"""
-    global UPDATE_STATE
-    UPDATE_STATE['running'] = True
-    UPDATE_STATE['progress'] = 0
-    UPDATE_STATE['logs'] = []  # 清空舊日誌
-
-    sets = fetch_jp_sets()
-    if not sets:
+def crawl_all(workers=10, delay=0.3, sets=None):
+    workers = jobs.integer(workers, 'workers')
+    if not 0 <= delay <= 30:
+        raise ValueError('Invalid delay')
+    UPDATE_STATE.update(running=True, progress=0, logs=[], completed_sets=0)
+    try:
+        sets = fetch_jp_sets() if sets is None else sets
+        if not sets:
+            raise ValueError('No JP expansion sets')
+        UPDATE_STATE['total_sets'] = len(sets)
+        ok = missing = errors = 0
+        for i, item in enumerate(sets, 1):
+            stats = crawl_set(item['code'], item['card_count'], workers, delay, nested=True)
+            ok += stats['ok']
+            missing += stats['404']
+            errors += stats['error']
+            UPDATE_STATE.update(completed_sets=i, progress=i * 100 // len(sets))
+        return jobs.result(updated=ok, failed=errors+missing, ok=ok, error=errors, **{'404': missing})
+    finally:
         UPDATE_STATE['running'] = False
-        _jp_log("❌ 無法取得系列列表")
-        return
-
-    total_cards = sum(s['card_count'] for s in sets)
-    UPDATE_STATE['total_sets'] = len(sets)
-    UPDATE_STATE['completed_sets'] = 0
-    _jp_log(f"共 {len(sets)} 個系列，{total_cards} 張卡")
-
-    grand_stats = {"ok": 0, "404": 0, "error": 0}
-    for i, s in enumerate(sets):
-        UPDATE_STATE['current_set'] = s['code']
-        UPDATE_STATE['completed_sets'] = i
-        UPDATE_STATE['progress'] = int(i / len(sets) * 100) if len(sets) else 0
-        _jp_log(f"[{i + 1}/{len(sets)}] {s['code']} {s['name']} ({s['card_count']} 張)")
-        st = crawl_set(s['code'], s['card_count'], num_workers=workers,
-                       delay=delay, save=True)
-        grand_stats["ok"] += st["ok"]
-        grand_stats["404"] += st["404"]
-        grand_stats["error"] += st["error"]
-
-    UPDATE_STATE['running'] = False
-    UPDATE_STATE['progress'] = 100
-    _jp_log(f"🎉 全系列完成！成功: {grand_stats['ok']}, "
-            f"404: {grand_stats['404']}, 錯誤: {grand_stats['error']}")
-    return grand_stats

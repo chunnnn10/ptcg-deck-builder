@@ -20,9 +20,7 @@ these functions verbatim.
 
 Contract notes:
 - No function raises. DB problems are logged and reported as None / False / 0.
-- Table creation is lazy and idempotent, wrapped in a SAVEPOINT so a schema error
-  never forces a rollback that would kill work the caller already did in the same
-  transaction.
+- The startup migrator owns the table and indexes.
 - ``context`` is accepted for interface compatibility. The row shape is fixed by
   the Phase 2 spec (no context column), so it is not persisted; consumers use the
   context in-process when they start the job.
@@ -31,32 +29,10 @@ Contract notes:
 from __future__ import annotations
 
 import json
-import threading
 import uuid
 from typing import Any
 
-_TABLE_SQL = """
-CREATE TABLE IF NOT EXISTS ai_assistant_jobs (
-    id TEXT PRIMARY KEY,
-    user_id TEXT,
-    kind TEXT NOT NULL DEFAULT 'chat',
-    status TEXT NOT NULL DEFAULT 'pending',
-    message TEXT DEFAULT '',
-    result JSONB,
-    error TEXT DEFAULT '',
-    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-);
-CREATE INDEX IF NOT EXISTS idx_ai_assistant_jobs_user ON ai_assistant_jobs(user_id, created_at DESC);
-CREATE INDEX IF NOT EXISTS idx_ai_assistant_jobs_status ON ai_assistant_jobs(status);
-CREATE INDEX IF NOT EXISTS idx_ai_assistant_jobs_updated ON ai_assistant_jobs(updated_at);
-"""
-
 _COLUMNS = "id, user_id, kind, status, message, result, error, created_at, updated_at"
-
-_schema_lock = threading.Lock()
-_schema_ready = False
-
 
 def _connect():
     """Open a connection using the project database helper (imported lazily to
@@ -68,40 +44,6 @@ def _connect():
     except Exception as exc:  # pragma: no cover - defensive
         print(f"[job_store] database connection failed: {exc}")
         return None
-
-
-def _ensure_table(conn) -> bool:
-    """Lazily create the job table. Idempotent and SAVEPOINT-safe."""
-    global _schema_ready
-    if _schema_ready:
-        return True
-    with _schema_lock:
-        if _schema_ready:
-            return True
-        try:
-            cursor = conn.cursor()
-        except Exception as exc:
-            print(f"[job_store] cursor unavailable: {exc}")
-            return False
-        try:
-            cursor.execute("SAVEPOINT job_store_schema")
-        except Exception:
-            pass
-        try:
-            cursor.execute(_TABLE_SQL)
-            try:
-                cursor.execute("RELEASE SAVEPOINT job_store_schema")
-            except Exception:
-                pass
-            _schema_ready = True
-            return True
-        except Exception as exc:
-            print(f"[job_store] schema ensure failed: {exc}")
-            try:
-                cursor.execute("ROLLBACK TO SAVEPOINT job_store_schema")
-            except Exception:
-                pass
-            return False
 
 
 def _row_to_dict(row: Any) -> dict[str, Any] | None:
@@ -140,8 +82,6 @@ def create_job(user_id: str, message: str, context: dict | None = None, kind: st
     if not conn:
         return ""
     try:
-        if not _ensure_table(conn):
-            return ""
         cursor = conn.cursor()
         cursor.execute(
             """
@@ -172,8 +112,6 @@ def get_job(job_id: str, user_id: str | None = None) -> dict | None:
     if not conn:
         return None
     try:
-        if not _ensure_table(conn):
-            return None
         cursor = conn.cursor()
         if user_id is None:
             cursor.execute(f"SELECT {_COLUMNS} FROM ai_assistant_jobs WHERE id = %s", (str(job_id or ""),))
@@ -204,8 +142,6 @@ def _update(job_id: str, sql: str, params: tuple) -> bool:
     if not conn:
         return False
     try:
-        if not _ensure_table(conn):
-            return False
         cursor = conn.cursor()
         cursor.execute(sql, params)
         updated = cursor.rowcount > 0
@@ -263,8 +199,6 @@ def get_recent_jobs(user_id: str, limit: int = 20) -> list[dict]:
     if not conn:
         return []
     try:
-        if not _ensure_table(conn):
-            return []
         limit = max(1, min(int(limit or 20), 200))
         cursor = conn.cursor()
         cursor.execute(
@@ -294,8 +228,6 @@ def cleanup_old_jobs(days: int = 7) -> int:
     if not conn:
         return 0
     try:
-        if not _ensure_table(conn):
-            return 0
         days = 7 if days is None else max(0, int(days))
         cursor = conn.cursor()
         cursor.execute(

@@ -18,21 +18,12 @@ import time
 import traceback
 
 import database
+from services import update_jobs as jobs
 from services.deck_persistence import parse_bool_flag
 
 from . import repository
 
 BATCH_SIZE = 200
-
-
-def _positive_int(value, default=None):
-    if value in (None, ""):
-        return default
-    try:
-        parsed = int(value)
-        return parsed if parsed > 0 else default
-    except (TypeError, ValueError):
-        return default
 
 
 def _normalize_languages(languages) -> list[str]:
@@ -132,7 +123,6 @@ class RematchState:
 
 
 rematch_state = RematchState()
-_runner_lock = threading.Lock()
 
 
 def _missing_where(deck_ids: list[str] | None, languages: list[str]) -> tuple[str, list]:
@@ -162,7 +152,6 @@ def count_missing(deck_ids=None, languages=None) -> int:
 
 
 def missing_stats() -> dict:
-    repository.ensure_schema()
     conn = database.get_db_connection()
     if not conn:
         raise RuntimeError("Database unavailable")
@@ -248,13 +237,15 @@ def _rematch_single_row(cursor, row: dict, use_tcgdex: bool) -> str:
     use_tcgdex=False 時必須完全唔打 api.tcgdex.net：連 resolve_local_tw_card_row 內部
     find_local_tw_card_row_by_name 最後一層 tcgdex 名稱搜尋都要關掉（舊版會偷打）。
     """
-    tw_row = repository.resolve_local_tw_card_row(cursor, row, use_tcgdex=use_tcgdex)
+    tw_row = repository.resolve_local_tw_card_row(cursor, row, use_tcgdex=False)
+    if use_tcgdex and not tw_row:
+        tw_row = repository.prefetched_match(cursor, row)
     if tw_row and tw_row.get("card_id"):
         repository.persist_local_tw_binding(cursor, row, tw_row["card_id"])
         return "matched"
     if not use_tcgdex:
         return "missing"
-    tw_card = repository._find_tw_by_tcgdex(cursor, row)
+    tw_card = row.get('_tw_remote')
     card_id = str((tw_card or {}).get("card_id") or "")
     if not card_id:
         return "missing"
@@ -265,16 +256,18 @@ def _rematch_single_row(cursor, row: dict, use_tcgdex: bool) -> str:
     return "matched"
 
 
-def _run_rematch(options: dict) -> None:
+def _run_rematch(options: dict):
+    global rematch_state
+    state = RematchState()
+    rematch_state = state
     deck_ids = options.get("deck_ids")
     limit = options.get("limit")
     use_tcgdex = parse_bool_flag(options.get("use_tcgdex"))
     languages = options.get("languages") or ["jp"]
     last_error = ""
     try:
-        repository.ensure_schema()
         total = count_missing(deck_ids=deck_ids, languages=languages)
-        rematch_state.reset(total=total, use_tcgdex=use_tcgdex)
+        state.reset(total=total, use_tcgdex=use_tcgdex)
         repository.log_event(
             "info", "limitless-rematch",
             f"Rematch started (total={total}, languages={'+'.join(languages)}, "
@@ -285,7 +278,8 @@ def _run_rematch(options: dict) -> None:
         consecutive_failures = 0
         stopped = False
         while True:
-            if rematch_state.stop_requested:
+            jobs.checkpoint()
+            if state.stop_requested:
                 stopped = True
                 break
             if limit and processed >= limit:
@@ -303,6 +297,11 @@ def _run_rematch(options: dict) -> None:
                 )
                 if not rows:
                     break
+                if use_tcgdex:
+                    conn.close()
+                    repository.prefetch_tcgdex(rows, by_id=True)
+                    conn = database.get_db_connection()
+                    cursor = conn.cursor()
                 for row in rows:
                     outcome = "error"
                     try:
@@ -324,7 +323,7 @@ def _run_rematch(options: dict) -> None:
                 errors += outcomes.count("error")
                 last_id = rows[-1]["id"]
                 consecutive_failures = 0
-                rematch_state.update(
+                state.update(
                     processed=processed, matched=matched, tcgdex_only=tcgdex_only,
                     still_missing=still_missing, errors=errors,
                     message=f"處理中：{processed}/{total}（修好 {matched}，仍缺 {still_missing}）",
@@ -344,14 +343,15 @@ def _run_rematch(options: dict) -> None:
                 if rows is None and consecutive_failures >= 3:
                     raise RuntimeError(f"Missing-batch query failed repeatedly: {last_error}")
             finally:
-                conn.close()
+                if conn:
+                    conn.close()
         summary = (
             f"Rematch finished: processed={processed} matched={matched} "
             f"tcgdex_only={tcgdex_only} still_missing={still_missing} errors={errors}"
             + (" (stopped)" if stopped else "")
         )
         prefix = "已停止" if stopped else "完成"
-        rematch_state.finish(
+        state.finish(
             f"{prefix}：處理 {processed}，修好 {matched}，仍缺 {still_missing}，錯誤 {errors}"
         )
         repository.log_event(
@@ -359,52 +359,29 @@ def _run_rematch(options: dict) -> None:
             "limitless-rematch", summary,
             last_error[:2000] if last_error else None,
         )
-        try:
-            from services.auto_update_runs import record_run
-            record_run(
-                service='limitless',
-                kind='rematch',
-                success=(not stopped) and errors == 0,
-                message=summary,
-                stats=rematch_state.to_dict(),
-                failure_count=errors,
-                started_at=rematch_state.started_at,
-                finished_at=rematch_state.finished_at,
-            )
-        except Exception:
-            pass
+        return jobs.result(updated=matched, quarantined=tcgdex_only + still_missing, failed=errors,
+                           planned=min(total, limit or total), message=summary, report=state.to_dict())
     except Exception as exc:
-        rematch_state.finish(f"重新對卡失敗：{exc}")
-        repository.log_event("error", "limitless-rematch", "Rematch failed", traceback.format_exc())
+        state.finish(f"重新對卡失敗：{exc}")
+        raise
 
 
-def start_rematch(deck_ids=None, limit=None, use_tcgdex=False, languages=None) -> tuple[bool, str, dict]:
-    with _runner_lock:
-        if rematch_state.running:
-            return False, "缺卡重新對卡已在執行中", get_status()
-        try:
-            from .updater import get_status as updater_get_status
-            if updater_get_status().get("running"):
-                return False, "Limitless 更新執行中，請等佢完成先再重新對卡", get_status()
-        except Exception:
-            pass
-        options = {
-            "deck_ids": _normalize_deck_ids(deck_ids),
-            "limit": _positive_int(limit),
-            "use_tcgdex": parse_bool_flag(use_tcgdex),
-            "languages": _normalize_languages(languages),
-        }
-        rematch_state.reset(total=0, use_tcgdex=options["use_tcgdex"])
-        thread = threading.Thread(target=_run_rematch, args=(options,), daemon=True)
-        thread.start()
-    return True, "缺卡重新對卡已開始", get_status()
+def start_rematch(deck_ids=None, limit=None, use_tcgdex=False, languages=None, **claim):
+    options = {
+        'deck_ids': _normalize_deck_ids(deck_ids),
+        'limit': jobs.integer(limit, 'limit', 1, 1000000) if limit is not None else None,
+        'use_tcgdex': parse_bool_flag(use_tcgdex),
+        'languages': _normalize_languages(languages),
+    }
+    return jobs.run('limitless.rematch', 'decks:limitless', lambda: _run_rematch(options),
+                    background=True, params=options, **claim)
 
 
-def stop_rematch() -> tuple[bool, str]:
-    if not rematch_state.running:
-        return False, "冇執行中的重新對卡"
-    rematch_state.request_stop()
-    return True, "已要求停止，完成當前批次後退出"
+def stop_rematch():
+    active = jobs.coordinator().active('decks:limitless')
+    if active and active['pipeline'] == 'limitless.rematch' and jobs.coordinator().cancel(active['run_id']):
+        return True, '已要求停止'
+    return False, '冇執行中的重新對卡'
 
 
 def is_running() -> bool:

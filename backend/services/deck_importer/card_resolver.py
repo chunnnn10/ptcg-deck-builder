@@ -7,11 +7,7 @@ import requests
 from services.card_identity import _db
 from services.card_identity.hooks import local_identity, try_hub
 
-try:
-    from .card_mapping import ensure_id_mapping_columns
-except Exception:
-    ensure_id_mapping_columns = None
-
+from services import update_http
 
 PTCGTW_CARD_API = "https://ptcgtw.shop/index_function/api/mysqli_api_2.php"
 PTCGTW_API_PARAMS = "?type=%E5%96%AE%E5%8D%A1%E8%B3%87%E6%96%99&lan=0&format=json&variant_id="
@@ -28,31 +24,8 @@ from services.card_name_overrides import (  # noqa: E402
     tw_name_candidates,
 )
 
-_MAPPING_COLUMNS_READY = False
-
-
-def _ensure_mapping_columns_once(cursor=None):
-    global _MAPPING_COLUMNS_READY
-    if _MAPPING_COLUMNS_READY:
-        return
-    if cursor is not None:
-        new_cols = {
-            "confidence": "VARCHAR DEFAULT 'MEDIUM'",
-            "score": "INTEGER DEFAULT 0",
-            "match_detail": "TEXT",
-            "matched_at": "TIMESTAMP DEFAULT CURRENT_TIMESTAMP",
-            "source": "VARCHAR DEFAULT 'ptcgtw'",
-        }
-        for name, definition in new_cols.items():
-            cursor.execute(f"ALTER TABLE id_mapping ADD COLUMN IF NOT EXISTS {name} {definition}")
-        _MAPPING_COLUMNS_READY = True
-        return
-    if ensure_id_mapping_columns:
-        try:
-            ensure_id_mapping_columns()
-        except Exception:
-            pass
-    _MAPPING_COLUMNS_READY = True
+# Kept as a compatibility attribute only; no runtime schema decisions.
+_MAPPING_COLUMNS_READY = True
 
 
 def normalize_text(value):
@@ -175,7 +148,7 @@ def fetch_ptcgtw_card(variant_id, session=None):
         close_session = True
     try:
         url = f"{PTCGTW_CARD_API}{PTCGTW_API_PARAMS}{variant_id}"
-        resp = session.get(url, timeout=10, headers=DEFAULT_HEADERS)
+        resp = update_http.request(url, session=session, timeout=10, headers=DEFAULT_HEADERS)
         if resp.status_code != 200:
             return None
         data = resp.json()
@@ -369,26 +342,55 @@ def _find_by_name_skill(cursor, ptcgtw_card):
 
 
 def upsert_mapping(cursor, variant_id, local_card_id, confidence="FALLBACK", score=100, source="name_skill_fallback", detail=None):
-    _ensure_mapping_columns_once(cursor)
     detail_json = json.dumps(detail or {}, ensure_ascii=False)
+    cursor.execute("""
+        INSERT INTO id_mapping (external_variant_id, local_card_id, confidence, score, match_detail, matched_at, source)
+        VALUES (%s, %s, %s, %s, %s, CURRENT_TIMESTAMP, %s)
+        ON CONFLICT (external_variant_id) DO UPDATE SET
+            local_card_id = EXCLUDED.local_card_id,
+            confidence = EXCLUDED.confidence,
+            score = EXCLUDED.score,
+            match_detail = EXCLUDED.match_detail,
+            matched_at = CURRENT_TIMESTAMP,
+            source = EXCLUDED.source
+    """, (variant_id, local_card_id, confidence, int(score), detail_json, source))
+
+
+def normalized_id(value):
+    value = str(value).removeprefix('v_')
+    return int(value) if value.isdecimal() and 0 < int(value) <= 2147483647 else None
+
+
+def prefetch_variants(values):
+    """Snapshot local misses, close the read transaction, then do all external IO.
+
+    resolve_variant rechecks the Hub and legacy mapping in the write transaction.
+    It must never fetch over HTTP using a caller-owned cursor.
+    """
+    import database
+    ids = sorted({v for value in values if (v := normalized_id(value)) is not None})
+    if not ids:
+        return {}
+    conn = database.get_db_connection()
+    if not conn:
+        raise RuntimeError('Mapping DB unavailable')
     try:
-        cursor.execute("""
-            INSERT INTO id_mapping (external_variant_id, local_card_id, confidence, score, match_detail, matched_at, source)
-            VALUES (%s, %s, %s, %s, %s, CURRENT_TIMESTAMP, %s)
-            ON CONFLICT (external_variant_id) DO UPDATE SET
-                local_card_id = EXCLUDED.local_card_id,
-                confidence = EXCLUDED.confidence,
-                score = EXCLUDED.score,
-                match_detail = EXCLUDED.match_detail,
-                matched_at = CURRENT_TIMESTAMP,
-                source = EXCLUDED.source
-        """, (variant_id, local_card_id, confidence, int(score), detail_json, source))
-    except Exception:
-        cursor.execute("""
-            INSERT INTO id_mapping (external_variant_id, local_card_id)
-            VALUES (%s, %s)
-            ON CONFLICT (external_variant_id) DO UPDATE SET local_card_id = EXCLUDED.local_card_id
-        """, (variant_id, local_card_id))
+        cur = conn.cursor()
+        placeholders = ','.join(['(%s)'] * len(ids))
+        cur.execute(f"""WITH wanted(vid) AS (VALUES {placeholders})
+            SELECT vid FROM wanted WHERE NOT EXISTS (
+              SELECT 1 FROM id_mapping m JOIN cards c ON c.card_id=m.local_card_id
+              WHERE m.external_variant_id=wanted.vid) ORDER BY vid""", tuple(ids))
+        missing = [r['vid'] for r in cur.fetchall() if not try_hub(conn, _hub_card, r['vid'])]
+    finally:
+        conn.close()
+    if not missing:
+        return {}
+    session = requests.Session()
+    try:
+        return {vid: fetch_ptcgtw_card(vid, session) for vid in missing}
+    finally:
+        session.close()
 
 
 def _missing_info(variant_id, ptcgtw_card=None, reason="not_found"):
@@ -415,16 +417,17 @@ def _hub_card(hub, variant_id):
     return None
 
 
-def resolve_variant(cursor, variant_id, session=None, write_mapping=True):
+def resolve_variant(cursor, variant_id, session=None, write_mapping=True, *, prefetched=None):
     conn = getattr(cursor, 'connection', None)
-    if isinstance(variant_id, str):
-        variant_id = variant_id.removeprefix('v_')
+    variant_id = normalized_id(variant_id)
+    if variant_id is None:
+        return {'local_card_id': None, 'missing': _missing_info(None, reason='invalid_variant')}
     card = try_hub(conn, _hub_card, variant_id)
     if card:
         return {'local_card_id': card['card_id'], 'card_row': card, 'source': 'identity_hub',
                 'ptcgtw_card': None, 'missing': None}
 
-    result = _resolve_legacy_variant(cursor, variant_id, session, write_mapping)
+    result = _resolve_legacy_variant(cursor, variant_id, prefetched, write_mapping)
     if write_mapping and result['local_card_id']:
         def remember(hub):
             identity = local_identity(hub, result['local_card_id'])
@@ -435,7 +438,7 @@ def resolve_variant(cursor, variant_id, session=None, write_mapping=True):
     return result
 
 
-def _resolve_legacy_variant(cursor, variant_id, session, write_mapping):
+def _resolve_legacy_variant(cursor, variant_id, prefetched, write_mapping):
     mapped = _fetch_mapping(cursor, variant_id)
     if mapped:
         return {
@@ -446,7 +449,7 @@ def _resolve_legacy_variant(cursor, variant_id, session, write_mapping):
             "missing": None,
         }
 
-    ptcgtw_card = fetch_ptcgtw_card(variant_id, session=session)
+    ptcgtw_card = (prefetched or {}).get(variant_id)
     if not ptcgtw_card:
         return {
             "local_card_id": None,

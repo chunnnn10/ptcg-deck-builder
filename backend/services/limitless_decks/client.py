@@ -6,6 +6,7 @@ import time
 from urllib.parse import urljoin
 
 import requests
+from services.update_http import request
 
 
 BASE_URL = "https://limitlesstcg.com"
@@ -41,7 +42,7 @@ class LimitlessClient:
         url = self.absolute_url(url_or_path)
         self._throttle()
         try:
-            response = self.session.get(url, params=params, timeout=25)
+            response = request(url, session=self.session, params=params, timeout=25)
         except requests.RequestException as exc:
             raise LimitlessFetchError(url, str(exc)) from exc
         if response.status_code != 200:
@@ -49,10 +50,13 @@ class LimitlessClient:
         response.encoding = "utf-8"
         return response.text
 
+    def close(self):
+        self.session.close()
+
     def _throttle(self) -> None:
         with self._lock:
-            elapsed = time.time() - self._last_request_at
+            elapsed = time.monotonic() - self._last_request_at
             target = random.uniform(self.min_delay, self.max_delay)
             if elapsed < target:
                 time.sleep(target - elapsed)
-            self._last_request_at = time.time()
+            self._last_request_at = time.monotonic()

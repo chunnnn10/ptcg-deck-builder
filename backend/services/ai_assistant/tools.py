@@ -35,7 +35,7 @@ _CJK_RE = re.compile(r"[\u3400-\u9fff\uf900-\ufaff]")
 
 
 def _ensure_pg_trgm(conn) -> tuple[bool, str]:
-    """嘗試啟用 pg_trgm，只做一次並快取結果；失敗回 (False, reason)。"""
+    """檢查 pg_trgm，只做一次並快取結果；失敗回 (False, reason)。"""
     if _PG_TRGM_CACHE.get("checked"):
         return bool(_PG_TRGM_CACHE.get("available")), str(_PG_TRGM_CACHE.get("reason") or "")
     with _PG_TRGM_LOCK:
@@ -45,9 +45,10 @@ def _ensure_pg_trgm(conn) -> tuple[bool, str]:
         reason = ""
         try:
             cursor = conn.cursor()
-            cursor.execute("CREATE EXTENSION IF NOT EXISTS pg_trgm")
-            conn.commit()
-            available = True
+            cursor.execute("SELECT 1 FROM pg_extension WHERE extname='pg_trgm'")
+            available = bool(cursor.fetchone())
+            if not available:
+                reason = 'pg_trgm unavailable'
         except Exception as exc:
             reason = str(exc)
             try:
@@ -947,6 +948,7 @@ def semantic_search_cards(query: str, limit: int = CARD_LIMIT, filters: dict[str
         return _with_degraded(_rank_and_merge(query, keyword_cards, [], {}, limit, predicate_filter), "db_unavailable")
     try:
         ensure_ai_schema(conn)
+        conn.commit()  # End the schema probe before embedding HTTP.
         cursor = conn.cursor()
         vector_cards: list[dict[str, Any]] = []
         vector_scores: dict[str, float] = {}
@@ -1086,6 +1088,7 @@ def _meta_from_embedding(query: str, source_types: list[str], limit: int) -> lis
         return []
     try:
         ensure_ai_schema(conn)
+        conn.commit()  # End the schema probe before embedding HTTP.
         vector = embed_texts([query])[0]
         cursor = conn.cursor()
         cursor.execute(

@@ -10,7 +10,7 @@ Base URL: https://api.tcgdex.net/v2
     cards = client.search_cards('zh-tw', '皮卡丘')  # 名稱搜尋
     sets = client.list_sets('ja')                   # 日文系列列表
 """
-import time
+from services.update_http import request
 import logging
 from typing import Optional
 from urllib.parse import quote
@@ -21,8 +21,6 @@ logger = logging.getLogger(__name__)
 
 API_BASE = "https://api.tcgdex.net/v2"
 REQUEST_TIMEOUT = 10  # seconds
-MAX_RETRIES = 3
-RETRY_BACKOFF = 0.5  # seconds base
 
 
 class TCGDexClient:
@@ -41,18 +39,14 @@ class TCGDexClient:
 
     def _get(self, url: str) -> Optional[dict]:
         """發送 GET 請求，含重試。"""
-        for attempt in range(MAX_RETRIES):
-            try:
-                resp = self._session.get(url, timeout=REQUEST_TIMEOUT)
-                if resp.status_code == 404:
-                    return None
-                if resp.status_code == 200:
-                    return resp.json()
-                logger.warning(f"TCGDex HTTP {resp.status_code} for {url}")
-            except requests.RequestException as e:
-                logger.warning(f"TCGDex request failed (attempt {attempt + 1}): {e}")
-            if attempt < MAX_RETRIES - 1:
-                time.sleep(RETRY_BACKOFF * (2 ** attempt))
+        try:
+            resp = request(url, session=self._session, timeout=REQUEST_TIMEOUT)
+            if resp.status_code == 200:
+                return resp.json()
+            if resp.status_code != 404:
+                logger.warning("TCGDex HTTP %s for %s", resp.status_code, url)
+        except requests.RequestException as exc:
+            logger.warning("TCGDex request failed: %s", exc)
         return None
 
     def _cached_get(self, url: str) -> Optional[dict]:

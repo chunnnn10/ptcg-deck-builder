@@ -63,10 +63,6 @@ _MAX_WINDOW = max(window for window, _limit in _RATE_LIMITS.values())
 _RATE_LIMIT_TABLE = 'rate_limit_events'
 _ANON_QUOTA_TABLE = 'anon_quota'
 
-_schema_ready = False
-_schema_lock = threading.Lock()
-
-
 def _is_trusted_peer(remote: str) -> bool:
     """判斷直接連線的 peer 是否為可信任代理。
 
@@ -130,53 +126,19 @@ def _db_connection():
         return None
 
 
-def _ensure_schema(cursor) -> None:
-    """冪等建立共享計數器資料表（可安全並發／重複執行）。"""
-    cursor.execute(
-        f"""
-        CREATE TABLE IF NOT EXISTS {_RATE_LIMIT_TABLE} (
-            action VARCHAR(64),
-            ip VARCHAR(64),
-            ts DOUBLE PRECISION
-        )
-        """
-    )
-    cursor.execute(
-        f"""
-        CREATE INDEX IF NOT EXISTS idx_{_RATE_LIMIT_TABLE}_action_ip_ts
-        ON {_RATE_LIMIT_TABLE} (action, ip, ts)
-        """
-    )
-    cursor.execute(
-        f"""
-        CREATE TABLE IF NOT EXISTS {_ANON_QUOTA_TABLE} (
-            ip VARCHAR(64) PRIMARY KEY,
-            day VARCHAR(16),
-            count INTEGER DEFAULT 0
-        )
-        """
-    )
-
-
 def _run_db(fn):
     """在單一交易內執行 fn(cursor)。
 
     回傳 (True, result) 表示 DB 成功處理；任何失敗（連線、SQL、交易）
     都回傳 (False, None)，呼叫端據此退回記憶體計數。
     """
-    global _schema_ready
     conn = _db_connection()
     if not conn:
         return False, None
     try:
         cursor = conn.cursor()
-        if not _schema_ready:
-            _ensure_schema(cursor)
         result = fn(cursor)
         conn.commit()
-        if not _schema_ready:
-            with _schema_lock:
-                _schema_ready = True
         return True, result
     except Exception:
         try:

@@ -18,6 +18,7 @@ from urllib.parse import urljoin
 from dataclasses import dataclass, field
 
 import requests
+from services import update_http, update_jobs as jobs
 from bs4 import BeautifulSoup, Tag
 
 import config
@@ -141,23 +142,20 @@ class JPCardData:
 # ==========================================
 # HTTP Helpers
 # ==========================================
-def _fetch(url: str, max_retries: int = 3, timeout: int = 15, session=None) -> Optional[BeautifulSoup]:
+def _fetch(url: str, max_retries: int = 3, timeout: int = 15, session=None, *, strict=False) -> Optional[BeautifulSoup]:
     """GET 頁面，回傳 BeautifulSoup。可傳入 requests.Session 重用連線。"""
-    fetcher = session or requests
-    for attempt in range(max_retries):
-        try:
-            resp = fetcher.get(url, headers=JP_HEADERS, timeout=timeout)
-            if resp.status_code == 404:
-                return None
-            resp.raise_for_status()
-            resp.encoding = "utf-8"
-            # lxml 比 html.parser 快 ~5x
-            return BeautifulSoup(resp.text, "lxml")
-        except requests.RequestException as e:
-            logger.debug(f"Request failed ({attempt + 1}/{max_retries}): {e}")
-            if attempt < max_retries - 1:
-                time.sleep(1.5 * (attempt + 1))
-    return None
+    try:
+        resp = update_http.request(url, session=session, headers=JP_HEADERS, timeout=timeout, attempts=max_retries)
+        if resp.status_code == 404:
+            return None
+        resp.raise_for_status()
+        resp.encoding = 'utf-8'
+        return BeautifulSoup(resp.text, 'lxml')
+    except requests.RequestException as exc:
+        if strict:
+            raise
+        logger.debug('Request failed: %s', exc)
+        return None
 
 
 def _download_image(url: str, save_path: str) -> bool:
@@ -168,7 +166,7 @@ def _download_image(url: str, save_path: str) -> bool:
     try:
         if not url.startswith("http"):
             url = urljoin(JP_BASE_URL, url)
-        resp = requests.get(url, headers=JP_HEADERS, timeout=30, stream=True)
+        resp = update_http.request(url, headers=JP_HEADERS, timeout=30, stream=True)
         if resp.status_code == 200:
             with open(save_path, 'wb') as f:
                 for chunk in resp.iter_content(1024):
@@ -608,7 +606,6 @@ def save_card_to_db(card: JPCardData, skip_images: bool = False, conn=None) -> b
     except Exception as e:
         # 共享連線也必須 rollback：交易已進入 aborted 狀態，
         # 不 rollback 會讓後續所有寫入靜默失敗，最終 worker 線程直接死亡。
-        # 代價是放棄本批次尚未 commit 的卡片（最多 50 張），下次爬取會補回。
         try:
             conn.rollback()
         except Exception:
@@ -625,93 +622,9 @@ def save_card_to_db(card: JPCardData, skip_images: bool = False, conn=None) -> b
 # ==========================================
 def crawl_card_range(start_id: int, end_id: int, num_workers: int = 30,
                      skip_images: bool = False, request_delay: float = 0.0):
-    """
-    爬取指定範圍的 card ID。
-    多線程：scanner 線程遍歷 ID，worker 線程解析 + 寫入。
-    預設 30 workers，無延遲 — 日站承受能力強，不需冷卻。
-    """
-    global JP_UPDATE_STATE
-    with jp_update_lock:
-        JP_UPDATE_STATE['running'] = True
-        JP_UPDATE_STATE['progress'] = 0
-        JP_UPDATE_STATE['completed_tasks'] = 0
-        JP_UPDATE_STATE['total_tasks'] = end_id - start_id + 1
-        JP_UPDATE_STATE['logs'] = []
-
-    os.makedirs(JP_IMAGE_DIR, exist_ok=True)
-
-    task_queue: queue.Queue = queue.Queue()
-    stats = {"parsed": 0, "skipped": 0, "errors": 0, "total": end_id - start_id + 1}
-
-    def worker(worker_id: int):
-        session = requests.Session()
-        session.headers.update(JP_HEADERS)
-        conn = database.get_db_connection()
-        batch_count = 0
-        try:
-            while True:
-                try:
-                    card_id = task_queue.get(timeout=3)
-                except queue.Empty:
-                    break
-
-                try:
-                    card = parse_detail_page(card_id, session=session)
-                    if card:
-                        save_card_to_db(card, skip_images=skip_images, conn=conn)
-                        batch_count += 1
-                        stats["parsed"] += 1
-                        if stats["parsed"] % 50 == 0:
-                            pct = stats["parsed"] / stats["total"] * 100 if stats["total"] else 0
-                            jp_log(f"[{pct:.1f}%] 已解析 {stats['parsed']}/{stats['total']} 張 (當前 ID: {card_id})")
-                    else:
-                        stats["skipped"] += 1
-                except Exception as e:
-                    stats["errors"] += 1
-                    if stats["errors"] <= 10:
-                        jp_log(f"Worker {worker_id} error at ID {card_id}: {e}")
-
-                with jp_update_lock:
-                    JP_UPDATE_STATE['completed_tasks'] += 1
-                    if JP_UPDATE_STATE['total_tasks'] > 0:
-                        JP_UPDATE_STATE['progress'] = int(
-                            JP_UPDATE_STATE['completed_tasks'] / JP_UPDATE_STATE['total_tasks'] * 100
-                        )
-
-                if batch_count >= 50:
-                    conn.commit()
-                    batch_count = 0
-                task_queue.task_done()
-
-        finally:
-            if batch_count > 0:
-                conn.commit()
-            conn.close()
-            session.close()
-        jp_log(f"Worker {worker_id} finished")
-
-    # 啟動 workers
-    workers = []
-    for i in range(num_workers):
-        t = threading.Thread(target=worker, args=(i + 1,), daemon=True)
-        t.start()
-        workers.append(t)
-
-    # Scanner: 將所有 ID 放入 queue
-    for card_id in range(start_id, end_id + 1):
-        task_queue.put(card_id)
-
-    jp_log(f"開始爬取 ID 範圍 {start_id} → {end_id}，共 {stats['total']} 個任務")
-
-    # 等待完成
-    task_queue.join()
-
-    with jp_update_lock:
-        JP_UPDATE_STATE['running'] = False
-        JP_UPDATE_STATE['progress'] = 100
-
-    jp_log(f"🎉 爬取完成！解析: {stats['parsed']}, 跳過: {stats['skipped']}, 錯誤: {stats['errors']}")
-    return stats
+    start_id = jobs.integer(start_id, 'start_id', 1, 999999)
+    end_id = jobs.integer(end_id, 'end_id', start_id, min(999999, start_id + 99999))
+    return _crawl_id_list(range(start_id, end_id + 1), num_workers, skip_images, request_delay)
 
 
 def crawl_all(workers: int = 30, skip_images: bool = False):
@@ -742,7 +655,7 @@ def fetch_jp_expansion_meta(persist: bool = True) -> list[dict]:
     url = "https://www.pokemon-card.com/card-search/index.php"
     jp_log("正在同步 JP 擴充包列表...")
     try:
-        resp = requests.get(url, headers=JP_HEADERS, timeout=15)
+        resp = update_http.request(url, headers=JP_HEADERS, timeout=15)
         if resp.status_code != 200:
             jp_log(f"JP 搜尋頁回應異常: {resp.status_code}")
             return []
@@ -775,7 +688,8 @@ def fetch_jp_expansion_meta(persist: bool = True) -> list[dict]:
     jp_log(f"從 JP 搜尋頁找到 {len(expansions)} 個擴充包")
 
     if persist and expansions:
-        _persist_jp_expansion_sets(expansions)
+        if _persist_jp_expansion_sets(expansions) != len(expansions):
+            raise RuntimeError('Incomplete JP expansion persistence')
 
     return expansions
 
@@ -791,17 +705,7 @@ def _persist_jp_expansion_sets(expansions: list[dict]) -> int:
     written = 0
     try:
         cursor = conn.cursor()
-        # 自愈：確保表有 sort_order、set_code 唯一約束，並清走重複行。
-        try:
-            database._ensure_expansion_table_ready(cursor, 'jp_expansion_sets')
-            conn.commit()
-        except Exception as e:
-            jp_log(f"整理 jp_expansion_sets 表時出錯（繼續嘗試寫入）: {e}")
-            try:
-                conn.rollback()
-            except Exception:
-                pass
-        for idx, exp in enumerate(expansions):
+        for idx, exp in sorted(enumerate(expansions), key=lambda pair: pair[1]['code']):
             code = str(exp.get('code') or '').strip()
             name = (exp.get('name') or '').strip()
             series = (exp.get('series') or '').strip()
@@ -863,7 +767,7 @@ def detect_new_jp_expansion_codes(max_new: int = 3) -> list[str]:
     """
     conn = database.get_db_connection()
     if not conn:
-        return []
+        raise RuntimeError('JP detection unavailable')
     try:
         cursor = conn.cursor()
         # 用官方列表出現次序 (sort_order 越細 = 越新) 排序；舊做法靠 last_updated，
@@ -875,7 +779,7 @@ def detect_new_jp_expansion_codes(max_new: int = 3) -> list[str]:
         return [r['set_code'] for r in rows if r.get('set_code')]
     except Exception as e:
         jp_log(f"偵測 JP 新系列失敗: {e}")
-        return []
+        raise
     finally:
         conn.close()
 
@@ -961,7 +865,7 @@ def crawl_expansion_card_ids(expansion_code: str, max_pages: int = 20,
         url = (f"https://www.pokemon-card.com/card-search/index.php"
                f"?keyword=&se_ta=&regulation_sidebar_form=all"
                f"&pg={expansion_code}&illust=&sm_and_keyword=true&page={page}")
-        soup = _fetch(url)
+        soup = _fetch(url, strict=True)
         if not soup:
             break
 
@@ -1006,10 +910,12 @@ def crawl_by_expansions(expansion_codes: list[str], num_workers: int = 30,
             slug_counts: dict = {}
             ids = crawl_expansion_card_ids(code, slug_counts=slug_counts)
             jp_log(f"  擴充包 {code}: 共 {len(ids)} 張卡牌")
+            if not ids:
+                raise RuntimeError(f'Empty JP set {code}')
             all_card_ids.extend(ids)
             card_set_code = pick_card_set_code(slug_counts)
-            if card_set_code:
-                _persist_jp_card_set_code(code, card_set_code)
+            if card_set_code and not _persist_jp_card_set_code(code, card_set_code):
+                raise RuntimeError(f'Could not persist JP slug: {code}')
 
         # 去重
         unique_ids = sorted(set(all_card_ids))
@@ -1022,92 +928,61 @@ def crawl_by_expansions(expansion_codes: list[str], num_workers: int = 30,
             JP_UPDATE_STATE['running'] = False
 
 
-def _crawl_id_list(card_ids: list[int], num_workers: int = 30,
-                   skip_images: bool = False) -> dict:
-    """爬取指定 ID 列表（複用 crawl_card_range 的多線程邏輯但只爬指定 ID）"""
-    global JP_UPDATE_STATE
+def _crawl_id_list(card_ids, num_workers=30, skip_images=False, request_delay=0):
+    num_workers = jobs.integer(num_workers, 'workers')
+    if not 0 <= request_delay <= 30 or not card_ids:
+        raise ValueError('Invalid delay or empty JP plan')
+    tasks = queue.Queue()
+    for card_id in card_ids:
+        tasks.put(card_id)
+    total = len(card_ids)
     with jp_update_lock:
-        JP_UPDATE_STATE['running'] = True
-        JP_UPDATE_STATE['progress'] = 0
-        JP_UPDATE_STATE['completed_tasks'] = 0
-        JP_UPDATE_STATE['total_tasks'] = len(card_ids)
-        JP_UPDATE_STATE['logs'] = []
+        JP_UPDATE_STATE.update(running=True, progress=0, completed_tasks=0, total_tasks=total, logs=[])
 
-    os.makedirs(JP_IMAGE_DIR, exist_ok=True)
-
-    task_queue: queue.Queue = queue.Queue()
-    stats = {"parsed": 0, "skipped": 0, "errors": 0, "total": len(card_ids)}
-
-    def worker(worker_id: int):
+    def worker(wid, tasks):
+        parsed = skipped = errors = 0
         session = requests.Session()
-        session.headers.update(JP_HEADERS)
-        conn = database.get_db_connection()
-        batch_count = 0
         try:
             while True:
+                card_id = tasks.get(timeout=2)
                 try:
-                    card_id = task_queue.get_nowait()
-                except queue.Empty:
-                    break
-                try:
-                    card = parse_detail_page(card_id, session=session)
-                    if card:
-                        if not save_card_to_db(card, skip_images=skip_images, conn=conn):
-                            raise RuntimeError("JP card was not saved")
-                        batch_count += 1
-                        stats["parsed"] += 1
-                        if stats["parsed"] % 50 == 0:
-                            pct = stats["parsed"] / stats["total"] * 100 if stats["total"] else 0
-                            jp_log(f"[{pct:.1f}%] 已解析 {stats['parsed']}/{stats['total']} 張 (當前 ID: {card_id})")
-                    else:
-                        stats["skipped"] += 1
-                except Exception as e:
-                    stats["errors"] += 1
-                    if stats["errors"] <= 10:
-                        jp_log(f"Worker {worker_id} error at ID {card_id}: {e}")
-
-                with jp_update_lock:
-                    JP_UPDATE_STATE['completed_tasks'] += 1
-                    if JP_UPDATE_STATE['total_tasks'] > 0:
-                        JP_UPDATE_STATE['progress'] = int(
-                            JP_UPDATE_STATE['completed_tasks'] / JP_UPDATE_STATE['total_tasks'] * 100
-                        )
-                if conn and batch_count >= 50:
-                    conn.commit()
-                    batch_count = 0
-                task_queue.task_done()
+                    if card_id is None:
+                        break
+                    jobs.checkpoint()
+                    try:
+                        card = parse_detail_page(card_id, session=session)
+                        if not card:
+                            skipped += 1
+                        elif save_card_to_db(card, skip_images=skip_images):  # owns and commits one pivot
+                            parsed += 1
+                        else:
+                            errors += 1
+                    except Exception as exc:
+                        errors += 1
+                        jp_log(f'JP #{card_id} failed: {exc}')
+                    with jp_update_lock:
+                        JP_UPDATE_STATE['completed_tasks'] += 1
+                        JP_UPDATE_STATE['progress'] = min(99, JP_UPDATE_STATE['completed_tasks'] * 100 // total)
+                    if request_delay:
+                        time.sleep(request_delay)
+                finally:
+                    tasks.task_done()
+            return parsed, skipped, errors
         finally:
-            try:
-                if conn and batch_count > 0:
-                    conn.commit()
-            finally:
-                if conn:
-                    conn.close()
-                session.close()
+            session.close()
 
-    for cid in card_ids:
-        task_queue.put(cid)
-
-    workers = []
-    for i in range(num_workers):
-        t = threading.Thread(target=worker, args=(i + 1,), daemon=True)
-        t.start()
-        workers.append(t)
-
-    for t in workers:
-        t.join()  # 最後一批 commit 完成後，先向自動更新回報完成
-
-    with jp_update_lock:
-        JP_UPDATE_STATE['running'] = False
-        JP_UPDATE_STATE['progress'] = 100
-
-    jp_log(f"🎉 爬取完成！解析: {stats['parsed']}, 跳過: {stats['skipped']}, 錯誤: {stats['errors']}")
-    return stats
+    try:
+        batches = jobs.drain(tasks, worker, num_workers)
+        parsed, skipped, errors = map(sum, zip(*batches))
+        with jp_update_lock:
+            JP_UPDATE_STATE['progress'] = 100
+        return jobs.result(updated=parsed, failed=errors + skipped, planned=total, total=total,
+                           parsed=parsed, errors=errors, skipped=skipped, message=f'JP: {parsed}/{total}')
+    finally:
+        with jp_update_lock:
+            JP_UPDATE_STATE['running'] = False
 
 
-# ==========================================
-# ID 範圍偵測 (可選：自動偵測最大 ID)
-# ==========================================
 def detect_max_card_id(sample_step: int = 500) -> int:
     """
     二分搜尋最大有效 card ID。
@@ -1118,7 +993,7 @@ def detect_max_card_id(sample_step: int = 500) -> int:
         mid = (low + high) // 2
         url = JP_DETAIL_URL_TEMPLATE.format(card_id=mid)
         try:
-            resp = requests.get(url, headers=JP_HEADERS, timeout=10)
+            resp = update_http.request(url, headers=JP_HEADERS, timeout=10)
             if resp.status_code == 200 and "マンキー" not in resp.text[:200]:
                 # 粗略判斷：200 OK 且有內容
                 low = mid + 1

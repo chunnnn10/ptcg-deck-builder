@@ -15,17 +15,16 @@ import sys
 import time
 import threading
 import requests
-import psycopg2
-from datetime import date
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from bs4 import BeautifulSoup
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '../..'))
 import config
 import database
-from services.deck_importer.card_resolver import resolve_variant
+from services.card_identity import _db
+from services.deck_importer.card_resolver import resolve_variant, normalized_id, prefetch_variants
 from services.deck_importer.search_index import write_search_index_rows
-from services.auto_update_runs import record_run
+from services import update_http, update_jobs as jobs
 
 # ── 常數 ──
 BASE_URL = "https://ptcgtw.shop"
@@ -38,8 +37,6 @@ DETAIL_API_URL = "https://ptcgtw.shop/index_function/api/23_01_load_deck_ptcgtw_
 
 # 每日更新預設掃描頁數（每來源）
 DAILY_PAGES_PER_SOURCE = {"DJ": 5, "DE": 2}
-# 總頁數偵測失敗時的 fallback（2026-08 實測值）
-FALLBACK_PAGES = {"DJ": 2060, "DE": 38}
 
 HEADERS = {
     'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
@@ -48,8 +45,6 @@ HEADERS = {
     'x-requested-with': 'XMLHttpRequest'
 }
 
-# 請求節流：全域最少間隔（秒），避免打爆來源站
-MIN_REQUEST_INTERVAL = 0.5
 RETRY_COUNT = 3
 REQUEST_TIMEOUT = 20
 
@@ -57,46 +52,13 @@ REQUEST_TIMEOUT = 20
 DETAIL_REFRESH_DAYS = getattr(config, 'JP_DECK_DETAIL_REFRESH_DAYS', 30)
 DETAIL_FETCH_CAP = getattr(config, 'JP_DECK_DETAIL_FETCH_CAP', 500)
 
-# 持久化最新更新時間 / 缺漏偵測摘要（重啟後 admin 仍可顯示）
-DECK_UPDATE_META_FILE = os.path.normpath(
-    os.path.join(os.path.dirname(__file__), '../../../data/deck_update_meta.json')
-)
-
-
-# ── 全域請求節流 ──
-_request_lock = threading.Lock()
-_last_request_at = 0.0
-
-
-def _throttle():
-    """全域節流：任何兩次對來源站的請求間隔 >= MIN_REQUEST_INTERVAL 秒。"""
-    global _last_request_at
-    with _request_lock:
-        elapsed = time.time() - _last_request_at
-        wait = MIN_REQUEST_INTERVAL - elapsed
-        if wait > 0:
-            time.sleep(wait)
-        _last_request_at = time.time()
-
-
 def _fetch_with_retry(method, url, payload=None):
-    """帶節流與重試的請求。成功回傳 response，失敗回傳 None。"""
-    for attempt in range(1, RETRY_COUNT + 1):
-        _throttle()
-        try:
-            if method == 'GET':
-                resp = requests.get(url, headers=HEADERS, timeout=REQUEST_TIMEOUT)
-            else:
-                resp = requests.post(url, json=payload, headers=HEADERS, timeout=REQUEST_TIMEOUT)
-            if resp.status_code == 200:
-                return resp
-            if resp.status_code in (429, 503, 502):
-                time.sleep(2 * attempt)
-                continue
-            return None
-        except requests.RequestException:
-            time.sleep(2 * attempt)
-    return None
+    try:
+        response = update_http.request(url, method=method, headers=HEADERS, timeout=REQUEST_TIMEOUT,
+                                       attempts=RETRY_COUNT, **({'json': payload} if payload else {}))
+        return response if response.status_code == 200 else None
+    except requests.RequestException:
+        return None
 
 
 # ── 狀態追蹤 ──
@@ -195,29 +157,6 @@ update_state = UpdateState()
 
 
 # ── 輔助函數 ──
-def ensure_card_list_column():
-    """確保 imported_decks 有 card_list 欄位（舊庫相容）"""
-    conn = database.get_db_connection()
-    if not conn:
-        return
-    try:
-        cursor = conn.cursor()
-        cursor.execute("""
-            SELECT column_name FROM information_schema.columns
-            WHERE table_name = 'imported_decks'
-        """)
-        existing = {row['column_name'] for row in cursor.fetchall()}
-        if 'card_list' not in existing:
-            cursor.execute("ALTER TABLE imported_decks ADD COLUMN card_list TEXT DEFAULT '[]'")
-            conn.commit()
-            print("[Migration] Added imported_decks.card_list")
-    except Exception as e:
-        conn.rollback()
-        print(f"[Migration] Error: {e}")
-    finally:
-        conn.close()
-
-
 def _has_populated_card_list(value):
     if not value:
         return False
@@ -318,38 +257,38 @@ def detect_total_pages(source_path):
     2. 打開嗰頁：有牌就繼續 +1 直到空頁
     3. 冇牌就往回減直到有牌
     """
-    hinted = 1
-    try:
-        resp = _fetch_with_retry('GET', f"{BASE_URL}/{source_path}?path={source_path}&page=1")
-        if resp:
-            nums = [int(m) for m in re.findall(r'page=(\d+)', resp.text)]
-            if nums:
-                hinted = max(nums)
-    except Exception:
-        hinted = FALLBACK_PAGES.get(source_path, 1)
-
+    resp = _fetch_with_retry('GET', f"{BASE_URL}/{source_path}?path={source_path}&page=1")
+    if not resp or not parse_deck_articles(resp.text):
+        raise RuntimeError(f'Could not verify first page: {source_path}')
+    hinted = max([int(m) for m in re.findall(r'page=(\d+)', resp.text)] or [1])
     hinted = max(1, hinted)
     count = _count_decks_on_page(source_path, hinted)
-    if count and count > 0:
+    if count is None:
+        raise RuntimeError('Page probe failed')
+    if count > 0:
         last = hinted
         page = hinted + 1
         while page <= hinted + 400:
             nxt = _count_decks_on_page(source_path, page)
+            if nxt is None:
+                raise RuntimeError('Page probe failed')
             if not nxt:
-                break
+                return last
             last = page
             page += 1
-        return last
+        raise RuntimeError('Page probe limit reached')
 
     page = hinted - 1
     while page >= 1:
         nxt = _count_decks_on_page(source_path, page)
+        if nxt is None:
+            raise RuntimeError('Page probe failed')
         if nxt:
             return page
         page -= 1
         if hinted - page > 400:
             break
-    return FALLBACK_PAGES.get(source_path, hinted)
+    raise RuntimeError('Unverified empty source')
 
 
 def count_source_decks(source_path):
@@ -389,7 +328,7 @@ def upsert_deck_from_list(cursor, deck_info, source):
             event_name = EXCLUDED.event_name,
             report_text = EXCLUDED.report_text,
             images_json = EXCLUDED.images_json
-        RETURNING id
+        RETURNING id, (xmax=0) AS inserted
     """, (
         deck_info["code"], deck_info["title"], deck_info["date"],
         deck_info["title"], deck_info["image_url"],
@@ -400,57 +339,42 @@ def upsert_deck_from_list(cursor, deck_info, source):
         json.dumps(deck_info["images"], ensure_ascii=False),
     ))
     row = cursor.fetchone()
-    return row["id"] if row else None
+    return row
 
 
-def crawl_list_page(source_path, page_num, code_collector=None):
-    """爬取一頁列表並做輕量 UPSERT（不呼叫詳情 API）。
-    回傳 (found, new, failed)。"""
-    page_label = f"{source_path}#{page_num}"
-    url = f"{BASE_URL}/{source_path}?path={source_path}&page={page_num}"
-    resp = _fetch_with_retry('GET', url)
-    if not resp:
-        update_state.increment(pages_done=1, decks_failed=1)
-        update_state.add_failed_page(page_label)
-        update_state.update(message=f"第 {page_num} 頁（{source_path}）請求失敗")
-        return 0, 0, 1
-
-    decks = parse_deck_articles(resp.text)
-    found, new, failed = len(decks), 0, 0
-
-    conn = database.get_db_connection()
-    if not conn:
-        update_state.increment(pages_done=1, decks_failed=max(found, 1))
-        update_state.add_failed_page(page_label)
-        update_state.update(message=f"第 {page_num} 頁（{source_path}）資料庫錯誤")
-        return 0, 0, found or 1
+def crawl_list_page(source_path, page_num, code_collector=None, *, state=None):
+    state = state or update_state
+    label = f'{source_path}#{page_num}'
+    url = f'{BASE_URL}/{source_path}?path={source_path}&page={page_num}'
+    decks = {}
+    conn = None
     try:
+        resp = _fetch_with_retry('GET', url)
+        if resp is not None:
+            decks = {d['code']: d for d in parse_deck_articles(resp.text) if d.get('code')}
+        if not decks:
+            raise ValueError(f'Empty or unavailable list: {label}')
+        conn = database.get_db_connection()
         cursor = conn.cursor()
-        for deck_info in decks:
-            try:
-                deck_id = upsert_deck_from_list(cursor, deck_info, source_path.lower())
-                if deck_id and code_collector is not None:
-                    code_collector.append(deck_info["code"])
-                if deck_id:
-                    new += 1
-            except Exception as e:
-                conn.rollback()
-                failed += 1
-                print(f"[DeckUpdater] list upsert error {deck_info.get('code')}: {e}", flush=True)
+        inserted = 0
+        for code in sorted(decks):
+            row = upsert_deck_from_list(cursor, decks[code], source_path.lower())
+            inserted += int(row['inserted'])
         conn.commit()
-    except Exception as e:
-        conn.rollback()
-        failed = max(failed, found)
-        update_state.add_failed_page(page_label)
-        print(f"[DeckUpdater] list page {page_num} DB error: {e}", flush=True)
+    except Exception as exc:
+        if conn:
+            conn.rollback()
+        state.add_failed_page(label)
+        state.increment(pages_done=1, decks_failed=len(decks) or 1)
+        state.update(message=str(exc))
+        return len(decks), 0, len(decks) or 1
     finally:
-        conn.close()
-
-    update_state.increment(
-        pages_done=1, decks_found=found, decks_new=new, decks_failed=failed
-    )
-    update_state.update(message=f"第 {page_num} 頁（{source_path}）：{new} 新 / {failed} 失敗")
-    return found, new, failed
+        if conn:
+            conn.close()
+    if code_collector is not None:
+        code_collector.extend(decks)
+    state.increment(pages_done=1, decks_found=len(decks), decks_new=inserted)
+    return len(decks), inserted, 0
 
 
 # ── 詳情 API（增量） ──
@@ -483,31 +407,28 @@ def deck_needs_detail_refresh(cursor, deck_id):
     updated_at = row.get('updated_at')
     if updated_at is None:
         return True
-    try:
-        cursor.execute(
-            "SELECT (now() AT TIME ZONE 'UTC' - %s) > INTERVAL '%s days'",
-            (updated_at, int(DETAIL_REFRESH_DAYS)),
-        )
-        return bool(cursor.fetchone()['?column?'])
-    except Exception:
-        return False
+    cursor.execute("SELECT CURRENT_TIMESTAMP - %s > %s * interval '1 day' AS stale",
+                   (updated_at, int(DETAIL_REFRESH_DAYS)))
+    return bool(cursor.fetchone()['stale'])
 
 
-def process_deck_detail(deck_code):
+def process_deck_detail(deck_code, *, state=None):
     """抓取一份牌組詳情並寫入 deck_cards / card_list / search index。
     回傳 'new' / 'failed'。
     並行 worker 對 id_mapping 做 INSERT..ON CONFLICT 時可能死鎖（40P01），
     以一致鎖序（variant 排序）降低發生率，殘留情況重試整個交易。"""
+    state = state or update_state
     deck_cards_api = fetch_deck_from_api(deck_code)
     if not deck_cards_api:
-        update_state.increment(details_failed=1)
-        update_state.update(message=f"詳情失敗：{deck_code}")
+        state.increment(details_failed=1)
+        state.update(message=f"詳情失敗：{deck_code}")
         return 'failed'
 
+    prefetched = prefetch_variants(c.get('variant_id') for c in deck_cards_api)
     for attempt in range(1, 4):
         conn = database.get_db_connection()
         if not conn:
-            update_state.increment(details_failed=1)
+            state.increment(details_failed=1)
             return 'failed'
         try:
             cursor = conn.cursor()
@@ -520,7 +441,7 @@ def process_deck_detail(deck_code):
             cursor.execute("SELECT id FROM imported_decks WHERE deck_code = %s FOR UPDATE", (deck_code,))
             row = cursor.fetchone()
             if not row:
-                update_state.increment(details_failed=1)
+                state.increment(details_failed=1)
                 return 'failed'
             deck_id = row['id']
 
@@ -529,9 +450,11 @@ def process_deck_detail(deck_code):
 
             names = {}
             card_list, matched, unmatched = resolve_and_write_deck_cards(
-                cursor, deck_id, deck_cards_api, resolved_names=names
+                cursor, deck_id, deck_cards_api, resolved_names=names, prefetched=prefetched
             )
 
+            if unmatched or not matched:
+                raise ValueError('Unresolved or invalid deck details')
             # A Hub-only hit need not exist in id_mapping. Prefer the actual resolved row.
             # 同名異圖要累加張數（UNIQUE(deck_id, card_name) + DO NOTHING 會吃掉第 2 個異圖）
             index_rows = []
@@ -559,26 +482,26 @@ def process_deck_detail(deck_code):
                 (card_list_json, deck_id),
             )
             conn.commit()
-            update_state.increment(details_done=1, cards_total=len(card_list))
+            state.increment(details_done=1, cards_total=len(card_list))
             return 'new'
         except Exception as e:
             conn.rollback()
             # 死鎖（40P01）：短暫等待後重試整個交易
-            if getattr(e, 'pgcode', None) == '40P01' and attempt < 3:
+            if getattr(e, 'pgcode', None) in ('40P01','40001') and attempt < 3:
                 print(f"[DeckUpdater] deadlock for {deck_code}, retry {attempt}", flush=True)
                 time.sleep(attempt * 1.5)
                 continue
-            update_state.increment(details_failed=1)
+            state.increment(details_failed=1)
             print(f"[DeckUpdater] detail DB error for {deck_code}: {e}", flush=True)
             return 'failed'
         finally:
             conn.close()
 
-    update_state.increment(details_failed=1)
+    state.increment(details_failed=1)
     return 'failed'
 
 
-def resolve_and_write_deck_cards(cursor, deck_id, deck_cards_api, *, resolved_names=None):
+def resolve_and_write_deck_cards(cursor, deck_id, deck_cards_api, *, resolved_names=None, prefetched=None):
     """解析 ptcgtw 卡片列表，透過 Hub / id_mapping 查 local_card_id，寫入 deck_cards。
     同時回傳 card_list（用於 imported_decks.card_list 欄位）。
     回傳: (card_list, matched_count, unmatched_count)
@@ -586,312 +509,218 @@ def resolve_and_write_deck_cards(cursor, deck_id, deck_cards_api, *, resolved_na
     card_list = []
     matched = 0
     unmatched = 0
-    session = requests.Session()
-    session.headers.update(HEADERS)
+    for card in sorted(deck_cards_api, key=lambda c: normalized_id(c.get('variant_id')) or 0):
+        vid = normalized_id(card.get('variant_id'))
+        if vid is None:
+            unmatched += 1
+            continue
+        # 「張數」（繁中）與「張数」（舊日文 key）兼容
+        qty = int(card.get("張數", card.get("張数", 1)))
 
-    try:
-        # 依 variant_id 排序處理：所有 worker 以一致順序鎖定 id_mapping，
-        # 避免並行 upsert 因鎖序相反造成死鎖
-        for card in sorted(deck_cards_api, key=lambda c: str(c.get("variant_id") or "")):
-            vid = card.get("variant_id")
-            if isinstance(vid, str):
-                vid = vid.removeprefix('v_')
-            # 部分牌組會混入圖片 URL 等非數值 variant_id，直接跳過
-            if vid is None or not str(vid).isdigit():
-                unmatched += 1
-                continue
-            # 「張數」（繁中）與「張数」（舊日文 key）兼容
-            qty = int(card.get("張數", card.get("張数", 1)))
+        if qty < 1:
+            raise ValueError('Invalid quantity')
+        card_list.append({"id": vid, "c": qty})
+        resolved = resolve_variant(cursor, vid, prefetched=prefetched, write_mapping=True)
+        local_id = resolved.get("local_card_id")
 
-            card_list.append({"id": vid, "c": qty})
-            resolved = resolve_variant(cursor, vid, session=session, write_mapping=True)
-            local_id = resolved.get("local_card_id")
-
-            if local_id:
-                name = (resolved.get('card_row') or {}).get('name')
-                if resolved_names is not None and name:
-                    resolved_names[vid] = name
-                cursor.execute(
-                    "INSERT INTO deck_cards (deck_id, local_card_id, quantity) VALUES (%s, %s, %s)",
-                    (deck_id, local_id, qty)
-                )
-                matched += 1
-            else:
-                unmatched += 1
-    finally:
-        session.close()
-
+        if local_id:
+            name = (resolved.get('card_row') or {}).get('name')
+            if resolved_names is not None and name:
+                resolved_names[vid] = name
+            cursor.execute(
+                "INSERT INTO deck_cards (deck_id, local_card_id, quantity) VALUES (%s, %s, %s)",
+                (deck_id, local_id, qty)
+            )
+            matched += 1
+        else:
+            unmatched += 1
     return card_list, matched, unmatched
 
 
 # ── 更新執行（背景執行緒） ──
-def _collect_detail_codes(cursor, codes, cap):
-    """從已掃描頁面的 code 中挑出需要抓詳情的（增量策略 + cap 上限）。"""
+def _collect_detail_codes(cursor, codes):
     needed = []
-    for code in codes:
-        if len(needed) >= cap:
-            break
-        cursor.execute("SELECT id FROM imported_decks WHERE deck_code = %s", (code,))
+    for code in sorted(set(codes)):
+        cursor.execute('SELECT id FROM imported_decks WHERE deck_code = %s', (code,))
         row = cursor.fetchone()
-        if row and deck_needs_detail_refresh(cursor, row['id']):
+        if not row:
+            raise RuntimeError(f'Missing committed deck: {code}')
+        if deck_needs_detail_refresh(cursor, row['id']):
             needed.append(code)
     return needed
 
 
-def _execute(pages, collector, worker_count, explicit_codes=None):
-    """執行列表爬取 + 詳情抓取。pages: [(source_path, page_num), ...]
-    explicit_codes: 直接指定要抓詳情的 code（詳情補齊模式）。
-    回傳 (start_epoch, finish_epoch)。"""
-    start_epoch = time.time()
-
-    with ThreadPoolExecutor(max_workers=worker_count) as executor:
-        futures = {
-            executor.submit(crawl_list_page, path, page, collector): (path, page)
-            for path, page in pages
-        }
-        for f in as_completed(futures):
+def _execute(pages, worker_count, state, explicit_codes=None):
+    collector = set()
+    failed = inserted = updated = unchanged = 0
+    with ThreadPoolExecutor(max_workers=worker_count) as pool:
+        futures = {}
+        for path, page in pages:
+            page_codes = []
+            futures[jobs.submit(pool, crawl_list_page, path, page, page_codes, state=state)] = page_codes
+        for future in as_completed(futures):
             try:
-                f.result()
-            except Exception as e:
-                print(f"[DeckUpdater] List worker error: {e}", flush=True)
-                update_state.increment(pages_done=1, decks_failed=1)
-
-    detail_codes = explicit_codes or []
-    if not detail_codes and collector:
+                found, new, errors = future.result()
+            except Exception:
+                failed += 1
+            else:
+                if errors or not found or found != len(futures[future]):
+                    failed += errors or 1
+                    continue
+                inserted += new
+                collector.update(futures[future])
+    # The same deck may straddle moving page boundaries. Its list and its detail
+    # are separate work units, but count each key only once within each stage.
+    updated = len(collector) - inserted
+    state.update(decks_found=len(collector))
+    codes = sorted(set(explicit_codes or []))
+    pending = 0
+    if collector:
         conn = database.get_db_connection()
         try:
-            cursor = conn.cursor()
-            detail_codes = _collect_detail_codes(cursor, collector, DETAIL_FETCH_CAP)
-        except Exception as e:
-            print(f"[DeckUpdater] collect detail codes failed: {e}", flush=True)
+            codes = _collect_detail_codes(conn.cursor(), collector)
+            unchanged = len(collector) - len(codes)
+            state.update(decks_skipped=unchanged)
+        except Exception:
+            failed += len(collector)
         finally:
             if conn:
                 conn.close()
-
-    if detail_codes:
-        update_state.update(total_details=len(detail_codes))
-        update_state.update(message=f"詳情抓取：{len(detail_codes)} 份（增量）")
-        with ThreadPoolExecutor(max_workers=worker_count) as executor:
-            futures = {executor.submit(process_deck_detail, code): code for code in detail_codes}
-            for f in as_completed(futures):
+        pending = max(0, len(codes) - DETAIL_FETCH_CAP)
+        codes = codes[:DETAIL_FETCH_CAP]
+    elif pages and not failed:
+        failed = 1  # a successful page without any committed codes is not complete
+    state.update(total_details=len(codes) + pending)
+    if codes:
+        with ThreadPoolExecutor(max_workers=worker_count) as pool:
+            futures = [jobs.submit(pool, process_deck_detail, code, state=state) for code in codes]
+            for future in as_completed(futures):
                 try:
-                    f.result()
-                except Exception as e:
-                    print(f"[DeckUpdater] Detail worker error: {e}", flush=True)
-                    update_state.increment(details_failed=1)
-
-    return start_epoch, time.time()
-
-
-def _finish_run(start_epoch, finish_epoch):
-    """更新完成：快照狀態、標記結束、寫入 auto_update_runs。"""
-    state = update_state.to_dict()
-    success = (
-        state["pages_done"] >= state["total_pages"]
-        and state["decks_failed"] == 0
-        and state["details_failed"] == 0
-    )
-    update_state.finish()
-    record_run(
-        service='jp_decks',
-        kind=update_state.mode,
-        success=success,
-        message=update_state.message,
-        stats=state,
-        failure_count=state["decks_failed"] + state["details_failed"],
-        started_at=start_epoch,
-        finished_at=finish_epoch,
-    )
+                    success = future.result() == 'new'
+                except Exception:
+                    success = False
+                    state.increment(details_failed=1)
+                if success:
+                    updated += 1
+                else:
+                    failed += 1
+    return jobs.result(inserted=inserted, updated=updated, unchanged=unchanged, failed=failed, pending=pending,
+                       message=f'新增 {inserted}，更新 {updated}，失敗 {failed}，待處理 {pending}')
 
 
-# ── 公開 API ──
-def run_daily_update(worker_count=3, pages_per_source=None):
-    """每日更新：掃描各來源最新幾頁（列表 UPSERT）+ 對頁內牌組做詳情增量抓取。"""
-    if update_state.running:
-        return False, "更新已在進行中"
-
-    ensure_card_list_column()
-    pages_per_source = pages_per_source or DAILY_PAGES_PER_SOURCE
-
-    pages = []
-    for src in DECK_SOURCES:
-        path = src["path"]
-        n = int(pages_per_source.get(path, DAILY_PAGES_PER_SOURCE.get(path, 5)))
-        for p in range(1, n + 1):
-            pages.append((path, p))
-
-    update_state.reset("daily", len(pages))
-    update_state.update(message=f"每日更新：掃描最新 {len(pages)} 頁")
-
-    def _run():
-        collector = []
-        start, finish = _execute(pages, collector, worker_count)
-        _finish_run(start, finish)
-
-    t = threading.Thread(target=_run, daemon=True)
-    t.start()
-    return True, f"每日更新已啟動（{worker_count} workers，最新 {len(pages)} 頁）"
-
-
-def run_full_update(worker_count=4):
-    """完整更新：掃描全部來源所有頁面（輕量列表 UPSERT），
-    對頁內缺卡片的牌組做詳情增量抓取（cap 上限）。"""
-    if update_state.running:
-        return False, "更新已在進行中"
-
-    ensure_card_list_column()
-
-    pages = []
-    for src in DECK_SOURCES:
-        total = detect_total_pages(src["path"])
-        for p in range(1, total + 1):
-            pages.append((src["path"], p))
-
-    update_state.reset("full", len(pages))
-    update_state.update(message=f"完整更新：掃描全部 {len(pages)} 頁（詳情走增量）")
-
-    def _run():
-        collector = []
-        start, finish = _execute(pages, collector, worker_count)
-        _finish_run(start, finish)
-
-    t = threading.Thread(target=_run, daemon=True)
-    t.start()
-    eta_minutes = max(1, int(len(pages) * MIN_REQUEST_INTERVAL / 60))
-    return True, f"完整更新已啟動（{worker_count} workers，{len(pages)} 頁，約 {eta_minutes} 分鐘）"
-
-
-def run_gap_fill_update(worker_count=3, pages_per_run=10):
-    """輪轉增量缺漏偵測：每日掃描一個以日期為種子的移動窗口，
-    補齊從未掃描的頁面（列表 UPSERT；詳情仍走增量）。"""
-    if update_state.running:
-        return False, "更新已在進行中"
-
-    ensure_card_list_column()
-
-    # 將兩個來源的頁面空間合併為一維，以日期序數輪轉
-    source_pages = []
-    for src in DECK_SOURCES:
-        total = detect_total_pages(src["path"])
-        source_pages.append((src["path"], total))
-
-    grand_total = sum(t for _, t in source_pages)
-    pages_per_run = max(1, min(int(pages_per_run), grand_total))
-    day_ordinal = (date.today() - date(2024, 1, 1)).days
-    start = (day_ordinal * pages_per_run) % grand_total
-
-    pages = []
-    for i in range(pages_per_run):
-        idx = (start + i) % grand_total
-        for path, total in source_pages:
-            if idx < total:
-                pages.append((path, idx + 1))
-                break
-            idx -= total
-
-    update_state.reset("gap_fill", len(pages))
-    update_state.update(
-        message=f"缺漏偵測：掃描 {len(pages)} 頁（輪轉窗口，從第 {pages[0][1]} 頁 {pages[0][0]} 起）"
-    )
-
-    def _run():
-        collector = []
-        start, finish = _execute(pages, collector, worker_count)
-        _finish_run(start, finish)
-
-    t = threading.Thread(target=_run, daemon=True)
-    t.start()
-    return True, f"缺漏偵測已啟動（{worker_count} workers，{len(pages)} 頁）"
-
-
-def run_detail_backfill(worker_count=3, max_decks=None, stale_days=None):
-    """詳情補齊：對 DB 中卡片資料缺失（或超過 stale_days 天未更新）的
-    牌組抓詳情，上限 max_decks。"""
-    if update_state.running:
-        return False, "更新已在進行中"
-
-    ensure_card_list_column()
-    max_decks = DETAIL_FETCH_CAP if max_decks is None else max_decks
-    max_decks = max(1, int(max_decks))
-
+def _backfill_codes(limit, stale_days):
     conn = database.get_db_connection()
-    if not conn:
-        return False, "資料庫錯誤"
     try:
-        cursor = conn.cursor()
-        if stale_days is not None:
-            stale_days = max(1, int(stale_days))
-            cursor.execute("""
-                SELECT deck_code FROM imported_decks
-                WHERE card_list IS NULL OR card_list = '' OR card_list = '[]'
-                   OR updated_at < (now() AT TIME ZONE 'UTC') - INTERVAL '%s days'
-                ORDER BY updated_at ASC NULLS FIRST
-                LIMIT %s
-            """, (stale_days, max_decks))
-        else:
-            cursor.execute("""
-                SELECT deck_code FROM imported_decks
-                WHERE card_list IS NULL OR card_list = '' OR card_list = '[]'
-                ORDER BY updated_at ASC NULLS FIRST
-                LIMIT %s
-            """, (max_decks,))
-        codes = [r['deck_code'] for r in cursor.fetchall()]
-    except Exception as e:
-        print(f"[DeckUpdater] detail backfill query failed: {e}", flush=True)
-        return False, f"查詢失敗: {e}"
+        cur = conn.cursor()
+        extra = "OR updated_at < CURRENT_TIMESTAMP - %s * interval '1 day'" if stale_days else ''
+        cur.execute(f"""SELECT deck_code FROM imported_decks WHERE COALESCE(card_list,'') IN ('','[]') {extra}
+                     ORDER BY updated_at ASC NULLS FIRST,deck_code LIMIT %s""",
+                    (stale_days, limit) if stale_days else (limit,))
+        return [r['deck_code'] for r in cur.fetchall()]
     finally:
-        conn.close()
-
-    if not codes:
-        return False, "沒有需要補齊詳情的牌組"
-
-    update_state.reset("detail_backfill", 0, total_details=len(codes))
-    update_state.update(message=f"詳情補齊：{len(codes)} 份（增量策略）")
-
-    def _run():
-        start, finish = _execute([], [], worker_count, explicit_codes=codes)
-        _finish_run(start, finish)
-
-    t = threading.Thread(target=_run, daemon=True)
-    t.start()
-    return True, f"詳情補齊已啟動（{worker_count} workers，{len(codes)} 份）"
+        if conn:
+            conn.close()
 
 
-# ── 最新更新時間 / 摘要持久化 ──
-def _load_meta():
+def _gap_pages(totals, limit):
+    # Independent committed cursors survive changing source sizes and restarts.
+    conn = database.get_db_connection()
     try:
-        with open(DECK_UPDATE_META_FILE, 'r', encoding='utf-8') as f:
-            return json.load(f)
-    except Exception:
-        return {}
+        cur = conn.cursor()
+        cur.execute('SELECT source,next_page FROM update_cursors')
+        starts = {r['source']: r['next_page'] for r in cur.fetchall()}
+    finally:
+        if conn:
+            conn.close()
+    pages, cursors = [], {}
+    sources = list(totals)
+    first = (starts.get('shop:source', 1) - 1) % len(sources)
+    for offset in range(limit):
+        for path in sources[first:] + sources[:first]:
+            total = totals[path]
+            if offset < total and len(pages) < limit:
+                page = (starts.get(path, 1) - 1 + offset) % total + 1
+                pages.append((path, page))
+                cursors[path] = page % total + 1
+    cursors['shop:source'] = (first + len(pages)) % len(sources) + 1
+    return pages, cursors
 
 
-def _save_meta(meta):
+def shop_stage(mode, worker_count, *, pages_per_source=None, pages_per_run=10, max_decks=None, stale_days=None):
+    global update_state
+    state = UpdateState()  # this instance belongs exclusively to this run
+    state.reset(mode, 0)
+    update_state = state  # compatibility progress only
+    pages, codes, cursors = [], None, {}
+    stats = None
     try:
-        os.makedirs(os.path.dirname(DECK_UPDATE_META_FILE), exist_ok=True)
-        with open(DECK_UPDATE_META_FILE, 'w', encoding='utf-8') as f:
-            json.dump(meta, f, ensure_ascii=False, indent=2)
-    except Exception as e:
-        print(f"[DeckUpdater] save meta failed: {e}")
+        if mode == 'detail_backfill':
+            codes = _backfill_codes(max_decks or DETAIL_FETCH_CAP, stale_days)
+        else:
+            totals = {}
+            for source in DECK_SOURCES:
+                path = source['path']
+                totals[path] = ((pages_per_source or {}).get(path, DAILY_PAGES_PER_SOURCE[path])
+                                if mode == 'daily' else detect_total_pages(path))
+            if mode == 'gap_fill':
+                pages, cursors = _gap_pages(totals, pages_per_run)
+            else:
+                pages = [(path, i) for path, total in totals.items() for i in range(1, total + 1)]
+            if not pages:
+                raise ValueError('Empty page plan')
+        state.update(total_pages=len(pages))
+        stats = _execute(pages, worker_count, state, codes)
+    except Exception as exc:
+        stats = jobs.result(failed=1, message=str(exc))
+    finally:
+        state.finish(stats['message'] if stats else 'Interrupted')
+    return {**state.to_dict(), **stats, 'mode': mode, 'cursors': cursors}
 
 
-def save_run_meta(kind, next_run=None):
-    """在某次更新完成後呼叫：記錄 last_run + 當下 update_state 快照。
-    kind: 'daily' 或 'gap_fill'。"""
-    meta = _load_meta()
-    meta.setdefault(kind, {})['last_run'] = time.strftime('%Y-%m-%d %H:%M:%S')
-    meta[kind]['summary'] = update_state.to_dict()
-    if next_run:
-        meta['next_run'] = next_run
-    _save_meta(meta)
+def start_shop(mode, worker_count=3, *, background=True, pages_per_source=None, pages_per_run=10,
+               max_decks=None, stale_days=None, **claim):
+    workers = jobs.integer(worker_count, 'bot_count', 1, 16)
+    if mode not in ('daily', 'full', 'gap_fill', 'detail_backfill'):
+        raise ValueError('Invalid shop mode')
+    if pages_per_source is not None:
+        if not isinstance(pages_per_source, dict) or set(pages_per_source) - DAILY_PAGES_PER_SOURCE.keys():
+            raise ValueError('Invalid shop page plan')
+        pages_per_source = {k: jobs.integer(v, 'pages', 1, 5000) for k, v in pages_per_source.items()}
+    options = dict(pages_per_source=pages_per_source, pages_per_run=jobs.integer(pages_per_run, 'pages', 1, 5000),
+                   max_decks=jobs.integer(max_decks, 'max_decks', 1, 10000) if max_decks is not None else None,
+                   stale_days=jobs.integer(stale_days, 'stale_days', 1, 3650) if stale_days is not None else None)
+    return jobs.run('jp_decks.' + mode, 'decks:shop', lambda: shop_stage(mode, workers, **options),
+                    background=background, params=dict(workers=workers, **options), **claim)
+
+
+def run_daily_update(worker_count=3, pages_per_source=None, **claim):
+    return start_shop('daily', worker_count, pages_per_source=pages_per_source, **claim)
+
+
+def run_full_update(worker_count=4, **claim):
+    return start_shop('full', worker_count, **claim)
+
+
+def run_gap_fill_update(worker_count=3, pages_per_run=10, **claim):
+    return start_shop('gap_fill', worker_count, pages_per_run=pages_per_run, **claim)
+
+
+def run_detail_backfill(worker_count=3, max_decks=None, stale_days=None, **claim):
+    return start_shop('detail_backfill', worker_count, max_decks=max_decks, stale_days=stale_days, **claim)
 
 
 def get_update_status():
-    status = update_state.to_dict()
-    meta = _load_meta()
-    daily = meta.get('daily', {})
-    status['last_run'] = daily.get('last_run')
-    status['last_summary'] = daily.get('summary')
-    status['next_run'] = meta.get('next_run')
-    status['gap_fill'] = meta.get('gap_fill', {})
+    status = jobs.progress(update_state.to_dict(), 'jp_decks.daily', 'jp_decks.full',
+                           'jp_decks.gap_fill', 'jp_decks.detail_backfill')
+    with jobs.coordinator().transaction() as conn:
+        for mode in ('daily', 'gap_fill'):
+            row = _db.one(conn, """SELECT finished_at,summary_json FROM update_job_runs
+                WHERE pipeline=%s AND status IN ('succeeded','no_change') ORDER BY finished_at DESC LIMIT 1""",
+                'jp_decks.' + mode)
+            if row:
+                summary = json.loads(row['summary_json'])
+                if mode == 'daily':
+                    status.update(last_run=row['finished_at'], last_summary=summary)
+                else:
+                    status['gap_fill'] = {'last_run': row['finished_at'], 'summary': summary}
     return status

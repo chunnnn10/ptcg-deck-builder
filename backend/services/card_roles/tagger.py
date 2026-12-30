@@ -542,7 +542,10 @@ def label_cards(limit: int | None = None, worker_count: int = 1, source: str = "
                 UPDATE_STATE["running"] = False
             return
         try:
-            cards = _fetch_pending_cards(conn, batch)
+            try:
+                cards = _fetch_pending_cards(conn, batch)
+            finally:
+                conn.close()  # model workers must not inherit an open read transaction
             with state_lock:
                 UPDATE_STATE["total"] = len(cards)
             _log(f"本批取出 {len(cards)} 張未標註卡片，{workers} 個 worker")
@@ -567,7 +570,6 @@ def label_cards(limit: int | None = None, worker_count: int = 1, source: str = "
             for t in threads:
                 t.join()
         finally:
-            conn.close()
             with state_lock:
                 UPDATE_STATE["running"] = False
                 UPDATE_STATE["progress"] = 100

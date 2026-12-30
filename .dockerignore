@@ -16,6 +16,8 @@ build/
 *.tar
 *.tar.gz
 *.sql
+**/*.sql
+!backend/migrations/*.sql
 *.dump
 *.backup
 deploy/backups/

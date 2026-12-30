@@ -7,11 +7,11 @@
 from __future__ import annotations
 
 import json
-import threading
 import time
 import traceback
 
 import database
+from services import update_jobs as jobs
 
 SERVICE_NAME = "data_health"
 
@@ -35,7 +35,12 @@ def _log(message: str) -> None:
 
 
 def get_status() -> dict:
-    return dict(HEALTH_STATE)
+    status = dict(HEALTH_STATE)
+    if status['phase'] == 'scanning' and not status['repairing']:
+        return status
+    status = jobs.progress(status, 'data_health.repair')
+    status['repairing'] = status['running']
+    return status
 
 
 def _safe_count(cursor, sql: str, params=None) -> int:
@@ -145,6 +150,8 @@ def scan_database(trigger: str = "manual") -> dict:
                OR COALESCE(set_code, '') = ''
             """,
         )
+        conn.close()
+        newest_codes = []
         jp_pages = 0
         jp_source_est = 0
         jp_missing_newest = []
@@ -160,18 +167,21 @@ def scan_database(trigger: str = "manual") -> dict:
             page1_html = _fetch_with_retry("GET", f"{BASE_URL}/DJ?path=DJ&page=1")
             page1_decks = parse_deck_articles(page1_html.text) if page1_html else []
             newest_codes = [item.get("code") for item in page1_decks if item.get("code")]
-            if newest_codes:
-                cursor.execute(
-                    "SELECT deck_code FROM imported_decks WHERE deck_code = ANY(%s)",
-                    (newest_codes,),
-                )
-                have = {
-                    row["deck_code"] if isinstance(row, dict) else row[0]
-                    for row in cursor.fetchall()
-                }
-                jp_missing_newest = [code for code in newest_codes if code not in have]
         except Exception as exc:
             _log(f"讀取日文牌組來源頁數失敗：{exc}")
+
+        conn = database.get_db_connection()
+        cursor = conn.cursor()
+        if newest_codes:
+            cursor.execute(
+                "SELECT deck_code FROM imported_decks WHERE deck_code = ANY(%s)",
+                (newest_codes,),
+            )
+            have = {
+                row["deck_code"] if isinstance(row, dict) else row[0]
+                for row in cursor.fetchall()
+            }
+            jp_missing_newest = [code for code in newest_codes if code not in have]
 
         HEALTH_STATE["progress"] = 55
         empty_decks = _safe_count(
@@ -315,7 +325,8 @@ def scan_database(trigger: str = "manual") -> dict:
         _log(f"檢查失敗：{exc}")
         traceback.print_exc()
     finally:
-        conn.close()
+        if conn:
+            conn.close()
 
     HEALTH_STATE.update({
         "running": False,
@@ -421,65 +432,17 @@ def _mark_repair_started(report_id: int | None) -> None:
         conn.close()
 
 
-def _sync_jp_newest_pages(max_pages: int = 60) -> int:
-    from services.deck_importer.deck_updater import crawl_list_page, detect_total_pages
-    total_pages = min(max_pages, int(detect_total_pages("DJ") or max_pages))
-    added = 0
-    conn = database.get_db_connection()
-    if not conn:
-        return 0
-    try:
-        cursor = conn.cursor()
-        for page in range(1, total_pages + 1):
-            HEALTH_STATE["progress"] = 20 + min(30, page)
-            _log(f"同步日文列表第 {page} 頁")
-            before = _safe_count(cursor, "SELECT COUNT(*) FROM imported_decks")
-            crawl_list_page("DJ", page)
-            after = _safe_count(cursor, "SELECT COUNT(*) FROM imported_decks")
-            gained = max(0, after - before)
-            added += gained
-            if page >= 3 and gained == 0:
-                _log(f"第 {page} 頁已無新日文牌組，停止往後掃")
-                break
-        return added
-    finally:
-        conn.close()
-
-
 def _fill_limitless_empty_decks(limit: int = 80) -> tuple[int, int]:
     conn = database.get_db_connection()
-    if not conn:
-        return 0, 0
     try:
         cursor = conn.cursor()
-        rows = _safe_rows(
-            cursor,
-            """
-            SELECT d.deck_id
-            FROM limitless_decks d
-            WHERE NOT EXISTS (
-                SELECT 1 FROM limitless_deck_cards c WHERE c.deck_id = d.deck_id
-            )
-            ORDER BY d.updated_at DESC NULLS LAST
-            LIMIT %s
-            """,
-            (limit,),
-        )
-        if not rows:
-            rows = _safe_rows(
-                cursor,
-                """
-                SELECT d.deck_id
-                FROM limitless_decks d
-                WHERE NOT EXISTS (
-                    SELECT 1 FROM limitless_deck_cards c WHERE c.deck_id = d.deck_id
-                )
-                LIMIT %s
-                """,
-                (limit,),
-            )
+        cursor.execute("""SELECT d.deck_id FROM limitless_decks d WHERE NOT EXISTS (
+            SELECT 1 FROM limitless_deck_cards c WHERE c.deck_id = d.deck_id
+        ) ORDER BY d.deck_id LIMIT %s""", (limit,))
+        rows = cursor.fetchall()
     finally:
-        conn.close()
+        if conn:
+            conn.close()
 
     if not rows:
         return 0, 0
@@ -487,72 +450,49 @@ def _fill_limitless_empty_decks(limit: int = 80) -> tuple[int, int]:
     filled = 0
     failed = 0
     for index, row in enumerate(rows, start=1):
+        jobs.checkpoint()
         deck_id = row.get("deck_id")
         HEALTH_STATE["progress"] = 55 + min(20, index)
         _log(f"補 Limitless 牌表 {index}/{len(rows)}：{deck_id}")
         try:
-            update_deck(deck_id)
-            filled += 1
+            if update_deck(deck_id)['success']:
+                filled += 1
+            else:
+                failed += 1
         except Exception as exc:
             failed += 1
             _log(f"{deck_id} 失敗：{exc}")
     return filled, failed
 
 
-def start_repair(report: dict | None = None) -> tuple[bool, str]:
-    if HEALTH_STATE.get("repairing") or HEALTH_STATE.get("running"):
-        return False, "已有健康檢查或修復任務進行中"
-    report = report or HEALTH_STATE.get("report") or latest_report() or {}
-    thread = threading.Thread(target=_run_repair, args=(report,), daemon=True)
-    thread.start()
-    return True, "已開始背景修復"
+def start_repair(report=None, **claim):
+    report = report or {}
+    return jobs.run('data_health.repair', 'decks:all', lambda: _run_repair(report or latest_report() or {}),
+                    background=True, trigger_source='repair', params={'report_id': report.get('id')}, **claim)
 
 
-def _run_repair(report: dict) -> None:
-    HEALTH_STATE.update({
-        "running": True,
-        "repairing": True,
-        "phase": "repairing",
-        "progress": 1,
-    })
-    _log("Admin 已確認，開始背景修復")
-    _mark_repair_started(report.get("id"))
-    counts = (report or {}).get("counts") or {}
-
+def _run_repair(report):
+    from services.deck_importer.deck_updater import shop_stage
+    HEALTH_STATE.update(running=True, repairing=True, phase='repairing', progress=1)
     try:
-        HEALTH_STATE["progress"] = 20
-        _log("啟動牌組列表完整更新（探測最後一頁後由第 1 頁掃到尾）")
-        from services.deck_importer.deck_updater import run_full_update, get_update_status
-        try:
-            ok, message = run_full_update()
-            _log(str(message))
-            if ok:
-                for _ in range(240):
-                    status = get_update_status() or {}
-                    HEALTH_STATE["message"] = status.get("message") or "牌組完整更新進行中"
-                    if not status.get("running"):
-                        break
-                    time.sleep(5)
-        except Exception as exc:
-            _log(f"牌組完整更新失敗：{exc}")
-
-        HEALTH_STATE["progress"] = 70
+        _mark_repair_started(report.get('id'))
+        shop = shop_stage('full', 4)
+        jobs.checkpoint()
+        HEALTH_STATE['progress'] = 70
         filled, failed = _fill_limitless_empty_decks(limit=80)
-        _log(f"Limitless 空牌表補完：成功 {filled}，失敗 {failed}")
-
-        HEALTH_STATE["progress"] = 95
-        scan_database(trigger="post_repair")
-        _log("背景修復流程結束")
-    except Exception as exc:
-        _log(f"修復失敗：{exc}")
-        traceback.print_exc()
-        HEALTH_STATE["phase"] = "error"
+        verification = scan_database(trigger='post_repair')
+        return jobs.result(inserted=shop['committed_inserted'], updated=shop['committed_updated'] + filled,
+                           unchanged=shop['verified_unchanged'], quarantined=shop['quarantined_count'],
+                           failed=shop['failed_count'] + failed + int(bool(verification.get('error'))),
+                           pending=shop['pending_count'], shop=shop, report_id=verification.get('id'),
+                           message=f"{shop['message']}；Limitless 補回 {filled}，失敗 {failed}")
+    except Exception:
+        HEALTH_STATE['phase'] = 'error'
+        raise
     finally:
-        HEALTH_STATE["repairing"] = False
-        HEALTH_STATE["running"] = False
-        if HEALTH_STATE.get("phase") != "error":
-            HEALTH_STATE["phase"] = "ready"
-        HEALTH_STATE["progress"] = 100
+        HEALTH_STATE.update(running=False, repairing=False, progress=100)
+        if HEALTH_STATE.get('phase') != 'error':
+            HEALTH_STATE['phase'] = 'ready'
 
 
 def run_startup_scan() -> None:

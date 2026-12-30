@@ -5,6 +5,7 @@ import os
 from typing import Any, Iterator
 
 import requests
+from services import update_http
 
 import ai_settings
 
@@ -146,13 +147,11 @@ def _invalid_response_message(cfg: dict[str, Any]) -> str:
 
 def _post(url: str, headers: dict[str, Any], payload: dict[str, Any], timeout: Any, stream: bool = False):
     try:
-        return requests.post(
-            url,
-            headers=headers,
-            json=payload,
-            timeout=float(timeout or 45),
-            stream=stream,
-        )
+        seconds = float(timeout or 45)
+        if stream:  # interactive SSE must remain streaming
+            return requests.post(url, headers=headers, json=payload, timeout=seconds, stream=True)
+        return update_http.request(url, method='post', headers=headers, json=payload,
+                                   timeout=seconds, budget=seconds, attempts=1)
     except requests.RequestException as exc:
         raise AIClientError(f"AI request failed: {exc}") from exc
 

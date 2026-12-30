@@ -3,8 +3,7 @@ from __future__ import annotations
 import json
 import os
 import re
-import threading
-from datetime import datetime
+from contextlib import closing
 
 import config
 import database
@@ -14,42 +13,8 @@ from services.card_identity.hooks import local_identity, try_hub
 from services.card_identity.keys import make_jp_pivot_key
 from services.tcgdex.client import get_client as get_tcgdex_client
 
-from .schema import LIMITLESS_SCHEMA_SQL
-
-
-_schema_lock = threading.Lock()
-_schema_ready = False
-_SCHEMA_ADVISORY_KEY = 2026060101
-
-
-def ensure_schema(conn=None) -> None:
-    global _schema_ready
-    if _schema_ready:
-        return
-    owns_conn = conn is None
-    conn = conn or database.get_db_connection()
-    if not conn:
-        return
-    try:
-        if not owns_conn:
-            cursor = conn.cursor()
-            cursor.execute(LIMITLESS_SCHEMA_SQL)
-            _schema_ready = True
-        else:
-            with _schema_lock:
-                if _schema_ready:
-                    return
-                cursor = conn.cursor()
-                cursor.execute("SELECT pg_advisory_xact_lock(%s)", (_SCHEMA_ADVISORY_KEY,))
-                cursor.execute(LIMITLESS_SCHEMA_SQL)
-                conn.commit()
-                _schema_ready = True
-    except Exception:
-        conn.rollback()
-        raise
-    finally:
-        if owns_conn:
-            conn.close()
+# Legacy tools inspect this flag. Only the pre-web migrator owns DDL now.
+_schema_ready = True
 
 
 def normalize_set_number(set_number: str | None) -> str:
@@ -362,7 +327,6 @@ def log_event(level: str, context: str, message: str, detail: str | None = None,
     if not conn:
         return
     try:
-        ensure_schema(conn)
         cursor = conn.cursor()
         cursor.execute(
             """
@@ -534,7 +498,7 @@ def _tw_names_from_limitless_mapping(cursor, jp_or_en_name: str) -> list[str]:
         return []
 
 
-def _find_tw_row_via_tcgdex_name(cursor, card_name: str, card_type: str | None = None) -> dict | None:
+def _fetch_tw_names(card_name):
     name = str(card_name or "").strip()
     if not name:
         return None
@@ -554,7 +518,14 @@ def _find_tw_row_via_tcgdex_name(cursor, card_name: str, card_type: str | None =
             target = None
         if target and target.get("name"):
             tw_names.append(target.get("name"))
-    tw_names = _unique_names(*tw_names)
+    return _unique_names(*tw_names)
+
+
+def _find_tw_row_via_tcgdex_name(cursor, card_name: str, card_type: str | None = None) -> dict | None:
+    return _lookup_tw_names(cursor, _fetch_tw_names(card_name), card_type)
+
+
+def _lookup_tw_names(cursor, tw_names, card_type):
     if not tw_names:
         return None
     params = [tw_names]
@@ -856,7 +827,34 @@ def find_local_tw_candidates(cursor, set_code: str | None, set_number: str | Non
     return rows[:limit]
 
 
-def save_decklist(cursor, deck_id: str, parsed: dict, *, use_tcgdex: bool = True) -> None:
+def prefetch_tcgdex(cards, *, by_id=False):
+    """Find misses locally, then fetch hints without holding a connection across HTTP."""
+    if not cards:
+        return
+    with closing(database.get_db_connection()) as conn:
+        cur = conn.cursor()
+        misses = [card for card in cards if not resolve_local_tw_card_row(cur, card, use_tcgdex=False)]
+        if by_id:
+            for card in misses:
+                energy = _find_basic_energy_tw_row(cur, card.get('card_name'))
+                if energy:
+                    card['_tw_remote'] = _card_payload_from_row(energy, 'images')
+    names = {}
+    for card in misses:
+        name = card.get('card_name')
+        if name not in names:
+            names[name] = _fetch_tw_names(name)
+        card['_tw_names'] = names[name]
+        if by_id and not card.get('_tw_remote'):
+            card['_tw_remote'] = _find_tw_by_tcgdex(card)
+
+
+def prefetched_match(cursor, card):
+    return _lookup_tw_names(cursor, card.get('_tw_names'),
+                            _preferred_card_type(card.get('section'), card.get('card_name') or ''))
+
+
+def save_decklist(cursor, deck_id: str, parsed: dict) -> None:
     language = parsed["language"]
     mode = parsed["mode"]
     raw_column = f"raw_{language}_{'bling' if mode == 'bling' else 'text'}"
@@ -896,8 +894,8 @@ def save_decklist(cursor, deck_id: str, parsed: dict, *, use_tcgdex: bool = True
             )
         local_tw_card_id = find_local_tw_card(
             cursor, card.get("set_code"), card.get("set_number"), card.get("card_name"), card.get("section"),
-            language=language, use_tcgdex=use_tcgdex,
-        )
+            language=language, use_tcgdex=False,
+        ) or (prefetched_match(cursor, card) or {}).get('card_id')
         cursor.execute(
             """
             INSERT INTO limitless_deck_cards (
@@ -1000,21 +998,22 @@ def create_mappings_for_deck(cursor, deck_id: str, mode: str) -> int:
     return len(rows)
 
 
-def deck_needs_fetch(cursor, deck_id: str, stale_hours: int = 24) -> bool:
+def deck_needs_fetch(cursor, deck_id: str, stale_hours: int = 24, *, include_bling=False) -> bool:
+    # A fresh timestamp alone does not prove that the requested details exist.
     cursor.execute(
         """
-        SELECT fetched_at FROM limitless_decks
-        WHERE deck_id = %s
-          AND fetched_at IS NOT NULL
-          AND fetched_at > CURRENT_TIMESTAMP - (%s || ' hours')::interval
+        SELECT 1 FROM limitless_decks d
+        WHERE d.deck_id = %s
+          AND d.fetched_at > CURRENT_TIMESTAMP - %s * interval '1 hour'
+          AND (SELECT count(DISTINCT (c.mode, c.language)) FROM limitless_deck_cards c
+               WHERE c.deck_id=d.deck_id AND (c.mode='normal' OR %s)) = %s
         """,
-        (deck_id, stale_hours),
+        (deck_id, stale_hours, include_bling, 4 if include_bling else 2),
     )
     return cursor.fetchone() is None
 
 
 def list_tournaments(q: str = "", page: int = 1, region: str = "", fmt: str = "") -> dict:
-    ensure_schema()
     page = max(1, int(page or 1))
     per_page = 20
 
@@ -1140,7 +1139,6 @@ def list_tournaments(q: str = "", page: int = 1, region: str = "", fmt: str = ""
 
 
 def list_tournament_decks(tournament_id: str, q: str = "") -> dict:
-    ensure_schema()
     conn = database.get_db_connection()
     if not conn:
         return {"success": False, "error": "Database unavailable"}
@@ -1249,7 +1247,6 @@ def list_tournament_decks(tournament_id: str, q: str = "") -> dict:
 
 
 def list_decks(q: str = "", page: int = 1, sort: str = "date", region: str = "", fmt: str = "") -> dict:
-    ensure_schema()
     page = max(1, int(page or 1))
     per_page = 20
     params = []
@@ -1346,7 +1343,9 @@ def list_decks(q: str = "", page: int = 1, sort: str = "date", region: str = "",
 
 
 def _tw_card_from_limitless_card(cursor, card: dict, use_tcgdex: bool = True) -> tuple[dict | None, list[dict]]:
-    row = resolve_local_tw_card_row(cursor, card, use_tcgdex=use_tcgdex)
+    row = resolve_local_tw_card_row(cursor, card, use_tcgdex=False)
+    if not row and use_tcgdex:
+        row = prefetched_match(cursor, card)
     if row:
         persist_local_tw_binding(cursor, card, row.get("card_id"))
     candidates = find_local_tw_candidates(
@@ -1364,7 +1363,7 @@ def _tw_card_from_limitless_card(cursor, card: dict, use_tcgdex: bool = True) ->
 
 
 def _find_basic_energy_tw_row(cursor, jp_name: str | None) -> dict | None:
-    return find_local_tw_card_row_by_name(cursor, jp_name, "energy")
+    return find_local_tw_card_row_by_name(cursor, jp_name, "energy", use_tcgdex=False)
 
 
 def _copy_limitless_base(card: dict) -> dict:
@@ -1499,10 +1498,7 @@ def _tcgdex_direct_ids(set_code: str | None, set_number: str | None) -> list[str
     return ids
 
 
-def _find_tw_by_tcgdex(cursor, jp_card: dict) -> dict | None:
-    energy_row = _find_basic_energy_tw_row(cursor, jp_card.get("jp_card_name") or jp_card.get("card_name"))
-    if energy_row:
-        return _card_payload_from_row(energy_row, "images")
+def _find_tw_by_tcgdex(jp_card: dict) -> dict | None:
     name = str(jp_card.get("card_name") or "").strip()
     if not name:
         return None
@@ -1540,8 +1536,8 @@ def _find_tw_by_tcgdex(cursor, jp_card: dict) -> dict | None:
         elif source_desc and source_desc == target_desc:
             matched_ids.append(source.get("id"))
     for card_id in matched_ids:
-        cursor.execute("SELECT * FROM cards WHERE card_id = %s", (card_id,))
-        row = cursor.fetchone()
+        with closing(database.get_db_connection()) as conn:
+            row = _db.one(conn, 'SELECT * FROM cards WHERE card_id=%s', card_id)
         if row:
             return _card_payload_from_row(row, "images")
         target = client.get_card("zh-tw", card_id)
@@ -1571,7 +1567,9 @@ def _tw_import_card(cursor, joined_row: dict, use_tcgdex: bool = True) -> dict |
     if joined_row.get("tw_card_id"):
         # LEFT JOIN 已帶齊 cards 欄位，唔使再逐張 SELECT
         return _tw_card_from_joined_row(joined_row, include_debug=True)
-    row = resolve_local_tw_card_row(cursor, joined_row, use_tcgdex=use_tcgdex)
+    row = resolve_local_tw_card_row(cursor, joined_row, use_tcgdex=False)
+    if not row and use_tcgdex:
+        row = prefetched_match(cursor, joined_row)
     if not row:
         return None
     persist_local_tw_binding(cursor, joined_row, row.get("card_id"))
@@ -1583,7 +1581,6 @@ def import_deck(deck_id: str, language: str = "tw", mode: str = "normal", *, use
         return {"success": False, "error": "Only Traditional Chinese import is supported"}
     mode = mode if mode in ("normal", "bling") else "normal"
     try:
-        ensure_schema()
         conn = database.get_db_connection()
         if not conn:
             return {"success": False, "error": "Database unavailable"}
@@ -1616,6 +1613,12 @@ def import_deck(deck_id: str, language: str = "tw", mode: str = "normal", *, use
                 (deck_id, mode),
             )
             joined_rows = [dict(row) for row in cursor.fetchall()]
+            missing_rows = [row for row in joined_rows if not row.get('tw_card_id')]
+            if use_tcgdex and missing_rows:
+                conn.close()
+                prefetch_tcgdex(missing_rows, by_id=True)
+                conn = database.get_db_connection()
+                cursor = conn.cursor()
 
             # 逐行對卡（先 local_tw_card_id → Hub → set/number → 按名 → tcgdex），結果同 logic 都 batch 化
             resolved = {}
@@ -1624,7 +1627,7 @@ def import_deck(deck_id: str, language: str = "tw", mode: str = "normal", *, use
             for row in joined_rows:
                 tw_card = _tw_import_card(cursor, row, use_tcgdex=use_tcgdex)
                 if use_tcgdex and not (tw_card and tw_card.get("card_id")):
-                    tw_card = _find_tw_by_tcgdex(cursor, row)
+                    tw_card = row.get('_tw_remote')
                     # tcgdex 對到而 cards 表真係有呢張卡，先寫入綁定；
                     # 純 tcgdex payload（cards 表冇）唔寫，避免 JOIN 唔到的死綁定
                     if tw_card and tw_card.get("card_id") and tw_card.get("source") == "tcgdex":
@@ -1709,7 +1712,6 @@ def _localized_deck(cursor, deck: dict) -> dict:
 
 
 def get_deck_metadata(deck_id: str) -> dict:
-    ensure_schema()
     conn = database.get_db_connection()
     if not conn:
         return {"success": False, "error": "Database unavailable"}
@@ -1768,7 +1770,6 @@ def _slim_limitless_card(card: dict, include_debug: bool = False) -> dict:
 
 def get_deck_cards(deck_id: str, language: str = "tw", mode: str = "normal", include_debug: bool = False,
                    *, use_tcgdex: bool = True) -> dict:
-    ensure_schema()
     language = language if language in ("tw", "jp", "en") else "tw"
     mode = mode if mode in ("normal", "bling") else "normal"
     conn = database.get_db_connection()
@@ -1805,8 +1806,13 @@ def get_deck_cards(deck_id: str, language: str = "tw", mode: str = "normal", inc
             (deck_id, source_language, mode),
         )
         cards = []
-        for row in cursor.fetchall():
-            card = dict(row)
+        rows = [dict(row) for row in cursor.fetchall()]
+        if language == 'tw' and include_debug and use_tcgdex and rows:
+            conn.close()
+            prefetch_tcgdex(rows)
+            conn = database.get_db_connection()
+            cursor = conn.cursor()
+        for card in rows:
             jp_row = {"image_file": card.pop("jp_image_file", None)}
             if language == "tw":
                 if include_debug:
@@ -1853,7 +1859,6 @@ def get_deck_cards(deck_id: str, language: str = "tw", mode: str = "normal", inc
 
 
 def get_deck_detail(deck_id: str, *, use_tcgdex: bool = True) -> dict:
-    ensure_schema()
     conn = database.get_db_connection()
     if not conn:
         return {"success": False, "error": "Database unavailable"}
@@ -1892,8 +1897,14 @@ def get_deck_detail(deck_id: str, *, use_tcgdex: bool = True) -> dict:
             if card["language"] == "jp":
                 jp_rows.append(card)
 
+        if use_tcgdex and jp_rows:
+            conn.close()
+            prefetch_tcgdex(jp_rows)
+            conn = database.get_db_connection()
+            cursor = conn.cursor()
         for jp_card in jp_rows:
             cards["tw"][jp_card["mode"]].append(_tw_detail_card(cursor, jp_card, use_tcgdex=use_tcgdex))
+            jp_card.pop('_tw_names', None)
         conn.commit()
 
         cursor.execute(
@@ -1912,7 +1923,6 @@ def get_deck_detail(deck_id: str, *, use_tcgdex: bool = True) -> dict:
 
 
 def recent_logs(limit: int = 20) -> list[dict]:
-    ensure_schema()
     conn = database.get_db_connection()
     if not conn:
         return []
