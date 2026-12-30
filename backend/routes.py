@@ -769,9 +769,6 @@ def index(): return render_template('index.html')
 @main_bp.route('/card/<deck_id>')
 def view_deck(deck_id): return render_template('index.html')
 
-@main_bp.route('/battle')
-def battle(): return render_template('battle.html')
-
 # ==========================================
 # Auth API 接口
 # ==========================================

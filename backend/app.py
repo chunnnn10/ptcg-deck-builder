@@ -6,6 +6,7 @@ from flask_login import LoginManager
 import config
 import database
 from routes import main_bp
+from battle_api import battle_bp
 from models import User
 import threading
 
@@ -263,6 +264,7 @@ def start_background_update_threads():
 
 database.init_db()
 app.register_blueprint(main_bp)
+app.register_blueprint(battle_bp)
 start_background_update_threads()
 
 if __name__ == '__main__':

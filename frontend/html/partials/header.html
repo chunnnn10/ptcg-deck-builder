@@ -44,6 +44,10 @@
                 <span class="text-yellow-300"><span class="ms" aria-hidden="true">bolt</span> [[ stats.energy ]]</span>
             </div>
 
+            <a href="/battle" target="_blank" rel="noopener" class="flex md:hidden 2xl:flex items-center whitespace-nowrap text-yellow-400 hover:text-yellow-300 px-2 py-2 rounded-full hover:bg-gray-700 transition">
+                <span class="ms mr-1" aria-hidden="true">swords</span>對戰沙盒
+            </a>
+
             <button @click="openSimModal" class="hidden md:flex bg-teal-500 hover:bg-teal-400 text-gray-950 px-3 py-2 rounded-full font-bold transition items-center">
                 <span class="ms md:mr-2" aria-hidden="true">science</span><span class="hidden md:inline">模擬</span>
             </button>
@@ -124,6 +128,9 @@
                         </a>
                     </template>
 
+                    <a href="/battle" target="_blank" rel="noopener" class="hidden md:block 2xl:hidden mx-2 my-0.5 px-4 py-2 rounded-full hover:bg-gray-700 text-gray-300">
+                        <span class="ms mr-2 text-yellow-400" aria-hidden="true">swords</span>對戰沙盒
+                    </a>
                     <a @click="openSaveModal(); showMenu = false" class="mx-2 my-0.5 block px-4 py-3 rounded-full hover:bg-gray-700 cursor-pointer text-yellow-400 border-b border-gray-700">
                         <span class="ms mr-2" aria-hidden="true">share</span> 分享牌組
                     </a>

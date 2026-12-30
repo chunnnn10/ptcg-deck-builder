@@ -1,0 +1,159 @@
+<!DOCTYPE html>
+<html lang="zh-Hant-HK">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>對戰沙盒 · Chun Deck Builder</title>
+    <link rel="icon" href="/favicon.ico">
+    <script src="/js/vendor/tailwind-3.4.17.js" integrity="sha384-igm5BeiBt36UU4gqwWS7imYmelpTsZlQ45FZf+XBn9MuJbn4nQr7yx1yFydocC/K"></script>
+    <script src="/js/tailwind-config.js"></script>
+    <link rel="stylesheet" href="/css/style.css">
+    <link rel="stylesheet" href="/css/battle.css">
+    <script defer src="/js/battle_client.js"></script>
+</head>
+<body class="bg-gray-900 text-gray-100 font-sans">
+    <header class="topbar bg-gray-800 border-b border-gray-700">
+        <a href="/" class="brand text-yellow-400"><span class="ms" aria-hidden="true">layers</span>Chun Deck Builder</a>
+        <span class="crumb">對戰沙盒</span>
+        <a href="/" class="btn quiet"><span class="ms" aria-hidden="true">arrow_back</span>返回組牌器</a>
+    </header>
+    <noscript>請啟用 JavaScript 以使用對戰沙盒。</noscript>
+    <main>
+        <div id="notice" role="alert" hidden></div>
+        <section id="lobby" aria-labelledby="lobby-title">
+            <div class="row heading">
+                <h1 id="lobby-title"><span class="ms" aria-hidden="true">swords</span>對戰沙盒</h1>
+                <button class="btn quiet" id="load-replay"><span class="ms" aria-hidden="true">fact_check</span>匯入重播驗證</button>
+                <input type="file" id="replay-file" accept=".json,application/json" hidden>
+            </div>
+            <fieldset class="modes">
+                <legend class="sr-only">對戰模式</legend>
+                <label><input type="radio" name="mode" value="pve" checked>
+                    <span class="ms" aria-hidden="true">smart_toy</span><span>對戰 AI<small>（PvE）</small></span></label>
+                <label><input type="radio" name="mode" value="hotseat">
+                    <span class="ms" aria-hidden="true">group</span><span>雙人熱座<small>（Hotseat）</small></span></label>
+                <label><input type="radio" name="mode" value="bot_vs_bot">
+                    <span class="ms" aria-hidden="true">visibility</span><span>AI 觀戰<small>（Bot vs Bot）</small></span></label>
+            </fieldset>
+
+            <div class="matchup">
+                <article class="deck-side" id="side1" data-deck="fire">
+                    <div class="sleeve" aria-hidden="true"></div>
+                    <div class="deck-info">
+                        <label for="deck1"><b>P1</b><span id="role1">玩家 1</span></label>
+                        <div class="deck-select"><select id="deck1" disabled><option>載入牌組…</option></select><span class="ms" aria-hidden="true">expand_more</span></div>
+                        <button class="deck-list" id="list1" disabled><span class="ms" aria-hidden="true">style</span>查看牌表</button>
+                    </div>
+                </article>
+                <span class="versus" aria-hidden="true">VS</span>
+                <article class="deck-side" id="side2" data-deck="water">
+                    <div class="sleeve" aria-hidden="true"></div>
+                    <div class="deck-info">
+                        <label for="deck2"><b>P2</b><span id="role2">電腦 2</span></label>
+                        <div class="deck-select"><select id="deck2" disabled><option>載入牌組…</option></select><span class="ms" aria-hidden="true">expand_more</span></div>
+                        <button class="deck-list" id="list2" disabled><span class="ms" aria-hidden="true">style</span>查看牌表</button>
+                    </div>
+                </article>
+            </div>
+
+            <details id="imports" class="panel">
+                <summary><span class="ms" aria-hidden="true">upload_file</span>匯入自訂牌組
+                    <small>貼上牌組文字或 JSON ／ 載入組牌器牌組</small><span class="ms" aria-hidden="true">expand_more</span>
+                </summary>
+                <div class="import-grid" id="import-fields"></div>
+                <p class="hint">每副牌組必須有 60 張卡，包括至少 1 隻基礎寶可夢。只支援目前卡池內的卡牌。選回示範牌組即可取消匯入。</p>
+            </details>
+            <div class="row settings">
+                <label>先攻<select id="first-player"><option value="P1">P1</option><option value="P2">P2</option></select></label>
+                <label>隨機種子<input id="seed" type="number" step="1" placeholder="選填"></label>
+                <button class="btn quiet" id="resume" hidden>返回牌桌</button>
+                <button class="btn primary" id="start" disabled><span class="ms ms-fill" aria-hidden="true">play_arrow</span>開始新對局</button>
+            </div>
+            <p class="catalog"><span class="ms" aria-hidden="true">database</span><span id="catalog">正在載入離線卡池…</span></p>
+            <p id="file-result" class="verification" role="status"></p>
+        </section>
+
+        <section id="table" aria-label="對戰牌桌" hidden>
+            <div class="row toolbar">
+                <button id="settings" class="btn quiet"><span class="ms" aria-hidden="true">tune</span>對局設定</button>
+                <h1 id="table-mode"></h1>
+                <div id="viewers" class="row" aria-label="切換視角" hidden>
+                    <button class="btn" data-viewer="P1">切換 P1</button>
+                    <button class="btn" data-viewer="P2">切換 P2</button>
+                    <button class="btn" data-viewer="spectator">觀戰視角</button>
+                </div>
+                <div id="playback" class="row" hidden>
+                    <button id="step" class="btn"><span class="ms" aria-hidden="true">skip_next</span>單步執行</button>
+                    <button id="play" class="btn primary">自動播放</button>
+                </div>
+                <button class="btn quiet" id="refresh" title="重新整理牌桌" aria-label="重新整理牌桌"><span class="ms" aria-hidden="true">refresh</span></button>
+            </div>
+            <div id="result" role="status" hidden></div>
+            <div class="game-grid">
+                <div class="board panel">
+                    <section id="opponent" class="field" aria-label="上方場區"></section>
+                    <section class="row middle" aria-label="回合資訊">
+                        <strong id="turn"></strong><span id="phase" class="tag"></span>
+                        <div id="stadium"></div>
+                        <span id="status" role="status"></span>
+                    </section>
+                    <section id="player" class="field" aria-label="下方場區"></section>
+                    <section id="hand" aria-label="手牌"></section>
+                </div>
+                <aside>
+                    <section class="panel action-panel">
+                        <h2><span class="ms" aria-hidden="true">bolt</span>可用行動</h2>
+                        <div id="actions"></div>
+                    </section>
+                    <section class="panel log-panel">
+                        <h2><span class="ms" aria-hidden="true">history</span>對戰記錄</h2>
+                        <ol id="log" aria-label="對戰記錄"></ol>
+                    </section>
+                    <section class="replay panel" aria-label="重播工具">
+                        <button class="btn" id="export"><span class="ms" aria-hidden="true">download</span>匯出 Replay JSON</button>
+                        <button class="btn" id="verify"><span class="ms" aria-hidden="true">fact_check</span>驗證決定性重播</button>
+                        <p id="replay-hint" class="hint"></p>
+                        <p id="verification" class="verification" role="status"></p>
+                    </section>
+                </aside>
+            </div>
+        </section>
+    </main>
+
+    <template id="import-template">
+        <div>
+            <label><strong></strong><textarea rows="4" spellcheck="false" placeholder="例：小火龍 4張&#10;基本火能量 56張"></textarea></label>
+            <div class="row">
+                <input type="text" placeholder="分享碼或組牌器分享連結" aria-label="組牌器分享碼或連結">
+                <button class="btn">載入組牌器牌組</button>
+            </div>
+        </div>
+    </template>
+    <dialog id="modal" aria-labelledby="modal-title">
+        <div class="row modal-head">
+            <h2 id="modal-title"></h2>
+            <button id="close" class="btn quiet" aria-label="關閉並查看牌桌"><span class="ms" aria-hidden="true">close</span></button>
+        </div>
+        <div id="modal-body"></div>
+        <p id="modal-error" role="alert" hidden></p>
+        <div id="modal-actions" class="row"></div>
+    </dialog>
+
+    <!-- Original elemental motifs for the two demo deck sleeves. -->
+    <svg xmlns="http://www.w3.org/2000/svg" width="0" height="0" aria-hidden="true" class="absolute">
+        <symbol id="fire" viewBox="0 0 120 150">
+            <path fill="#ff6734" d="M56 3Q105 29 92 69Q103 65 105 53Q137 124 66 143Q5 142 6 87Q7 67 22 49Q19 70 35 73C22 45 64 34 56 3Z"/>
+            <path fill="#ffbd43" d="M71 27Q100 66 69 92Q92 90 101 73Q112 125 61 140Q5 123 26 81Q24 103 48 104Q24 75 55 54Q46 75 56 76Q77 55 71 27Z"/>
+            <path fill="#fff6c1" d="M62 88Q88 112 72 133Q38 130 44 108Q49 117 55 115Q51 103 62 88Z"/>
+            <path fill="#ffca50" d="M32 17Q35 37 19 39ZM100 20Q112 31 99 43ZM11 103L0 92L4 108Z"/>
+        </symbol>
+        <symbol id="water" viewBox="0 0 120 150">
+            <path fill="#73eaff" d="M61 3C56 29 6 65 9 94A51 51 0 0 0 111 94C113 67 74 35 61 3Z"/>
+            <path fill="#209fff" d="M60 26C53 48 15 73 18 98C25 144 95 150 102 97C103 78 79 64 60 26Z"/>
+            <path fill="#baf7ff" d="M13 95Q37 68 64 87T111 78Q119 141 56 144Q16 141 13 95Z"/>
+            <path fill="#1564dd" d="M8 106Q27 85 60 101T119 85Q111 147 54 144Q18 138 8 106Z"/>
+            <path fill="#f2fcff" d="M0 114Q23 97 55 111Q91 127 111 105C87 150 24 97 0 114ZM6 56Q2 36 11 31Q25 47 6 56ZM96 49L110 22L113 42Z"/>
+        </symbol>
+    </svg>
+</body>
+</html>
