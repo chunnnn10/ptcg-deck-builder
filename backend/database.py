@@ -1,5 +1,4 @@
 import json
-import uuid
 import psycopg2
 import psycopg2.extras
 import config
@@ -192,344 +191,6 @@ def get_card_logic(card_id):
         return None
     return get_card_logic_batch([card_id]).get(str(card_id))
 
-# ==========================================
-# 工作區
-# ==========================================
-
-def build_tree(items):
-    item_map = {item['id']: {**item, 'children': []} for item in items}
-    tree = []
-    for item in items:
-        node = item_map[item['id']]
-        parent_id = item.get('parent_id')
-        if parent_id and parent_id in item_map:
-            item_map[parent_id]['children'].append(node)
-        else:
-            tree.append(node)
-    return tree
-
-def get_user_workspace_tree(user_id):
-    conn = get_db_connection()
-    if not conn:
-        return []
-    try:
-        cursor = conn.cursor()
-        cursor.execute("""
-            SELECT id, name, parent_id, item_type, content, sort_order, created_at, updated_at
-            FROM user_workspace
-            WHERE user_id = %s
-            ORDER BY sort_order ASC, created_at ASC
-        """, (user_id,))
-        rows = cursor.fetchall()
-        items = []
-        for row in rows:
-            item = {
-                'id': row['id'],
-                'name': row['name'],
-                'parent_id': row['parent_id'],
-                'type': row['item_type'],
-                'sort_order': row['sort_order'],
-                'created_at': str(row['created_at']) if row['created_at'] else None,
-                'updated_at': str(row['updated_at']) if row['updated_at'] else None
-            }
-            if row['item_type'] == 'deck':
-                try:
-                    item['content'] = json.loads(row['content']) if row['content'] else []
-                    item['card_count'] = len(item['content'])
-                except Exception:
-                    item['content'] = []
-                    item['card_count'] = 0
-            items.append(item)
-        return build_tree(items)
-    except Exception as e:
-        print(f"Get workspace tree error: {e}")
-        return []
-    finally:
-        conn.close()
-
-def create_workspace_item(user_id, name, item_type, parent_id=None, content=None):
-    conn = get_db_connection()
-    if not conn:
-        return None
-    try:
-        cursor = conn.cursor()
-        item_id = str(uuid.uuid4())
-        content_json = json.dumps(content or [], ensure_ascii=False)
-        cursor.execute("""
-            SELECT COALESCE(MAX(sort_order), -1) + 1 as next_order
-            FROM user_workspace
-            WHERE user_id = %s AND (parent_id = %s OR (parent_id IS NULL AND %s IS NULL))
-        """, (user_id, parent_id, parent_id))
-        next_order = cursor.fetchone()['next_order']
-        cursor.execute("""
-            INSERT INTO user_workspace (id, user_id, name, parent_id, item_type, content, sort_order)
-            VALUES (%s, %s, %s, %s, %s, %s, %s)
-        """, (item_id, user_id, name, parent_id, item_type, content_json, next_order))
-        conn.commit()
-        return {
-            'id': item_id, 'name': name, 'type': item_type,
-            'parent_id': parent_id, 'content': content or [], 'sort_order': next_order
-        }
-    except Exception as e:
-        conn.rollback()
-        print(f"Create workspace item error: {e}")
-        return None
-    finally:
-        conn.close()
-
-def update_workspace_item(item_id, user_id, **kwargs):
-    conn = get_db_connection()
-    if not conn:
-        return False
-    try:
-        cursor = conn.cursor()
-        cursor.execute("SELECT id FROM user_workspace WHERE id = %s AND user_id = %s", (item_id, user_id))
-        if not cursor.fetchone():
-            return False
-        updates = []
-        values = []
-        if 'name' in kwargs:
-            updates.append("name = %s")
-            values.append(kwargs['name'])
-        if 'content' in kwargs:
-            updates.append("content = %s")
-            values.append(json.dumps(kwargs['content'], ensure_ascii=False))
-        if 'parent_id' in kwargs:
-            updates.append("parent_id = %s")
-            values.append(kwargs['parent_id'])
-        if 'sort_order' in kwargs:
-            updates.append("sort_order = %s")
-            values.append(kwargs['sort_order'])
-        if updates:
-            updates.append("updated_at = CURRENT_TIMESTAMP")
-            sql = f"UPDATE user_workspace SET {', '.join(updates)} WHERE id = %s AND user_id = %s"
-            values.extend([item_id, user_id])
-            cursor.execute(sql, values)
-            conn.commit()
-        return True
-    except Exception as e:
-        conn.rollback()
-        print(f"Update workspace item error: {e}")
-        return False
-    finally:
-        conn.close()
-
-def delete_workspace_item(item_id, user_id):
-    conn = get_db_connection()
-    if not conn:
-        return False
-    try:
-        cursor = conn.cursor()
-        cursor.execute("SELECT id, item_type FROM user_workspace WHERE id = %s AND user_id = %s", (item_id, user_id))
-        if not cursor.fetchone():
-            return False
-        def _delete_children(pid):
-            cursor.execute("SELECT id FROM user_workspace WHERE parent_id = %s AND user_id = %s", (pid, user_id))
-            for child in cursor.fetchall():
-                _delete_children(child['id'])
-                cursor.execute("DELETE FROM user_workspace WHERE id = %s", (child['id'],))
-        _delete_children(item_id)
-        cursor.execute("DELETE FROM user_workspace WHERE id = %s AND user_id = %s", (item_id, user_id))
-        conn.commit()
-        return True
-    except Exception as e:
-        conn.rollback()
-        print(f"Delete workspace item error: {e}")
-        return False
-    finally:
-        conn.close()
-
-def get_workspace_item(item_id, user_id):
-    conn = get_db_connection()
-    if not conn:
-        return None
-    try:
-        cursor = conn.cursor()
-        cursor.execute("""
-            SELECT id, name, parent_id, item_type, content, sort_order, created_at, updated_at
-            FROM user_workspace WHERE id = %s AND user_id = %s
-        """, (item_id, user_id))
-        row = cursor.fetchone()
-        if not row:
-            return None
-        item = {
-            'id': row['id'], 'name': row['name'], 'parent_id': row['parent_id'],
-            'type': row['item_type'], 'sort_order': row['sort_order'],
-            'created_at': str(row['created_at']) if row['created_at'] else None,
-            'updated_at': str(row['updated_at']) if row['updated_at'] else None
-        }
-        if row['item_type'] == 'deck':
-            try:
-                item['content'] = json.loads(row['content']) if row['content'] else []
-            except Exception:
-                item['content'] = []
-        return item
-    except Exception as e:
-        print(f"Get workspace item error: {e}")
-        return None
-    finally:
-        conn.close()
-
-# ==========================================
-# 初始化 (delegates to init_db.py for schema)
-# ==========================================
-
-def _workspace_card_count(content):
-    if isinstance(content, list):
-        return len(content)
-    return 0
-
-def _workspace_timeline_row(row):
-    if not row:
-        return None
-    return {
-        'id': row['id'],
-        'item_id': row['item_id'],
-        'action': row['action'],
-        'source': row['source'],
-        'card_count': row['card_count'] or 0,
-        'created_at': str(row['created_at']) if row['created_at'] else None,
-    }
-
-def _insert_workspace_timeline(cursor, item_id, user_id, action, source, content):
-    timeline_id = str(uuid.uuid4())
-    content = content if isinstance(content, list) else []
-    content_json = json.dumps(content, ensure_ascii=False)
-    cursor.execute("""
-        INSERT INTO user_workspace_timeline
-            (id, item_id, user_id, action, source, content_json, card_count)
-        VALUES (%s, %s, %s, %s, %s, %s, %s)
-        RETURNING id, item_id, action, source, card_count, created_at
-    """, (
-        timeline_id,
-        item_id,
-        user_id,
-        (action or '編輯牌組')[:120],
-        (source or 'editor')[:80],
-        content_json,
-        _workspace_card_count(content),
-    ))
-    row = cursor.fetchone()
-    cursor.execute("""
-        DELETE FROM user_workspace_timeline
-        WHERE item_id = %s
-          AND user_id = %s
-          AND id NOT IN (
-              SELECT id
-              FROM user_workspace_timeline
-              WHERE item_id = %s AND user_id = %s
-              ORDER BY created_at DESC
-              LIMIT 50
-          )
-    """, (item_id, user_id, item_id, user_id))
-    return _workspace_timeline_row(row)
-
-def create_workspace_timeline(item_id, user_id, action='編輯牌組', source='editor', content=None):
-    conn = get_db_connection()
-    if not conn:
-        return None
-    try:
-        cursor = conn.cursor()
-        cursor.execute("""
-            SELECT id, item_type, content
-            FROM user_workspace
-            WHERE id = %s AND user_id = %s
-        """, (item_id, user_id))
-        item = cursor.fetchone()
-        if not item or item['item_type'] != 'deck':
-            return None
-        if content is None:
-            try:
-                content = json.loads(item['content']) if item['content'] else []
-            except Exception:
-                content = []
-        timeline = _insert_workspace_timeline(cursor, item_id, user_id, action, source, content)
-        conn.commit()
-        return timeline
-    except Exception as e:
-        conn.rollback()
-        print(f"Create workspace timeline error: {e}")
-        return None
-    finally:
-        conn.close()
-
-def get_workspace_timeline(item_id, user_id, limit=50):
-    conn = get_db_connection()
-    if not conn:
-        return []
-    try:
-        cursor = conn.cursor()
-        cursor.execute("""
-            SELECT id
-            FROM user_workspace
-            WHERE id = %s AND user_id = %s AND item_type = 'deck'
-        """, (item_id, user_id))
-        if not cursor.fetchone():
-            return []
-        cursor.execute("""
-            SELECT id, item_id, action, source, card_count, created_at
-            FROM user_workspace_timeline
-            WHERE item_id = %s AND user_id = %s
-            ORDER BY created_at DESC
-            LIMIT %s
-        """, (item_id, user_id, min(int(limit or 50), 50)))
-        return [_workspace_timeline_row(row) for row in cursor.fetchall()]
-    except Exception as e:
-        print(f"Get workspace timeline error: {e}")
-        return []
-    finally:
-        conn.close()
-
-def restore_workspace_timeline(item_id, user_id, timeline_id):
-    conn = get_db_connection()
-    if not conn:
-        return None
-    try:
-        cursor = conn.cursor()
-        cursor.execute("""
-            SELECT id, item_type
-            FROM user_workspace
-            WHERE id = %s AND user_id = %s
-            FOR UPDATE
-        """, (item_id, user_id))
-        item = cursor.fetchone()
-        if not item or item['item_type'] != 'deck':
-            return None
-        cursor.execute("""
-            SELECT content_json, created_at
-            FROM user_workspace_timeline
-            WHERE id = %s AND item_id = %s AND user_id = %s
-        """, (timeline_id, item_id, user_id))
-        snapshot = cursor.fetchone()
-        if not snapshot:
-            return None
-        try:
-            content = json.loads(snapshot['content_json']) if snapshot['content_json'] else []
-        except Exception:
-            content = []
-        content_json = json.dumps(content, ensure_ascii=False)
-        cursor.execute("""
-            UPDATE user_workspace
-            SET content = %s, updated_at = CURRENT_TIMESTAMP
-            WHERE id = %s AND user_id = %s
-        """, (content_json, item_id, user_id))
-        timeline = _insert_workspace_timeline(
-            cursor,
-            item_id,
-            user_id,
-            '還原版本',
-            'timeline_restore',
-            content,
-        )
-        conn.commit()
-        return {'content': content, 'timeline': timeline}
-    except Exception as e:
-        conn.rollback()
-        print(f"Restore workspace timeline error: {e}")
-        return None
-    finally:
-        conn.close()
-
 def _verify(cursor, bundle):
     cursor.execute('SELECT name,checksum FROM schema_migrations')
     if {r['name']: r['checksum'] for r in cursor.fetchall()} != {k: v[0] for k, v in bundle.items()}:
@@ -544,7 +205,11 @@ def _verify(cursor, bundle):
         'identity_outbox': 'stage,entity_id,input_version,payload,done_at',
         'card_promotions': 'temp_id,official_id,before_state,after_state,evidence,reversed_at',
         'card_redirects': 'source_id,target_id,reason',
-        'user_workspace': 'promotion_revision',
+        'user_workspace': 'promotion_revision,revision,card_count,deleted_at',
+        'user_workspace_timeline': 'item_id,user_id,revision,name,item_type,parent_id,sort_order,is_deleted',
+        'decks': 'source_item_id,current_release_id,share_revision,revoked_at',
+        'deck_releases': 'id,share_id,user_id,item_id,source_revision,share_revision,name,content,document,validation,created_at',
+        'workspace_requests': 'id,user_id,operation,request_id,payload_hash,result_json,created_at',
         'card_logic_versions': 'card_id,source_hash,extractor_version,scope,status,diagnostics,superseded_at',
         'mapping_decisions': 'source,external_key,target_id,priority,version,status',
         'mapping_scan': 'variant_id,state,checked_at,retry_at',
@@ -602,10 +267,23 @@ def _verify(cursor, bundle):
                   'idx_update_job_active','idx_id_mapping_confidence','idx_jp_expansion_sets_card_set_code',
                   'idx_imported_decks_detail_status','idx_shop_detail_queue_state_updated','idx_dsi_staging_gen_deck',
                   'idx_limitless_deck_cards_gen','idx_limitless_snapshots_status','idx_limitless_entries_active',
-                  'idx_format_brief_revisions_key'):
+                  'idx_format_brief_revisions_key','uq_document_revision','uq_share_source','idx_shares_by_document',
+                  'idx_share_code_upper','uq_share_revision','uq_workspace_request'):
         cursor.execute('SELECT 1 FROM pg_index WHERE indexrelid=%s::regclass AND indisvalid', (index,))
         if not cursor.fetchone():
             raise RuntimeError(f'Missing required index {index}')
+    for table, name in (('decks', 'share_pointer'), ('decks', 'share_link'), ('deck_releases', 'release_link'),
+                        ('deck_releases', 'release_snapshot'), ('workspace_requests', 'request_owner')):
+        cursor.execute('SELECT 1 FROM pg_constraint WHERE conrelid=%s::regclass AND conname=%s AND convalidated',
+                       (table, name))
+        if not cursor.fetchone():
+            raise RuntimeError(f'Missing required constraint {name}')
+    for table, name in (('users', 'purge_user_shares'), ('deck_releases', 'immutable_release'),
+                        ('user_workspace_timeline', 'immutable_revision')):
+        cursor.execute("SELECT 1 FROM pg_trigger WHERE tgrelid=%s::regclass AND tgname=%s AND tgenabled IN ('O','A')",
+                       (table, name))
+        if not cursor.fetchone():
+            raise RuntimeError(f'Missing required trigger {name}')
 
 
 def verify_schema():

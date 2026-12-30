@@ -247,11 +247,29 @@ class BackendTest(unittest.TestCase):
             self.assertEqual(db.execute(f'SELECT * FROM {table}').fetchall(), [])
 
     def test_save_and_publish_chinese_json(self):
-        cards = [{'name': '厄鬼椪', 'card_id': '1'}]
-        routes.request.json = {'deck': cards}
-        self.assertTrue(routes.save_deck()['success'])
-        with patch.object(database, 'get_workspace_item', return_value={'type': 'deck', 'name': '甲', 'content': cards}):
+        # Both URLs now take a saved revision, not an untrusted, unversioned deck.
+        # Exercise the real validation + serialization, with catalog/DB rows as fixtures.
+        def catalog(*args):
+            return [dict(pid=key, card_id=key, name=name, card_type=kind, sub_type=sub, region='tw',
+                         regulation_marks=['H'], standard_marks=['H'], image_file=key + '.png')
+                    for key, name, kind, sub in [('1', '厄鬼椪', 'Pokémon', 'Basic'),
+                                                 ('2', '基本水能量', 'Energy', 'Basic Energy')]]
+        faces = [dict(id=r['pid'], printingId=r['pid'], legality_verified=True,
+                      image_url=routes.card_image_url_for(r, 'images'),
+                      **{k: v for k, v in r.items() if k not in ('pid', 'standard_marks')}) for r in catalog()]
+        cards = faces[:1] + faces[1:] * 59
+        body = dict(request_id='save', base_revision=1, is_public=True)
+        row = dict(id='abc', user_id='tester', item_type='deck', name='甲', content=json.dumps(cards),
+                   parent_id=None, revision=1, sort_order=0, card_count=60)
+        link = dict(id='ABC123', share_revision=1)
+        self.cur.fetchone.side_effect = [dict(id='tester'), None, row, None,
+                                         dict(row, content_json=row['content']), link] * 2
+        with patch.object(routes._db, 'rows', side_effect=catalog):
+            routes.request.get_data.return_value = json.dumps(dict(body, item_id='abc'))
+            self.assertTrue(routes.save_deck()['success'])
+            routes.request.get_data.return_value = json.dumps(dict(body, request_id='publish'))
             self.assertTrue(routes.publish_workspace_deck('abc')['success'])
+        self.assertEqual(len(self.statements('INSERT INTO deck_releases')), 2)
         writes = self.statements('INSERT INTO decks')
         self.assertEqual(len(writes), 2)
         for _, params in writes:

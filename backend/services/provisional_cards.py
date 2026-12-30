@@ -13,6 +13,7 @@ from typing import Any
 
 import config
 import database
+from services import workspace
 from services.card_identity import _db
 from services.card_identity import CardIdentityHub
 from services.card_identity.keys import make_jp_pivot_key
@@ -291,21 +292,44 @@ _REFS = {'deck_cards': ('id','local_card_id'), 'id_mapping': ('external_variant_
          'limitless_deck_cards': ('id','local_tw_card_id'), 'card_role_tags': ('id','card_id')}
 
 
+def _advance_draft(cur, draft, value, action):
+    info = workspace.inspect_content(value, legacy=False)
+    original = workspace.inspect_content(draft['content'], legacy=draft['card_count'] is None)
+    if info['read_only'] or info['card_count'] != original['card_count']:
+        raise ValueError('Unsafe draft projection')
+    workspace.baseline(cur, draft)
+    _, snapshot = workspace.advance(cur, draft, name=draft['name'], parent=draft['parent_id'], order=draft['sort_order'],
+                                    content=value, count=info['card_count'], action=action, source='promotion', promotion=True)
+    return snapshot['id']
+
+
 def _project(conn, temp, official, evidence):
     cur = conn.cursor()
     old, new = temp['temp_card_id'], official['card_id']
     before = {'temporary': temp, 'drafts': {}, 'refs': {}, 'tags': [], 'aliases': [], 'bindings': []}
     after = {'official': official, 'drafts': {}}
     count = 0
-    for draft in list(_db.rows(conn, """SELECT id,content,promotion_revision FROM user_workspace
-            WHERE item_type='deck' AND strpos(content,%s)>0 ORDER BY id FOR UPDATE""", old)):
-        value, delta = _refresh(draft['content'], {old: official})
+    for draft in _db.rows(conn, """SELECT * FROM user_workspace
+            WHERE item_type='deck' AND deleted_at IS NULL AND strpos(content,%s)>0 ORDER BY id FOR UPDATE""", old):
+        info = workspace.inspect_content(draft['content'], legacy=draft['card_count'] is None)
+        # Never rewrite explicit printing references, sourceRef, damaged or ambiguous drafts.
+        if info['read_only'] or not isinstance(info['content'], list) or any(
+                'printingId' in line or 'printing_id' in line for line in info['content']):
+            continue
+        # Only direct card references, not an ID inside an unrelated note.
+        cards = info['content']
+        delta = 0
+        for index, card in enumerate(cards):
+            if str(card.get('card_id') or card.get('id')) == old:
+                cards[index], changed = _refresh(card, {old: official})
+                delta += changed
         if delta:
             key = draft['id']
-            before['drafts'][key] = draft
-            after['drafts'][key] = value
-            cur.execute('''UPDATE user_workspace SET content=%s,promotion_revision=promotion_revision+1,
-                updated_at=clock_timestamp() WHERE id=%s''', (value, key))
+            # The global promotion ledger must not retain another copy of a
+            # user's private deck after the account and its snapshots are gone.
+            before['drafts'][key] = {k: draft[k] for k in ('promotion_revision','revision')}
+            tid = _advance_draft(cur, draft, workspace.encode(cards), '轉正')
+            after['drafts'][key] = {'timeline_id': tid}
             count += delta
     cur.execute('''DELETE FROM card_role_tags t USING card_role_tags o WHERE t.card_id=%s AND o.card_id=%s
         AND t.role=o.role AND t.params IS NOT DISTINCT FROM o.params RETURNING t.*''', (old, new))
@@ -398,12 +422,26 @@ def reverse_promotion(conn, promotion_id, actor):
         after = json.loads(row['after_state']) if isinstance(row['after_state'], str) else row['after_state']
         old, new = row['temp_id'], row['official_id']
         cur = conn.cursor()
-        for key, draft in before['drafts'].items():
-            cur.execute('''UPDATE user_workspace SET content=%s,updated_at=clock_timestamp(),
-                        promotion_revision=promotion_revision+1 WHERE id=%s AND content=%s AND promotion_revision=%s''',
-                        (draft['content'],key,after['drafts'][key],draft['promotion_revision']+1))
-            if cur.rowcount != 1:
+        for key, draft in sorted(before['drafts'].items()):
+            projected = after['drafts'][key]
+            if isinstance(projected, dict):
+                current = _db.one(conn, '''SELECT w.*,prev.content_json AS original FROM user_workspace w
+                    JOIN user_workspace_timeline t ON t.id=%s AND t.item_id=w.id AND t.user_id=w.user_id
+                         AND t.revision=w.revision AND t.content_json=w.content
+                    JOIN user_workspace_timeline prev ON prev.item_id=w.id AND prev.user_id=w.user_id
+                         AND prev.revision=w.revision-1
+                    WHERE w.id=%s AND w.item_type='deck' AND w.deleted_at IS NULL AND w.promotion_revision=%s
+                         AND w.revision=%s FOR UPDATE OF w''', projected['timeline_id'], key,
+                         draft['promotion_revision']+1, draft['revision']+1)
+            else:
+                # Pre-010 ledger: match the exact post-image and untouched cut-over revision only.
+                current = _db.one(conn, '''SELECT w.*, %s::text AS original FROM user_workspace w
+                    WHERE id=%s AND item_type='deck' AND deleted_at IS NULL AND content=%s
+                    AND promotion_revision=%s AND revision=1 FOR UPDATE''', draft['content'], key,
+                    projected, draft['promotion_revision']+1)
+            if not current:
                 raise ValueError('Draft edited since promotion')
+            _advance_draft(cur, current, current['original'], '撤回轉正')
         for table, (pk, col) in _REFS.items():
             ids = before['refs'][table]
             if not ids:

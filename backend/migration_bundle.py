@@ -4,7 +4,7 @@ import re
 from pathlib import Path
 
 DIRECTORY = Path(__file__).resolve().parent / 'migrations'
-MIN_VERSION = 9
+MIN_VERSION = 10
 
 
 def migrations(directory=None):

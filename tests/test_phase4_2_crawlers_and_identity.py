@@ -352,6 +352,13 @@ class PostgreSQL16Tests(unittest.TestCase):
                          ('1','good.png',70,parsed['skills'],'preserve'))
         self.assertEqual(draft['promotion_revision'],1)
         self.assertEqual(self.one('SELECT content_json FROM user_workspace_timeline')['content_json'],old)
+        self.assertEqual(draft['revision'],2)
+        self.assertEqual([r['content_json'] for r in self.sql('''SELECT content_json FROM user_workspace_timeline
+            WHERE revision IS NOT NULL ORDER BY revision''')], [old, draft['content']])
+        ledger_row = self.one('SELECT before_state,after_state FROM card_promotions')
+        self.assertNotIn('content', ledger_row['before_state']['drafts']['w'])
+        self.assertEqual(ledger_row['after_state']['drafts']['w']['timeline_id'],
+                         self.one('SELECT id FROM user_workspace_timeline WHERE revision=2')['id'])
         self.assertEqual(self.one('SELECT content FROM decks')['content'],old)
         self.assertEqual(self.api(lambda: self.routes.get_deck('pub'), '/?redirect_policy=current',method='GET')[1]['deck'][0]['card_id'],'1')
         for table,field in (('deck_cards','local_card_id'),('id_mapping','local_card_id'),('card_role_tags','card_id'),
@@ -374,6 +381,8 @@ class PostgreSQL16Tests(unittest.TestCase):
             self.assertFalse(provisional.reverse_promotion(conn,promotion_id,'operator'))
         self.assertEqual(self.one('SELECT content FROM user_workspace')['content'],old)
         self.assertEqual(self.one('SELECT promotion_revision FROM user_workspace')['promotion_revision'],2)
+        self.assertEqual(self.one('SELECT revision FROM user_workspace')['revision'],3)
+        self.assertEqual(self.one('SELECT content_json FROM user_workspace_timeline WHERE revision=3')['content_json'],old)
         self.assertEqual(self.n('card_redirects'),0)
         self.assertEqual(self.one('SELECT local_card_id FROM deck_cards')['local_card_id'],temp)
         self.assertEqual(self.one('SELECT reversed_by FROM card_promotions')['reversed_by'],'operator')

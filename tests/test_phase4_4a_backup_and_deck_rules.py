@@ -199,7 +199,7 @@ class PostgreSQL16Wave44ATests(unittest.TestCase):
     def setUp(self):
         self.folder = Path(self.enterContext(tempfile.TemporaryDirectory(prefix='wave44a-')))
         self.enterContext(patch.object(backup, 'BACKUP_DIR', str(self.folder)))
-        self.sql('''TRUNCATE users, user_workspace, user_workspace_timeline, decks;
+        self.sql('''TRUNCATE users, user_workspace, user_workspace_timeline, decks, deck_releases, workspace_requests;
             INSERT INTO users (id,username,email,password_hash,ai_enabled) VALUES
                 ('owner','alice','a@example.invalid','fixture',1), ('other','bob',NULL,'fixture2',0);
             INSERT INTO user_workspace (id,user_id,name,item_type,parent_id,content,promotion_revision) VALUES

@@ -3,8 +3,6 @@ import random
 import threading
 import time
 from collections import OrderedDict
-import secrets
-import string
 import math
 import logging
 import os
@@ -14,7 +12,7 @@ import socket
 import ipaddress
 from urllib.parse import urlparse
 import smtplib
-import psycopg2
+from contextlib import closing
 from functools import wraps  # [新增] 用於裝飾器
 from email.mime.text import MIMEText
 from bs4 import BeautifulSoup
@@ -28,7 +26,7 @@ import uuid
 
 import config
 import database
-from services import deck_contract, update_http, update_jobs as jobs
+from services import deck_contract, publications, workspace, update_http, update_jobs as jobs
 from services.card_identity import _db, export_contract_from_db, export_tw_deck_to_ptcgl, run_full_backfill
 from services.card_identity.hooks import try_hub
 from services.card_identity.keys import make_jp_pivot_key, parse_ptcgl_line
@@ -40,8 +38,6 @@ from services.tcgdex.client import API_BASE as TCGDEX_API_BASE, get_client as ge
 from services.deck_importer.card_resolver import resolve_variant, card_row_to_payload, prefetch_variants
 from services.deck_persistence import (
     build_clear_imported_decks_sql,
-    build_public_deck_search_params,
-    serialize_deck_content,
     parse_bool_flag as _parse_bool_flag,
 )
 from services.ai_assistant.assistant import get_assistant_job, run_assistant, start_assistant_job
@@ -400,22 +396,6 @@ def send_verification_email(user_email, token):
 # ==========================================
 # 輔助函數
 # ==========================================
-def generate_unique_id():
-    chars = string.ascii_uppercase + string.digits
-    return ''.join(secrets.choice(chars) for _ in range(6))
-
-
-def generate_unique_deck_id(cursor, max_attempts=10):
-    """產生不會撞鍵的牌組 ID（同字元集與長度，改以 secrets 產生）。"""
-    for _ in range(max_attempts):
-        candidate = generate_unique_id()
-        cursor.execute("SELECT 1 FROM decks WHERE id = %s", (candidate,))
-        if not cursor.fetchone():
-            return candidate
-    # 理論上不可能：6 位 36 進位約 22 億組合；保留最後備援
-    return generate_unique_id()
-
-
 # ── 爬蟲 URL 白名單（避免 SSRF）──
 DEFAULT_CRAWLER_ALLOWED_HOSTS = ('asia.pokemon-card.com',)
 
@@ -1913,94 +1893,6 @@ def refresh_card_detail(card_id):
         ledger.failures('tw', 'refresh', {card_id: exc})
         return jsonify({'success': False, 'error': '無法更新卡牌'}), 500
 
-
-@main_bp.route('/api/deck/save', methods=['POST'])
-def save_deck():
-    data = request.json
-    name = data.get('name', '未命名牌組')
-    content = serialize_deck_content(data.get('deck', []))
-    is_public = 1 if data.get('is_public', False) else 0
-    
-    # 獲取當前使用者的 ID (如果已登入)
-    user_id = current_user.id if current_user.is_authenticated else None
-    
-    conn = database.get_db_connection()
-    cursor = conn.cursor()
-    try:
-        # 以 secrets 產生 ID，並在撞鍵時重試（避開可預測性與唯一鍵衝突）
-        last_err = None
-        for _ in range(5):
-            new_id = generate_unique_deck_id(cursor)
-            try:
-                cursor.execute("INSERT INTO decks (id, name, content, is_public, user_id) VALUES (%s, %s, %s, %s, %s)", (new_id, name, content, is_public, user_id))
-                conn.commit()
-                conn.close()
-                return jsonify({'success': True, 'id': new_id})
-            except psycopg2.errors.UniqueViolation as ue:
-                last_err = ue
-                conn.rollback()
-                continue
-        raise last_err if last_err else RuntimeError('無法產生唯一牌組 ID')
-    except Exception as e:
-        print(f"Error: {e}")
-        conn.close()
-        return jsonify({'success': False, 'error': '伺服器內部錯誤，請稍後再試'}), 500
-
-@main_bp.route('/api/deck/<deck_id>')
-def get_deck(deck_id):
-    conn = database.get_db_connection()
-    cursor = conn.cursor()
-    cursor.execute("SELECT * FROM decks WHERE id = %s", (deck_id,))
-    row = cursor.fetchone()
-    conn.close()
-    if not row:
-        return jsonify({'success': False, 'error': 'Deck not found'}), 404
-
-    # 存取控制：只允許公開牌組，或已登入且為擁有者的私有牌組。
-    # 其餘一律回 404，避免洩漏牌組是否存在（IDOR 防護）。
-    owner_id = row['user_id'] if 'user_id' in row.keys() else None
-    is_owner = current_user.is_authenticated and owner_id is not None and str(owner_id) == str(current_user.id)
-    if not row['is_public'] and not is_owner:
-        return jsonify({'success': False, 'error': 'Deck not found'}), 404
-
-    from services.provisional_cards import resolve_snapshot
-    from services.crawler import ledger
-    deck = json.loads(row['content'])
-    policy = request.args.get('redirect_policy', 'original')
-    if policy != 'original':
-        if policy != 'current':
-            return jsonify({'success': False, 'error': 'Invalid redirect policy'}), 400
-        with ledger.connection() as conn:
-            deck = resolve_snapshot(conn, deck, policy=policy)
-    return jsonify({
-        'success': True,
-        'id': row['id'],
-        'name': row['name'],
-        'deck': deck,
-        'is_public': bool(row['is_public']),
-        'owner_id': owner_id
-    })
-
-@main_bp.route('/api/decks/public')
-def get_public_decks():
-    search_query = request.args.get('q', '').strip()
-    conn = database.get_db_connection()
-    cursor = conn.cursor()
-    sql = "SELECT id, name, content, created_at FROM decks WHERE is_public = 1 ORDER BY created_at DESC LIMIT 20"
-    if search_query:
-        sql = "SELECT id, name, content, created_at FROM decks WHERE is_public = 1 AND (name LIKE %s OR content LIKE %s OR content LIKE %s) ORDER BY created_at DESC LIMIT 50"
-        cursor.execute(sql, build_public_deck_search_params(search_query))
-    else: cursor.execute(sql)
-    rows = cursor.fetchall()
-    conn.close()
-    results = []
-    for row in rows:
-        try:
-            content = json.loads(row['content'])
-            preview_images = [c.get('image_url', '') for c in content[:4]]
-            results.append({'id': row['id'], 'name': row['name'], 'count': len(content), 'preview_images': preview_images, 'created_at': row['created_at']})
-        except: continue
-    return jsonify(results)
 
 # ==========================================
 # [修改] 新增卡牌 - 需要 Admin 權限
@@ -4059,11 +3951,12 @@ def get_japanese_deck_content(deck_code):
 # [新增] PTCG Live 轉換工具 API
 # ==========================================
 
-def validate_deck_for_format(conn, deck, *, fmt='standard'):
+def validate_deck_for_format(conn, deck, *, fmt='standard', faces=None):
     """Read-only Wave 4.4B gate: resolve catalog evidence in bulk, never from the client."""
     norm = deck_contract.normalize_deck_entries(deck)
     ids = sorted({line['printingId'] for line in norm['lines']})
     facts = {}
+    marks = None
     if ids and not norm['errors']:
         # Legacy TW IDs may predate the Hub. Only a same-rule official sibling
         # can attest to a legal reprint; a translated name alone cannot.
@@ -4071,13 +3964,18 @@ def validate_deck_for_format(conn, deck, *, fmt='standard'):
             SELECT r.pid, c.card_id, c.name, c.card_type, c.sub_type, c.evolution_stage,
                    c.japanese_name, c.rarity, c.regulation_mark, l.logical_card_key,
                    l.canonical_tw_name, l.canonical_jp_name, l.canonical_en_name,
-                   l.card_supertype, l.card_subtype, l.stage,
+                   l.card_supertype, l.card_subtype, l.stage, l.rules_fingerprint,
+                   COALESCE(c.set_code,p.set_code) AS set_code, COALESCE(c.set_number,p.set_number) AS set_number,
+                   c.image_file, COALESCE(NULLIF(c.image_url,''),p.image_url) AS image_url,
+                   c.element_type,c.hp,c.skills_json,c.description,c.retreat_cost,c.weakness_type,c.weakness_value,
+                   c.resistance_type,c.resistance_value,p.region,p.legacy_card_id,
+                   ARRAY(SELECT mark FROM regulation_settings WHERE is_standard ORDER BY mark) AS standard_marks,
                    ARRAY(SELECT s.regulation_mark FROM card_printings s
                          WHERE s.logical_card_key = l.logical_card_key AND s.source_system = 'official_tw'
                            AND NOT s.is_provisional AND s.regulation_mark <> '') AS regulation_marks
               FROM unnest(%s::text[]) AS r(pid)
               LEFT JOIN cards c ON c.card_id = regexp_replace(r.pid, '^tw:', '')
-                   AND c.replaced_by IS NULL AND COALESCE(c.source, 'official') <> 'replaced'
+                   AND c.replaced_by IS NULL AND COALESCE(c.source, 'official') = 'official'
               LEFT JOIN card_printings p ON p.printing_id = CASE
                    WHEN strpos(r.pid, ':') > 0 THEN r.pid
                    WHEN starts_with(r.pid, 'jp') THEN 'jp:' || r.pid
@@ -4087,9 +3985,23 @@ def validate_deck_for_format(conn, deck, *, fmt='standard'):
              WHERE c.card_id IS NOT NULL OR l.logical_card_key IS NOT NULL
         """, ids)
         for row in rows:
+            # Keep legality, print identity and the release card faces on one SQL snapshot.
+            marks = row.pop('standard_marks')
             row['legality_verified'] = bool(row['regulation_marks'])
-            facts[row['pid']] = row
-    return deck_contract.validate_deck(deck, fmt=fmt, card_lookup=facts)
+            pid = row['pid']
+            facts[pid] = row
+            if faces is not None:
+                face = {k: v for k, v in row.items() if v is not None and k != 'pid'}
+                cid = row['card_id'] or row['legacy_card_id'] or pid
+                face.update(printingId=pid, id=cid, card_id=cid,
+                            name=row['name'] or row['canonical_tw_name'] or row['canonical_jp_name']
+                            or row['canonical_en_name'] or pid,
+                            card_type=row['card_type'] or row['card_supertype'],
+                            sub_type=row['sub_type'] or row['card_subtype'])
+                faces[pid] = card_payload_from_row(face, 'images_jp' if row['region'] == 'jp' else 'images')
+    if fmt == 'standard' and marks is None:
+        marks = [r['mark'] for r in _db.rows(conn, 'SELECT mark FROM regulation_settings WHERE is_standard')]
+    return deck_contract.validate_deck(deck, fmt=fmt, card_lookup=facts, standard_marks=marks)
 
 
 def _live_items(conn, deck):
@@ -4328,44 +4240,32 @@ def admin_verify_user():
 @main_bp.route('/api/admin/users/delete', methods=['POST'])
 @admin_required
 def delete_user():
-    """刪除用戶"""
+    """Account purge, including links, releases, commands and documents, is atomic."""
     try:
-        data = request.json
-        user_id = data.get('user_id')
-        
-        if not user_id:
+        data = request.get_json(silent=True)
+        user_id = data.get('user_id') if isinstance(data, dict) else None
+        if not isinstance(user_id, str) or not user_id or '\0' in user_id:
             return jsonify({'success': False, 'error': '缺少用戶 ID'}), 400
-        
-        # 不能刪除自己
         if user_id == current_user.id:
             return jsonify({'success': False, 'error': '無法刪除自己的帳號'}), 400
-        
-        conn = User._get_db()
-        cursor = conn.cursor()
-        
-        # 檢查用戶是否存在
-        cursor.execute("SELECT username, role FROM users WHERE id = %s", (user_id,))
-        user = cursor.fetchone()
-        if not user:
-            conn.close()
-            return jsonify({'success': False, 'error': '用戶不存在'}), 404
-        
-
-        # [安全] 最後一位管理員保護：不可刪除最後一位 admin
-        if user['role'] == 'admin':
-            cursor.execute("SELECT COUNT(*) AS c FROM users WHERE role = 'admin'")
-            if cursor.fetchone()['c'] <= 1:
-                conn.close()
+        with closing(User._get_db()) as conn, conn, conn.cursor() as cursor:
+            # Same row lock as Workspace commands. Lock admins in stable order
+            # so concurrent requests can't both delete the last other admin.
+            cursor.execute("SELECT id,role FROM users WHERE id=%s OR role='admin' ORDER BY id FOR UPDATE",
+                           (user_id,))
+            users = {u['id']: u['role'] for u in cursor.fetchall()}
+            if user_id not in users:
+                return jsonify({'success': False, 'error': '用戶不存在'}), 404
+            if users[user_id] == 'admin' and len(users) <= 1:
                 return jsonify({'success': False, 'error': '無法刪除最後一位管理員'}), 400
-
-        # 刪除用戶
-        cursor.execute("DELETE FROM users WHERE id = %s", (user_id,))
-        conn.commit()
-        conn.close()
-        
-        return jsonify({'success': True, 'message': f'用戶已刪除'})
-    except Exception as e:
-        print(f"Delete user error: {e}")
+            if users.get(current_user.id) != 'admin':
+                return jsonify({'success': False, 'error': '權限不足'}), 403
+            cursor.execute('DELETE FROM users WHERE id=%s RETURNING id', (user_id,))
+            if not cursor.fetchone():
+                return jsonify({'success': False, 'error': '用戶不存在'}), 404
+        return jsonify({'success': True, 'message': '用戶已刪除'})
+    except Exception as exc:
+        logging.error('Account purge failed: %s', type(exc).__name__)
         return jsonify({'success': False, 'error': '伺服器內部錯誤，請稍後再試'}), 500
 
 
@@ -4593,426 +4493,146 @@ def run_gap_a_logic_backfill():
     finally:
         conn.close()
 
-# ==========================================
-# [新增] 推薦列表(公開牌組)管理 API - 需要 Admin 權限
-# ==========================================
-
-@main_bp.route('/api/admin/decks', methods=['GET'])
-@admin_required
-def get_all_decks():
-    """獲取所有牌組列表（管理員用）"""
+# Workspace and Publication. The service owns the single commit (including
+# history, share projection and idempotency); handlers never trust a body owner.
+def _document(fn, *path, write=False, saved_alias=False):
     try:
-        search_query = request.args.get('q', '').strip()
-        show_all = request.args.get('all', 'false').lower() == 'true'
-        
-        conn = database.get_db_connection()
-        cursor = conn.cursor()
-        
-        if show_all:
-            # 顯示所有牌組
-            if search_query:
-                sql = """SELECT id, name, content, is_public, user_id, created_at 
-                         FROM decks 
-                         WHERE name LIKE %s OR content LIKE %s 
-                         ORDER BY created_at DESC LIMIT 100"""
-                cursor.execute(sql, ('%'+search_query+'%', '%'+search_query+'%'))
-            else:
-                sql = """SELECT id, name, content, is_public, user_id, created_at 
-                         FROM decks 
-                         ORDER BY created_at DESC LIMIT 100"""
-                cursor.execute(sql)
-        else:
-            # 只顯示公開牌組
-            if search_query:
-                sql = """SELECT id, name, content, is_public, user_id, created_at 
-                         FROM decks 
-                         WHERE is_public = 1 AND (name LIKE %s OR content LIKE %s)
-                         ORDER BY created_at DESC LIMIT 100"""
-                cursor.execute(sql, ('%'+search_query+'%', '%'+search_query+'%'))
-            else:
-                sql = """SELECT id, name, content, is_public, user_id, created_at 
-                         FROM decks 
-                         WHERE is_public = 1 
-                         ORDER BY created_at DESC LIMIT 100"""
-                cursor.execute(sql)
-        
-        rows = cursor.fetchall()
-        conn.close()
-        
-        results = []
-        for row in rows:
+        workspace.require(not any(isinstance(arg, str) and '\0' in arg for arg in path))
+        body = None
+        if write:
+            if not request.is_json:
+                raise workspace.Problem(400, 'json_required')
             try:
-                content = json.loads(row['content'])
-                preview_images = [c.get('image_url', '') for c in content[:4] if c.get('image_url')]
-                results.append({
-                    'id': row['id'],
-                    'name': row['name'],
-                    'count': len(content),
-                    'is_public': bool(row['is_public']),
-                    'user_id': row['user_id'],
-                    'preview_images': preview_images,
-                    'created_at': row['created_at']
-                })
-            except:
-                continue
-        
-        return jsonify({'success': True, 'decks': results})
-    except Exception as e:
-        print(f"Get all decks error: {e}")
-        return jsonify({'success': False, 'error': '伺服器內部錯誤，請稍後再試'}), 500
+                body = workspace.decode(request.get_data())
+            except workspace.Problem:
+                raise workspace.Problem(400, 'invalid_json')
+            workspace.require(isinstance(body, dict))
+            if saved_alias:
+                path = (workspace.text(body.pop('item_id', None), 'item_id'),)
+        owner = current_user.id if current_user.is_authenticated else None
+        result = workspace.run(fn, owner, path, validate_deck_for_format, write=write, body=body)
+        if fn is publications.publish:
+            result['share_url'] = f"{request.host_url}card/{result['share_id']}"
+        return jsonify(result)
+    except workspace.Problem as exc:
+        return jsonify(exc.body), exc.status
+    except Exception as exc:
+        if getattr(exc, 'code', None) == 413:
+            return jsonify({'success': False, 'error': 'request_too_large'}), 413
+        # DB exception details can contain private content or even credentials.
+        logging.error('Document %s failed: %s', fn.__name__, type(exc).__name__)
+        return jsonify({'success': False, 'error': 'document_operation_failed'}), 500
 
-@main_bp.route('/api/admin/deck/<deck_id>', methods=['GET'])
-@admin_required
-def get_deck_detail(deck_id):
-    """獲取單個牌組詳情"""
-    try:
-        conn = database.get_db_connection()
-        cursor = conn.cursor()
-        cursor.execute("SELECT * FROM decks WHERE id = %s", (deck_id,))
-        row = cursor.fetchone()
-        conn.close()
-        
-        if not row:
-            return jsonify({'success': False, 'error': '牌組不存在'}), 404
-        
-        content = json.loads(row['content']) if row['content'] else []
-        
-        return jsonify({
-            'success': True,
-            'deck': {
-                'id': row['id'],
-                'name': row['name'],
-                'content': content,
-                'is_public': bool(row['is_public']),
-                'user_id': row['user_id'] if 'user_id' in row.keys() else None,
-                'created_at': row['created_at']
-            }
-        })
-    except Exception as e:
-        print(f"Get deck detail error: {e}")
-        return jsonify({'success': False, 'error': '伺服器內部錯誤，請稍後再試'}), 500
 
-@main_bp.route('/api/admin/deck/<deck_id>', methods=['PUT'])
-@admin_required
-def update_deck(deck_id):
-    """更新牌組（名稱、公開狀態）"""
-    try:
-        data = request.json
-        
-        conn = database.get_db_connection()
-        cursor = conn.cursor()
-        
-        # 檢查牌組是否存在
-        cursor.execute("SELECT id FROM decks WHERE id = %s", (deck_id,))
-        if not cursor.fetchone():
-            conn.close()
-            return jsonify({'success': False, 'error': '牌組不存在'}), 404
-        
-        # 構建更新語句
-        updates = []
-        values = []
-        
-        if 'name' in data:
-            updates.append("name = %s")
-            values.append(data['name'].strip())
-        
-        if 'is_public' in data:
-            updates.append("is_public = %s")
-            values.append(1 if data['is_public'] else 0)
-        
-        if 'content' in data:
-            updates.append("content = %s")
-            values.append(json.dumps(data['content'], ensure_ascii=False))
-        
-        if not updates:
-            conn.close()
-            return jsonify({'success': False, 'error': '沒有要更新的內容'}), 400
-        
-        sql = f"UPDATE decks SET {', '.join(updates)} WHERE id = %s"
-        values.append(deck_id)
-        cursor.execute(sql, values)
-        conn.commit()
-        conn.close()
-        
-        return jsonify({'success': True, 'message': '牌組已更新'})
-    except Exception as e:
-        print(f"Update deck error: {e}")
-        return jsonify({'success': False, 'error': '伺服器內部錯誤，請稍後再試'}), 500
-
-@main_bp.route('/api/admin/deck/<deck_id>', methods=['DELETE'])
-@admin_required
-def delete_deck(deck_id):
-    """刪除牌組"""
-    try:
-        conn = database.get_db_connection()
-        cursor = conn.cursor()
-        
-        # 檢查牌組是否存在
-        cursor.execute("SELECT name FROM decks WHERE id = %s", (deck_id,))
-        row = cursor.fetchone()
-        if not row:
-            conn.close()
-            return jsonify({'success': False, 'error': '牌組不存在'}), 404
-        
-        deck_name = row['name']
-        
-        # 刪除牌組
-        cursor.execute("DELETE FROM decks WHERE id = %s", (deck_id,))
-        conn.commit()
-        conn.close()
-        
-        return jsonify({'success': True, 'message': f'牌組 "{deck_name}" 已刪除'})
-    except Exception as e:
-        print(f"Delete deck error: {e}")
-        return jsonify({'success': False, 'error': '伺服器內部錯誤，請稍後再試'}), 500
-
-# ==========================================
-# [新增] 工作區 API - 需要登入
-# ==========================================
-
-@main_bp.route('/api/workspace', methods=['GET'])
+@main_bp.route('/api/workspace')
 @login_required
 def get_workspace():
-    """獲取用戶的工作區樹狀結構"""
-    try:
-        tree = database.get_user_workspace_tree(current_user.id)
-        return jsonify({'success': True, 'workspace': tree})
-    except Exception as e:
-        print(f"Get workspace error: {e}")
-        return jsonify({'success': False, 'error': '伺服器內部錯誤，請稍後再試'}), 500
+    return _document(workspace.tree)
+
 
 @main_bp.route('/api/workspace/item', methods=['POST'])
 @login_required
 def create_workspace_item():
-    """建立工作區項目（資料夾或牌組）"""
-    try:
-        data = request.json
-        name = data.get('name', '').strip()
-        item_type = data.get('type', 'deck')  # 'folder' 或 'deck'
-        parent_id = data.get('parent_id')  # 可選，放在哪個資料夾下
-        content = data.get('content', [])  # 牌組內容（僅 deck 類型）
-        
-        if not name:
-            return jsonify({'success': False, 'error': '請輸入名稱'}), 400
-        
-        if item_type not in ['folder', 'deck']:
-            return jsonify({'success': False, 'error': '無效的類型'}), 400
-        
-        result = database.create_workspace_item(
-            user_id=current_user.id,
-            name=name,
-            item_type=item_type,
-            parent_id=parent_id,
-            content=content if item_type == 'deck' else None
-        )
-        
-        if result:
-            return jsonify({'success': True, 'item': result})
-        else:
-            return jsonify({'success': False, 'error': '建立失敗'}), 500
-    except Exception as e:
-        print(f"Create workspace item error: {e}")
-        return jsonify({'success': False, 'error': '伺服器內部錯誤，請稍後再試'}), 500
+    return _document(workspace.create, write=True)
 
-@main_bp.route('/api/workspace/item/<item_id>', methods=['GET'])
+
+@main_bp.route('/api/workspace/item/<item_id>')
 @login_required
 def get_workspace_item(item_id):
-    """獲取單個工作區項目"""
-    try:
-        item = database.get_workspace_item(item_id, current_user.id)
-        if item:
-            return jsonify({'success': True, 'item': item})
-        else:
-            return jsonify({'success': False, 'error': '項目不存在'}), 404
-    except Exception as e:
-        print(f"Get workspace item error: {e}")
-        return jsonify({'success': False, 'error': '伺服器內部錯誤，請稍後再試'}), 500
+    return _document(workspace.get_item, item_id)
+
 
 @main_bp.route('/api/workspace/item/<item_id>', methods=['PUT'])
 @login_required
 def update_workspace_item(item_id):
-    """更新工作區項目"""
-    try:
-        data = request.json
-        
-        # 構建更新參數
-        update_kwargs = {}
-        if 'name' in data:
-            update_kwargs['name'] = data['name'].strip()
-        if 'content' in data:
-            update_kwargs['content'] = data['content']
-        if 'parent_id' in data:
-            update_kwargs['parent_id'] = data['parent_id']
-        if 'sort_order' in data:
-            update_kwargs['sort_order'] = data['sort_order']
-        
-        if not update_kwargs:
-            return jsonify({'success': False, 'error': '沒有要更新的內容'}), 400
-        
-        result = database.update_workspace_item(item_id, current_user.id, **update_kwargs)
-        
-        if result:
-            timeline = None
-            if 'content' in update_kwargs and data.get('timeline_action'):
-                timeline = database.create_workspace_timeline(
-                    item_id,
-                    current_user.id,
-                    action=data.get('timeline_action') or '編輯牌組',
-                    source=data.get('timeline_source') or 'editor',
-                    content=update_kwargs['content'],
-                )
-            return jsonify({'success': True, 'message': '更新成功', 'timeline': timeline})
-        else:
-            return jsonify({'success': False, 'error': '更新失敗或項目不存在'}), 404
-    except Exception as e:
-        print(f"Update workspace item error: {e}")
-        return jsonify({'success': False, 'error': '伺服器內部錯誤，請稍後再試'}), 500
+    return _document(workspace.update, item_id, write=True)
 
-@main_bp.route('/api/workspace/item/<item_id>/timeline', methods=['GET'])
-@login_required
-def get_workspace_item_timeline(item_id):
-    try:
-        entries = database.get_workspace_timeline(item_id, current_user.id, limit=50)
-        return jsonify({'success': True, 'timeline': entries})
-    except Exception as e:
-        print(f"Get workspace timeline error: {e}")
-        return jsonify({'success': False, 'error': '伺服器內部錯誤，請稍後再試'}), 500
-
-@main_bp.route('/api/workspace/item/<item_id>/timeline', methods=['POST'])
-@login_required
-def create_workspace_item_timeline(item_id):
-    try:
-        data = request.json or {}
-        timeline = database.create_workspace_timeline(
-            item_id,
-            current_user.id,
-            action=data.get('action') or '編輯牌組',
-            source=data.get('source') or 'editor',
-            content=data.get('content'),
-        )
-        if not timeline:
-            return jsonify({'success': False, 'error': 'timeline create failed'}), 404
-        return jsonify({'success': True, 'timeline': timeline})
-    except Exception as e:
-        print(f"Create workspace timeline error: {e}")
-        return jsonify({'success': False, 'error': '伺服器內部錯誤，請稍後再試'}), 500
-
-@main_bp.route('/api/workspace/item/<item_id>/timeline/<timeline_id>/restore', methods=['POST'])
-@login_required
-def restore_workspace_item_timeline(item_id, timeline_id):
-    try:
-        restored = database.restore_workspace_timeline(item_id, current_user.id, timeline_id)
-        if not restored:
-            return jsonify({'success': False, 'error': 'timeline snapshot not found'}), 404
-        return jsonify({'success': True, **restored})
-    except Exception as e:
-        print(f"Restore workspace timeline error: {e}")
-        return jsonify({'success': False, 'error': '伺服器內部錯誤，請稍後再試'}), 500
-
-@main_bp.route('/api/workspace/item/<item_id>', methods=['DELETE'])
-@login_required
-def delete_workspace_item(item_id):
-    """刪除工作區項目"""
-    try:
-        result = database.delete_workspace_item(item_id, current_user.id)
-        
-        if result:
-            return jsonify({'success': True, 'message': '刪除成功'})
-        else:
-            return jsonify({'success': False, 'error': '刪除失敗或項目不存在'}), 404
-    except Exception as e:
-        print(f"Delete workspace item error: {e}")
-        return jsonify({'success': False, 'error': '伺服器內部錯誤，請稍後再試'}), 500
 
 @main_bp.route('/api/workspace/item/<item_id>/move', methods=['POST'])
 @login_required
 def move_workspace_item(item_id):
-    """移動工作區項目到另一個資料夾"""
-    try:
-        data = request.json
-        new_parent_id = data.get('parent_id')  # None 表示移動到根目錄
-        
-        # 不能把資料夾移動到自己或子資料夾中
-        if new_parent_id:
-            # 檢查目標是否為自己的子項目
-            def is_descendant(parent_id, target_id):
-                if parent_id == target_id:
-                    return True
-                item = database.get_workspace_item(parent_id, current_user.id)
-                if item and item.get('type') == 'folder':
-                    conn = database.get_db_connection()
-                    if not conn:
-                        raise RuntimeError('無法連線至資料庫')
-                    cursor = conn.cursor()
-                    cursor.execute("SELECT id FROM user_workspace WHERE parent_id = %s AND user_id = %s", 
-                                   (parent_id, current_user.id))
-                    children = cursor.fetchall()
-                    conn.close()
-                    for child in children:
-                        if is_descendant(child['id'], target_id):
-                            return True
-                return False
-            
-            if item_id == new_parent_id or is_descendant(item_id, new_parent_id):
-                return jsonify({'success': False, 'error': '無法移動到自己或子資料夾中'}), 400
-        
-        result = database.update_workspace_item(item_id, current_user.id, parent_id=new_parent_id)
-        
-        if result:
-            return jsonify({'success': True, 'message': '移動成功'})
-        else:
-            return jsonify({'success': False, 'error': '移動失敗'}), 500
-    except Exception as e:
-        print(f"Move workspace item error: {e}")
-        return jsonify({'success': False, 'error': '伺服器內部錯誤，請稍後再試'}), 500
+    return _document(workspace.move, item_id, write=True)
+
+
+@main_bp.route('/api/workspace/item/<item_id>/delete-preview')
+@login_required
+def preview_workspace_delete(item_id):
+    return _document(workspace.delete_preview, item_id)
+
+
+@main_bp.route('/api/workspace/item/<item_id>', methods=['DELETE'])
+@login_required
+def delete_workspace_item(item_id):
+    return _document(workspace.delete, item_id, write=True)
+
+
+@main_bp.route('/api/workspace/item/<item_id>/timeline')
+@login_required
+def get_workspace_item_timeline(item_id):
+    return _document(workspace.timeline, item_id)
+
+
+@main_bp.route('/api/workspace/item/<item_id>/timeline/<timeline_id>')
+@login_required
+def get_workspace_snapshot(item_id, timeline_id):
+    return _document(workspace.snapshot_detail, item_id, timeline_id)
+
+
+@main_bp.route('/api/workspace/item/<item_id>/timeline/<timeline_id>/restore', methods=['POST'])
+@login_required
+def restore_workspace_item_timeline(item_id, timeline_id):
+    return _document(workspace.restore, item_id, timeline_id, write=True)
+
 
 @main_bp.route('/api/workspace/item/<item_id>/publish', methods=['POST'])
 @login_required
 def publish_workspace_deck(item_id):
-    """將工作區牌組公開分享（複製到公開牌組列表）"""
-    try:
-        item = database.get_workspace_item(item_id, current_user.id)
-        
-        if not item:
-            return jsonify({'success': False, 'error': '項目不存在'}), 404
-        
-        if item['type'] != 'deck':
-            return jsonify({'success': False, 'error': '只能分享牌組'}), 400
-        
-        # 建立公開分享連結（使用原有的 decks 表）
-        conn = database.get_db_connection()
-        cursor = conn.cursor()
-        
-        content_json = serialize_deck_content(item.get('content', []))
-        # 以 secrets 產生 ID，並在撞鍵時重試
-        last_err = None
-        for _ in range(5):
-            new_id = generate_unique_deck_id(cursor)
-            try:
-                cursor.execute(
-                    "INSERT INTO decks (id, name, content, is_public, user_id) VALUES (%s, %s, %s, 1, %s)",
-                    (new_id, item['name'], content_json, current_user.id)
-                )
-                conn.commit()
-                break
-            except psycopg2.errors.UniqueViolation as ue:
-                last_err = ue
-                conn.rollback()
-                continue
-        else:
-            conn.close()
-            raise last_err if last_err else RuntimeError('無法產生唯一分享 ID')
-        
-        conn.close()
-        
-        share_url = f"{request.host_url}card/{new_id}"
-        
-        return jsonify({
-            'success': True, 
-            'share_id': new_id,
-            'share_url': share_url,
-            'message': '牌組已公開分享'
-        })
-    except Exception as e:
-        print(f"Publish deck error: {e}")
-        return jsonify({'success': False, 'error': '伺服器內部錯誤，請稍後再試'}), 500
+    return _document(publications.publish, item_id, write=True)
+
+
+@main_bp.route('/api/deck/save', methods=['POST'])
+@login_required
+def save_deck():
+    # Compatibility URL, NOT a second write path. Requires a saved document.
+    return _document(publications.publish, write=True, saved_alias=True)
+
+
+@main_bp.route('/api/workspace/item/<item_id>/shares')
+@login_required
+def workspace_shares(item_id):
+    return _document(publications.links, item_id)
+
+
+@main_bp.route('/api/deck/<deck_id>/revoke', methods=['POST'])
+@login_required
+def revoke_deck(deck_id):
+    return _document(publications.revoke, deck_id, write=True)
+
+
+@main_bp.route('/api/deck/<deck_id>/releases')
+@login_required
+def deck_releases(deck_id):
+    return _document(publications.history, deck_id)
+
+
+@main_bp.route('/api/deck/<deck_id>')
+def get_deck(deck_id):
+    return _document(publications.detail, deck_id, request.args.get('redirect_policy', 'original'))
+
+
+@main_bp.route('/api/decks/public')
+def get_public_decks():
+    return _document(publications.listing, request.args.get('q', '').strip())
+
+
+@main_bp.route('/api/admin/decks')
+@admin_required
+def get_all_decks():
+    return _document(publications.listing, request.args.get('q', '').strip(), True,
+                     request.args.get('all', 'false').lower() == 'true')
+
+
+@main_bp.route('/api/admin/deck/<deck_id>')
+@admin_required
+def get_deck_detail(deck_id):
+    return _document(publications.detail, deck_id, 'original', True)
