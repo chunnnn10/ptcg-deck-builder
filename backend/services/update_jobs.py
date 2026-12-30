@@ -185,8 +185,17 @@ class Coordinator:
         self.clock = "strftime('%Y-%m-%d %H:%M:%f','now')" if self.sqlite else "(clock_timestamp() AT TIME ZONE 'UTC')"
 
     @contextmanager
-    def transaction(self):
+    def transaction(self, *, read_only=False):
         # Control-plane transactions are deliberately not business connections.
+        #
+        # Read polling is a special case: a normal psycopg2 connection remains
+        # ``idle in transaction`` between the SELECT and the context-manager
+        # cleanup.  That tiny window is enough for a crawler HTTP callback (or a
+        # lock-sensitive health check) to observe a control-plane transaction as
+        # if it were holding a business transaction open.  Use driver
+        # autocommit for read-only control-plane calls so PostgreSQL ends the
+        # statement transaction before the caller can perform any I/O.  Writes
+        # continue to use the explicit transaction below.
         token = _current.set(None)
         try:
             with _sqlite_lock if self.sqlite else nullcontext():
@@ -199,12 +208,17 @@ class Coordinator:
                 if not conn:
                     raise RuntimeError('Job database unavailable')
                 try:
-                    if self.sqlite:
+                    raw = getattr(conn, 'conn', conn)
+                    if read_only and not self.sqlite:
+                        raw.autocommit = True
+                    elif self.sqlite and not read_only:
                         conn.execute('BEGIN IMMEDIATE')
                     yield conn
-                    conn.commit()
+                    if not read_only:
+                        conn.commit()
                 except BaseException:
-                    conn.rollback()
+                    if not read_only:
+                        conn.rollback()
                     raise
                 finally:
                     if not shared:
@@ -258,16 +272,16 @@ class Coordinator:
             self._recover(conn)
 
     def get(self, run_id):
-        with self.transaction() as conn:
+        with self.transaction(read_only=True) as conn:
             return _db.one(conn, 'SELECT * FROM update_job_runs WHERE run_id=%s', run_id)
 
     def slot(self, pipeline, scope, slot_key):
-        with self.transaction() as conn:
+        with self.transaction(read_only=True) as conn:
             return _db.one(conn, 'SELECT * FROM update_job_runs WHERE pipeline=%s AND scope=%s AND slot_key=%s',
                            pipeline, scope, slot_key)
 
     def active(self, scope):
-        with self.transaction() as conn:
+        with self.transaction(read_only=True) as conn:
             return self._holder(conn, scope)
 
     def _holder(self, conn, scope, now=None):
@@ -421,7 +435,7 @@ def coordinator():
 def progress(local, *pipelines):
     """Overlay canonical state on legacy status responses, including on other workers."""
     placeholders = ','.join('%s' for _ in pipelines)
-    with coordinator().transaction() as conn:
+    with coordinator().transaction(read_only=True) as conn:
         row = _db.one(conn, f"""SELECT run_id,pipeline,status,summary_json,cancel_requested_at
                 FROM update_job_runs WHERE pipeline IN ({placeholders})
                 ORDER BY updated_at DESC,created_at DESC LIMIT 1""", *pipelines)

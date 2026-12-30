@@ -522,15 +522,18 @@ def card_row_to_payload(row, count=1, include_logic=False, logic_loader=None):
 
     cards = []
     base = dict(row)
-    try:
-        base["skills"] = _safe_json(base.get("skills_json")) or []
-    except Exception:
-        base["skills"] = []
+    raw_skills = _safe_json(base.get("skills_json"))
+    if isinstance(raw_skills, dict):
+        raw_skills = raw_skills.get("skills") or raw_skills.get("attacks") or []
+    base["skills"] = raw_skills if isinstance(raw_skills, list) else []
     if base.get("image_file"):
         base["image_url"] = f"/images/{base['image_file']}"
     if include_logic and logic_loader:
         base["logic"] = logic_loader(base.get("card_id"))
-    for _ in range(int(count or 1)):
+    qty = int(count) if count is not None else 1
+    if qty <= 0:
+        return []
+    for _ in range(qty):
         card = dict(base)
         card["uniqueId"] = f"{int(time.time() * 1000)}{random.randint(100000, 999999)}"
         cards.append(card)

@@ -1,12 +1,14 @@
 """
 牌組更新模組 — 支援每日自動更新 + 完整列表更新 + 增量詳情補齊
 資料來源：ptcgtw.shop 列表頁（/DJ 日本、/DE 國際板，SSR HTML）
-列表頁：輕量 UPSERT 列表欄位（deck_code 去重），全量 2,060+38 頁約 20-30 分鐘
-詳情 API：增量——僅當卡片資料缺失（card_list 空）或超過 N 天未更新才抓取，
-          避免對來源站逐筆打 4 萬次請求
-牌組卡片以 variant_id + count 格式直接存於 imported_decks.card_list 欄位，
-載入時透過 id_mapping 解析為本地卡片。
-每次執行結果寫入 auto_update_runs 表（admin 可檢視）。
+Wave 4.3 (P0-09, P1-12, Audit B P1-16):
+- 原文、解析結果、已發佈版本分離：取鎖前驗證 variant 型別、嚴格正張數、覆蓋率。
+- 壞/殘缺詳情隔離入 shop_detail_queue，絕不覆蓋既有好版 deck_cards / card_list /
+  deck_search_index，亦不刷新 updated_at / detail_updated_at。
+- 依 detail_generation（抓取序號）作條件寫入，防止遲到的舊 HTTP 回應覆蓋新結果。
+- 區分列表更新時間 list_updated_at 與詳情更新時間 detail_updated_at；
+  列表 UPSERT 準確區分新增與更新；超過 DETAIL_FETCH_CAP 的待辦持久化至 shop_detail_queue。
+- 探頁失敗保留上次已核實邊界並標記 probe_status='unknown'，絕不用假常數。
 """
 import json
 import os
@@ -24,7 +26,10 @@ import database
 from services.card_identity import _db
 from services.crawler import ledger
 from services.deck_importer.card_resolver import resolve_variant, normalized_id, prefetch_variants
-from services.deck_importer.search_index import write_search_index_rows
+from services.deck_importer.search_index import (
+    strict_positive_count,
+    write_search_index_rows,
+)
 from services import update_http, update_jobs as jobs
 
 # ── 常數 ──
@@ -34,6 +39,7 @@ DECK_SOURCES = [
     {"path": "DJ", "source": "jp"},
     {"path": "DE", "source": "en"},
 ]
+SOURCE_BY_PATH = {item["path"].upper(): item["source"] for item in DECK_SOURCES}
 DETAIL_API_URL = "https://ptcgtw.shop/index_function/api/23_01_load_deck_ptcgtw_api.php"
 
 # 每日更新預設掃描頁數（每來源）
@@ -53,6 +59,19 @@ REQUEST_TIMEOUT = 20
 DETAIL_REFRESH_DAYS = getattr(config, 'JP_DECK_DETAIL_REFRESH_DAYS', 30)
 DETAIL_FETCH_CAP = getattr(config, 'JP_DECK_DETAIL_FETCH_CAP', 500)
 
+
+def _source_for_path(source_path: str) -> str:
+    return SOURCE_BY_PATH.get(str(source_path or '').strip().upper(), str(source_path or 'jp').strip().lower())
+
+
+def _is_pg_009(conn) -> bool:
+    return (
+        isinstance(getattr(conn, 'server_version', None), int)
+        and _db.has_table(conn, 'shop_detail_queue')
+        and 'detail_generation' in _db.columns(conn, 'imported_decks')
+    )
+
+
 def _fetch_with_retry(method, url, payload=None):
     try:
         response = update_http.request(url, method=method, headers=HEADERS, timeout=REQUEST_TIMEOUT,
@@ -71,12 +90,15 @@ class UpdateState:
         self.pages_done = 0
         self.decks_found = 0
         self.decks_new = 0
+        self.decks_updated = 0
         self.decks_skipped = 0
         self.decks_failed = 0
         self.cards_total = 0
         self.total_details = 0
         self.details_done = 0
         self.details_failed = 0
+        self.details_quarantined = 0
+        self.details_pending = 0
         self.message = "就緒"
         self.start_time = None
         self.failed_pages = []
@@ -91,12 +113,15 @@ class UpdateState:
             self.pages_done = 0
             self.decks_found = 0
             self.decks_new = 0
+            self.decks_updated = 0
             self.decks_skipped = 0
             self.decks_failed = 0
             self.cards_total = 0
             self.total_details = total_details
             self.details_done = 0
             self.details_failed = 0
+            self.details_quarantined = 0
+            self.details_pending = 0
             self.message = "啟動中..."
             self.start_time = time.time()
             self.failed_pages = []
@@ -134,7 +159,13 @@ class UpdateState:
             if self.start_time:
                 sec = int(time.time() - self.start_time)
                 elapsed = f"{sec // 60}分{sec % 60}秒"
-            progress = round(self.pages_done / self.total_pages * 100, 1) if self.total_pages > 0 else 0
+            details_processed = self.details_done + self.details_failed + self.details_quarantined
+            total_units = self.total_pages + self.total_details
+            done_units = self.pages_done + details_processed
+            if total_units > 0:
+                progress = min(100.0, round(done_units / total_units * 100, 1))
+            else:
+                progress = 100.0 if not self.running else 0.0
             return {
                 "running": self.running,
                 "mode": self.mode,
@@ -142,12 +173,15 @@ class UpdateState:
                 "pages_done": self.pages_done,
                 "decks_found": self.decks_found,
                 "decks_new": self.decks_new,
+                "decks_updated": self.decks_updated,
                 "decks_skipped": self.decks_skipped,
                 "decks_failed": self.decks_failed,
                 "cards_total": self.cards_total,
                 "total_details": self.total_details,
                 "details_done": self.details_done,
                 "details_failed": self.details_failed,
+                "details_quarantined": self.details_quarantined,
+                "details_pending": self.details_pending,
                 "failed_pages": list(self.failed_pages),
                 "failed_ids": list(self.failed_ids),
                 "message": self.message,
@@ -172,10 +206,7 @@ def _has_populated_card_list(value):
 
 # ── 列表頁解析 ──
 def parse_deck_articles(html_content):
-    """解析 ptcgtw.shop 列表頁（/DJ、/DE 共用結構）。
-    回傳列表 dict：code / date / title / source_url / deck_name / event_name /
-    report_text / images / tags
-    """
+    """解析 ptcgtw.shop 列表頁（/DJ、/DE 共用結構）。"""
     decks = []
     soup = BeautifulSoup(html_content, 'html.parser')
 
@@ -253,102 +284,278 @@ def _count_decks_on_page(source_path, page_num):
     return len(parse_deck_articles(resp.text))
 
 
-def detect_total_pages(source_path):
-    """用真實列表頁探測最後一頁，唔好信分頁器上寫死嘅 1980。
+def _record_source_bounds(source_path, *, pages=None, per_page=None, last_page_count=None, total=None, error=None):
+    conn = None
+    try:
+        conn = database.get_db_connection()
+        if not conn or not _db.has_table(conn, 'shop_source_bounds'):
+            return
+        cur = conn.cursor()
+        if error is None:
+            cur.execute(
+                """
+                INSERT INTO shop_source_bounds
+                    (source_path, known_pages, per_page, last_page_count, known_total,
+                     probe_status, last_verified_at, last_checked_at, last_error)
+                VALUES (%s, %s, %s, %s, %s, 'verified', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP, NULL)
+                ON CONFLICT (source_path) DO UPDATE SET
+                    known_pages = COALESCE(EXCLUDED.known_pages, shop_source_bounds.known_pages),
+                    per_page = COALESCE(EXCLUDED.per_page, shop_source_bounds.per_page),
+                    last_page_count = COALESCE(EXCLUDED.last_page_count, shop_source_bounds.last_page_count),
+                    known_total = COALESCE(EXCLUDED.known_total, shop_source_bounds.known_total),
+                    probe_status = 'verified',
+                    last_verified_at = CURRENT_TIMESTAMP,
+                    last_checked_at = CURRENT_TIMESTAMP,
+                    last_error = NULL
+                """,
+                (source_path, pages, per_page, last_page_count, total),
+            )
+        else:
+            cur.execute(
+                """
+                INSERT INTO shop_source_bounds
+                    (source_path, probe_status, last_checked_at, last_error)
+                VALUES (%s, 'unknown', CURRENT_TIMESTAMP, %s)
+                ON CONFLICT (source_path) DO UPDATE SET
+                    probe_status = 'unknown',
+                    last_checked_at = CURRENT_TIMESTAMP,
+                    last_error = EXCLUDED.last_error
+                """,
+                (source_path, str(error)[:500]),
+            )
+        conn.commit()
+    except Exception:
+        if conn:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+    finally:
+        if conn:
+            conn.close()
 
-    1. 先讀第 1 頁 HTML 入面出現過嘅最大 page=
-    2. 打開嗰頁：有牌就繼續 +1 直到空頁
-    3. 冇牌就往回減直到有牌
-    """
-    resp = _fetch_with_retry('GET', f"{BASE_URL}/{source_path}?path={source_path}&page=1")
-    if not resp or not parse_deck_articles(resp.text):
-        raise RuntimeError(f'Could not verify first page: {source_path}')
-    hinted = max([int(m) for m in re.findall(r'page=(\d+)', resp.text)] or [1])
-    hinted = max(1, hinted)
-    count = _count_decks_on_page(source_path, hinted)
-    if count is None:
-        raise RuntimeError('Page probe failed')
-    if count > 0:
-        last = hinted
-        page = hinted + 1
-        while page <= hinted + 400:
+
+def get_source_bounds(source_path):
+    """讀取上次核實的來源邊界與目前探測狀態（verified / unknown）。"""
+    conn = None
+    try:
+        conn = database.get_db_connection()
+        if not conn or not _db.has_table(conn, 'shop_source_bounds'):
+            return None
+        row = _db.one(conn, "SELECT * FROM shop_source_bounds WHERE source_path = %s", source_path)
+        return dict(row) if row else None
+    except Exception:
+        return None
+    finally:
+        if conn:
+            conn.close()
+
+
+def detect_total_pages(source_path):
+    """用真實列表頁探測最後一頁，失敗時保留上次已知邊界並標記 unknown，絕不回假常數。"""
+    try:
+        resp = _fetch_with_retry('GET', f"{BASE_URL}/{source_path}?path={source_path}&page=1")
+        if not resp or not parse_deck_articles(resp.text):
+            raise RuntimeError(f'Could not verify first page: {source_path}')
+        hinted = max([int(m) for m in re.findall(r'page=(\d+)', resp.text)] or [1])
+        hinted = max(1, hinted)
+        count = _count_decks_on_page(source_path, hinted)
+        if count is None:
+            raise RuntimeError('Page probe failed')
+        if count > 0:
+            last = hinted
+            page = hinted + 1
+            while page <= hinted + 400:
+                nxt = _count_decks_on_page(source_path, page)
+                if nxt is None:
+                    raise RuntimeError('Page probe failed')
+                if not nxt:
+                    _record_source_bounds(source_path, pages=last)
+                    return last
+                last = page
+                page += 1
+            raise RuntimeError('Page probe limit reached')
+
+        page = hinted - 1
+        while page >= 1:
             nxt = _count_decks_on_page(source_path, page)
             if nxt is None:
                 raise RuntimeError('Page probe failed')
-            if not nxt:
-                return last
-            last = page
-            page += 1
-        raise RuntimeError('Page probe limit reached')
-
-    page = hinted - 1
-    while page >= 1:
-        nxt = _count_decks_on_page(source_path, page)
-        if nxt is None:
-            raise RuntimeError('Page probe failed')
-        if nxt:
-            return page
-        page -= 1
-        if hinted - page > 400:
-            break
-    raise RuntimeError('Unverified empty source')
+            if nxt:
+                _record_source_bounds(source_path, pages=page)
+                return page
+            page -= 1
+            if hinted - page > 400:
+                break
+        raise RuntimeError('Unverified empty source')
+    except Exception as exc:
+        _record_source_bounds(source_path, error=str(exc))
+        raise
 
 
 def count_source_decks(source_path):
-    """準確來源總數 = (最後頁-1)*第1頁數量 + 最後頁數量。"""
+    """準確來源總數 = (最後頁-1)*第1頁數量 + 最後頁數量；探頁失敗拋錯並保留上次邊界為 unknown。"""
     total_pages = detect_total_pages(source_path)
-    first = _count_decks_on_page(source_path, 1) or 0
-    last = _count_decks_on_page(source_path, total_pages) or 0 if total_pages else 0
-    if total_pages <= 1:
-        exact = last or first
-    else:
-        exact = first * (total_pages - 1) + last
+    first = _count_decks_on_page(source_path, 1)
+    last = _count_decks_on_page(source_path, total_pages)
+    if first is None or last is None or first <= 0 or last <= 0:
+        _record_source_bounds(source_path, error='Count probe failed')
+        raise RuntimeError(f'Could not verify page counts: {source_path}')
+    exact = last if total_pages <= 1 else first * (total_pages - 1) + last
+    _record_source_bounds(
+        source_path,
+        pages=total_pages,
+        per_page=first,
+        last_page_count=last,
+        total=exact,
+    )
     return {
         "pages": total_pages,
         "per_page": first,
         "last_page_count": last,
         "total": exact,
+        "probe_status": "verified",
     }
 
 
-# ── 列表頁 UPSERT（輕量） ──
+# ── 列表頁 UPSERT（輕量，絕不覆寫詳情時間） ──
 def upsert_deck_from_list(cursor, deck_info, source):
-    """列表欄位 UPSERT，回傳 deck_id；例外由呼叫端處理。"""
-    cursor.execute("""
-        INSERT INTO imported_decks
-            (deck_code, name, deck_date, title, image_url, tags, source,
-             source_url, deck_name, event_name, report_text, images_json)
-        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
-        ON CONFLICT (deck_code) DO UPDATE SET
-            name = EXCLUDED.name,
-            deck_date = EXCLUDED.deck_date,
-            title = EXCLUDED.title,
-            image_url = EXCLUDED.image_url,
-            tags = EXCLUDED.tags,
-            source = EXCLUDED.source,
-            source_url = EXCLUDED.source_url,
-            deck_name = EXCLUDED.deck_name,
-            event_name = EXCLUDED.event_name,
-            report_text = EXCLUDED.report_text,
-            images_json = EXCLUDED.images_json
-        RETURNING id, (xmax=0) AS inserted
-    """, (
-        deck_info["code"], deck_info["title"], deck_info["date"],
-        deck_info["title"], deck_info["image_url"],
-        json.dumps(deck_info["tags"], ensure_ascii=False),
-        source,
-        deck_info["source_url"], deck_info["deck_name"],
-        deck_info["event_name"], deck_info["report_text"],
-        json.dumps(deck_info["images"], ensure_ascii=False),
-    ))
-    row = cursor.fetchone()
-    return row
+    """列表欄位 UPSERT，回傳 {id, inserted}；區分 list_updated_at 與詳情 updated_at。"""
+    normalized_source = _source_for_path(source)
+    has_list_ts = (
+        hasattr(cursor, 'connection')
+        and isinstance(getattr(cursor.connection, 'server_version', None), int)
+        and 'list_updated_at' in _db.columns(cursor.connection, 'imported_decks')
+    )
+    params = (
+        deck_info["code"],
+        deck_info.get("title") or deck_info["code"],
+        deck_info.get("date") or "",
+        deck_info.get("title") or deck_info["code"],
+        deck_info.get("image_url") or deck_info.get("image") or "",
+        json.dumps(deck_info.get("tags") or [], ensure_ascii=False),
+        normalized_source,
+        deck_info.get("source_url") or "",
+        deck_info.get("deck_name") or "",
+        deck_info.get("event_name") or "",
+        deck_info.get("report_text") or "",
+        json.dumps(deck_info.get("images") or [], ensure_ascii=False),
+    )
+    if has_list_ts:
+        cursor.execute("""
+            INSERT INTO imported_decks
+                (deck_code, name, deck_date, title, image_url, tags, source,
+                 source_url, deck_name, event_name, report_text, images_json, list_updated_at)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, (now() AT TIME ZONE 'UTC'))
+            ON CONFLICT (deck_code) DO UPDATE SET
+                name = COALESCE(NULLIF(EXCLUDED.name, ''), imported_decks.name),
+                deck_date = COALESCE(NULLIF(EXCLUDED.deck_date, ''), imported_decks.deck_date),
+                title = COALESCE(NULLIF(EXCLUDED.title, ''), imported_decks.title),
+                image_url = COALESCE(NULLIF(EXCLUDED.image_url, ''), imported_decks.image_url),
+                tags = EXCLUDED.tags,
+                source = COALESCE(NULLIF(imported_decks.source, ''), EXCLUDED.source),
+                source_url = COALESCE(NULLIF(EXCLUDED.source_url, ''), imported_decks.source_url),
+                deck_name = COALESCE(NULLIF(EXCLUDED.deck_name, ''), imported_decks.deck_name),
+                event_name = COALESCE(NULLIF(EXCLUDED.event_name, ''), imported_decks.event_name),
+                report_text = COALESCE(NULLIF(EXCLUDED.report_text, ''), imported_decks.report_text),
+                images_json = EXCLUDED.images_json,
+                list_updated_at = (now() AT TIME ZONE 'UTC')
+            RETURNING id, (xmax=0) AS inserted
+        """, params)
+    else:
+        cursor.execute("""
+            INSERT INTO imported_decks
+                (deck_code, name, deck_date, title, image_url, tags, source,
+                 source_url, deck_name, event_name, report_text, images_json)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+            ON CONFLICT (deck_code) DO UPDATE SET
+                name = COALESCE(NULLIF(EXCLUDED.name, ''), imported_decks.name),
+                deck_date = COALESCE(NULLIF(EXCLUDED.deck_date, ''), imported_decks.deck_date),
+                title = COALESCE(NULLIF(EXCLUDED.title, ''), imported_decks.title),
+                image_url = COALESCE(NULLIF(EXCLUDED.image_url, ''), imported_decks.image_url),
+                tags = EXCLUDED.tags,
+                source = COALESCE(NULLIF(imported_decks.source, ''), EXCLUDED.source),
+                source_url = COALESCE(NULLIF(EXCLUDED.source_url, ''), imported_decks.source_url),
+                deck_name = COALESCE(NULLIF(EXCLUDED.deck_name, ''), imported_decks.deck_name),
+                event_name = COALESCE(NULLIF(EXCLUDED.event_name, ''), imported_decks.event_name),
+                report_text = COALESCE(NULLIF(EXCLUDED.report_text, ''), imported_decks.report_text),
+                images_json = EXCLUDED.images_json
+            RETURNING id, (xmax=0) AS inserted
+        """, params)
+    return cursor.fetchone()
+
+
+def _enqueue_detail_codes(cursor, codes, source='jp'):
+    if not codes or not _db.has_table(cursor.connection, 'shop_detail_queue'):
+        return
+    normalized_source = _source_for_path(source)
+    for code in sorted(set(codes)):
+        cursor.execute(
+            """
+            INSERT INTO shop_detail_queue (deck_code, source, state, enqueued_at, updated_at)
+            VALUES (%s, %s, 'pending', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
+            ON CONFLICT (deck_code) DO UPDATE SET
+                state = CASE WHEN shop_detail_queue.state = 'quarantined' THEN 'quarantined' ELSE 'pending' END,
+                updated_at = CURRENT_TIMESTAMP
+            """,
+            (code, normalized_source),
+        )
+
+
+def _quarantine_detail(deck_code, raw_payload, reason, *, state_name='quarantined'):
+    """Isolate broken/incomplete detail payload without touching published card_list/deck_cards/index."""
+    conn = None
+    try:
+        conn = database.get_db_connection()
+        if not conn or not _is_pg_009(conn):
+            return
+        cur = conn.cursor()
+        raw_text = json.dumps(raw_payload, ensure_ascii=False, default=str) if raw_payload is not None else None
+        err = str(reason or 'Invalid deck detail')[:1000]
+        cur.execute(
+            """
+            INSERT INTO shop_detail_queue
+                (deck_code, state, attempts, last_error, raw_payload, updated_at, retry_at)
+            VALUES (%s, %s, 1, %s, %s, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP + interval '1 hour')
+            ON CONFLICT (deck_code) DO UPDATE SET
+                state = EXCLUDED.state,
+                attempts = shop_detail_queue.attempts + 1,
+                last_error = EXCLUDED.last_error,
+                raw_payload = COALESCE(EXCLUDED.raw_payload, shop_detail_queue.raw_payload),
+                updated_at = CURRENT_TIMESTAMP,
+                retry_at = CURRENT_TIMESTAMP + interval '1 hour'
+            """,
+            (deck_code, state_name, err, raw_text),
+        )
+        # Record raw staging & error on parent row ONLY — never touch card_list, deck_cards,
+        # deck_search_index, updated_at, or detail_updated_at!
+        cur.execute(
+            """
+            UPDATE imported_decks
+            SET raw_detail_json = COALESCE(%s, raw_detail_json),
+                detail_status = %s,
+                detail_error = %s
+            WHERE deck_code = %s
+            """,
+            (raw_text, state_name, err, deck_code),
+        )
+        conn.commit()
+    except Exception:
+        if conn:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+    finally:
+        if conn:
+            conn.close()
 
 
 def crawl_list_page(source_path, page_num, code_collector=None, *, state=None):
     state = state or update_state
     label = f'{source_path}#{page_num}'
     url = f'{BASE_URL}/{source_path}?path={source_path}&page={page_num}'
+    normalized_source = _source_for_path(source_path)
     decks = {}
     accepted, failed = {}, {}
     try:
@@ -368,8 +575,8 @@ def crawl_list_page(source_path, page_num, code_collector=None, *, state=None):
                         if previous.get(code) == ledger.digest(decks[code]):
                             inserted = False
                         else:
-                            row = upsert_deck_from_list(cur, decks[code], source_path.lower())
-                            inserted = row['inserted']
+                            row = upsert_deck_from_list(cur, decks[code], normalized_source)
+                            inserted = bool(row['inserted'])
                         ledger.confirmed(cur, 'shop', label, code, decks[code])
                     accepted[code] = inserted
                 except Exception as exc:
@@ -389,14 +596,25 @@ def crawl_list_page(source_path, page_num, code_collector=None, *, state=None):
     if failed or not decks:
         state.add_failed_page(label, failed)
     if code_collector is not None:
-        code_collector.extend(accepted)
-    inserted = sum(accepted.values())
+        seen = set(code_collector)
+        for code in accepted:
+            if code not in seen:
+                code_collector.append(code)
+                seen.add(code)
+    inserted = sum(1 for v in accepted.values() if v)
+    updated_existing = len(accepted) - inserted
     errors = len(failed) or int(not decks)
-    state.increment(pages_done=1, decks_found=len(accepted), decks_new=inserted, decks_failed=errors)
+    state.increment(
+        pages_done=1,
+        decks_found=len(accepted),
+        decks_new=inserted,
+        decks_updated=updated_existing,
+        decks_failed=errors,
+    )
     return len(decks), inserted, errors
 
 
-# ── 詳情 API（增量） ──
+# ── 詳情 API（驗證、隔離與條件寫入） ──
 def fetch_deck_from_api(deck_code):
     """從 ptcgtw 詳情 API 取得牌組卡片列表。"""
     resp = _fetch_with_retry('POST', DETAIL_API_URL, payload={'code': deck_code})
@@ -411,75 +629,158 @@ def fetch_deck_from_api(deck_code):
     return None
 
 
+def validate_raw_deck_detail(deck_cards_api):
+    """取鎖前嚴格驗證詳情回應：非空 list、合法數值 variant_id、正整數張數、合併重複項。"""
+    if not isinstance(deck_cards_api, list) or not deck_cards_api:
+        raise ValueError('Empty or non-list deck detail')
+    aggregated = {}
+    for idx, card in enumerate(deck_cards_api):
+        if not isinstance(card, dict):
+            raise ValueError(f'Malformed card entry at index {idx}')
+        raw_vid = card.get('variant_id')
+        vid = normalized_id(raw_vid)
+        if vid is None:
+            raise ValueError(f'Invalid variant_id: {raw_vid!r}')
+        raw_qty = None
+        for key in ('張數', '張数', 'c', 'count'):
+            if key in card and card[key] is not None:
+                raw_qty = card[key]
+                break
+        if raw_qty is None:
+            raise ValueError(f'Missing quantity for variant {vid}')
+        qty = strict_positive_count(raw_qty)
+        if qty > 60:
+            raise ValueError(f'Excessive quantity {qty} for variant {vid}')
+        aggregated[vid] = aggregated.get(vid, 0) + qty
+    total_qty = sum(aggregated.values())
+    if total_qty <= 0 or total_qty > 120:
+        raise ValueError(f'Invalid total deck quantity: {total_qty}')
+    return [{'variant_id': vid, '張數': qty} for vid, qty in sorted(aggregated.items())], total_qty
+
+
 def deck_needs_detail_refresh(cursor, deck_id):
-    """增量策略：卡片資料缺失（card_list 空）或超過 DETAIL_REFRESH_DAYS
-    天未更新 → 需要重抓詳情。"""
-    cursor.execute(
-        "SELECT card_list, updated_at FROM imported_decks WHERE id = %s",
-        (deck_id,),
+    """增量策略：卡片資料缺失（card_list 空）或超過 DETAIL_REFRESH_DAYS 天未更新詳情。"""
+    has_detail_ts = (
+        hasattr(cursor, 'connection')
+        and isinstance(getattr(cursor.connection, 'server_version', None), int)
+        and 'detail_updated_at' in _db.columns(cursor.connection, 'imported_decks')
     )
+    if has_detail_ts:
+        cursor.execute(
+            "SELECT card_list, COALESCE(detail_updated_at, updated_at) AS detail_ts FROM imported_decks WHERE id = %s",
+            (deck_id,),
+        )
+    else:
+        cursor.execute(
+            "SELECT card_list, updated_at AS detail_ts FROM imported_decks WHERE id = %s",
+            (deck_id,),
+        )
     row = cursor.fetchone()
     if not row:
         return True
     if not _has_populated_card_list(row.get('card_list')):
         return True
-    updated_at = row.get('updated_at')
-    if updated_at is None:
+    detail_ts = row.get('detail_ts')
+    if detail_ts is None:
         return True
     cursor.execute("SELECT CURRENT_TIMESTAMP - %s > %s * interval '1 day' AS stale",
-                   (updated_at, int(DETAIL_REFRESH_DAYS)))
+                   (detail_ts, int(DETAIL_REFRESH_DAYS)))
     return bool(cursor.fetchone()['stale'])
 
 
-def process_deck_detail(deck_code, *, state=None):
-    """抓取一份牌組詳情並寫入 deck_cards / card_list / search index。
-    回傳 'new' / 'failed'。
-    並行 worker 對 id_mapping 做 INSERT..ON CONFLICT 時可能死鎖（40P01），
-    以一致鎖序（variant 排序）降低發生率，殘留情況重試整個交易。"""
+def process_deck_detail(deck_code, *, state=None, fetch_seq=None):
+    """抓取一份牌組詳情、取鎖前驗證，並以 detail_generation 條件原子寫入。
+    回傳 'new' | 'stale' | 'quarantined' | 'failed'。
+    """
     state = state or update_state
+    capture_seq = int(fetch_seq) if fetch_seq is not None else time.time_ns()
     deck_cards_api = fetch_deck_from_api(deck_code)
     if not deck_cards_api:
+        _quarantine_detail(deck_code, deck_cards_api, 'Empty or unavailable API response', state_name='failed')
         state.increment(details_failed=1)
         state.update(message=f"詳情失敗：{deck_code}")
         return 'failed'
 
-    prefetched = prefetch_variants(c.get('variant_id') for c in deck_cards_api)
+    try:
+        validated_cards, _ = validate_raw_deck_detail(deck_cards_api)
+    except ValueError as exc:
+        _quarantine_detail(deck_code, deck_cards_api, str(exc), state_name='quarantined')
+        state.increment(details_quarantined=1)
+        state.update(message=f"詳情已隔離：{deck_code} ({exc})")
+        return 'quarantined'
+
+    prefetched = prefetch_variants(c['variant_id'] for c in validated_cards)
     for attempt in range(1, 4):
         conn = database.get_db_connection()
         if not conn:
             state.increment(details_failed=1)
             return 'failed'
+        pg009 = _is_pg_009(conn)
         try:
             cursor = conn.cursor()
-            # 確保列表列存在（若詳情先於列表處理）
             cursor.execute(
                 "INSERT INTO imported_decks (deck_code) VALUES (%s) ON CONFLICT (deck_code) DO NOTHING",
                 (deck_code,),
             )
-            # Serialize refreshes of one deck before deleting and re-adding its counts.
-            cursor.execute("SELECT id FROM imported_decks WHERE deck_code = %s FOR UPDATE", (deck_code,))
+            if pg009:
+                cursor.execute(
+                    "SELECT id, detail_generation FROM imported_decks WHERE deck_code = %s FOR UPDATE",
+                    (deck_code,),
+                )
+            else:
+                cursor.execute("SELECT id FROM imported_decks WHERE deck_code = %s FOR UPDATE", (deck_code,))
             row = cursor.fetchone()
             if not row:
+                conn.rollback()
                 state.increment(details_failed=1)
                 return 'failed'
             deck_id = row['id']
 
+            if pg009 and int(row.get('detail_generation') or 0) > capture_seq:
+                conn.rollback()
+                return 'stale'
+
+            # Resolve & validate full coverage BEFORE deleting existing good deck_cards / search_index.
+            resolved_items = []
+            names = {}
+            unmatched = 0
+            for item in validated_cards:
+                vid = item['variant_id']
+                qty = item['張數']
+                resolved = resolve_variant(cursor, vid, prefetched=prefetched, write_mapping=True)
+                local_id = resolved.get('local_card_id') if isinstance(resolved, dict) else None
+                if not local_id:
+                    unmatched += 1
+                    continue
+                card_name = ((resolved.get('card_row') or {}).get('name')) if isinstance(resolved, dict) else None
+                if card_name:
+                    names[vid] = card_name
+                resolved_items.append((vid, local_id, qty))
+
+            if unmatched or not resolved_items:
+                conn.rollback()
+                conn.close()
+                conn = None
+                _quarantine_detail(
+                    deck_code,
+                    deck_cards_api,
+                    f'Unmatched variants ({unmatched}) or empty resolved set',
+                    state_name='quarantined',
+                )
+                state.increment(details_quarantined=1)
+                return 'quarantined'
+
             cursor.execute("DELETE FROM deck_cards WHERE deck_id = %s", (deck_id,))
             cursor.execute("DELETE FROM deck_search_index WHERE deck_id = %s", (deck_id,))
 
-            names = {}
-            card_list, matched, unmatched = resolve_and_write_deck_cards(
-                cursor, deck_id, deck_cards_api, resolved_names=names, prefetched=prefetched
-            )
-
-            if unmatched or not matched:
-                raise ValueError('Unresolved or invalid deck details')
-            # A Hub-only hit need not exist in id_mapping. Prefer the actual resolved row.
-            # 同名異圖要累加張數（UNIQUE(deck_id, card_name) + DO NOTHING 會吃掉第 2 個異圖）
+            card_list = []
             index_rows = []
-            for item in card_list:
-                vid = item.get('id')
-                qty = item.get('c', 1)
+            for vid, local_id, qty in resolved_items:
+                card_list.append({"id": vid, "c": qty})
+                cursor.execute(
+                    "INSERT INTO deck_cards (deck_id, local_card_id, quantity) VALUES (%s, %s, %s)",
+                    (deck_id, local_id, qty),
+                )
                 if vid in names:
                     index_rows.append((deck_id, names[vid], qty))
                     continue
@@ -496,17 +797,35 @@ def process_deck_detail(deck_code, *, state=None):
             write_search_index_rows(cursor, index_rows)
 
             card_list_json = json.dumps(card_list, ensure_ascii=False)
-            cursor.execute(
-                "UPDATE imported_decks SET card_list = %s, updated_at = (now() AT TIME ZONE 'UTC') WHERE id = %s",
-                (card_list_json, deck_id),
-            )
+            if pg009:
+                raw_json = json.dumps(deck_cards_api, ensure_ascii=False, default=str)
+                cursor.execute(
+                    """
+                    UPDATE imported_decks
+                    SET card_list = %s,
+                        raw_detail_json = %s,
+                        detail_status = 'published',
+                        detail_error = NULL,
+                        detail_generation = %s,
+                        detail_updated_at = (now() AT TIME ZONE 'UTC'),
+                        updated_at = (now() AT TIME ZONE 'UTC')
+                    WHERE id = %s
+                    """,
+                    (card_list_json, raw_json, capture_seq, deck_id),
+                )
+                cursor.execute("DELETE FROM shop_detail_queue WHERE deck_code = %s", (deck_code,))
+            else:
+                cursor.execute(
+                    "UPDATE imported_decks SET card_list = %s, updated_at = (now() AT TIME ZONE 'UTC') WHERE id = %s",
+                    (card_list_json, deck_id),
+                )
             conn.commit()
             state.increment(details_done=1, cards_total=len(card_list))
             return 'new'
         except Exception as e:
-            conn.rollback()
-            # 死鎖（40P01）：短暫等待後重試整個交易
-            if getattr(e, 'pgcode', None) in ('40P01','40001') and attempt < 3:
+            if conn:
+                conn.rollback()
+            if getattr(e, 'pgcode', None) in ('40P01', '40001') and attempt < 3:
                 print(f"[DeckUpdater] deadlock for {deck_code}, retry {attempt}", flush=True)
                 time.sleep(attempt * 1.5)
                 continue
@@ -514,30 +833,22 @@ def process_deck_detail(deck_code, *, state=None):
             print(f"[DeckUpdater] detail DB error for {deck_code}: {e}", flush=True)
             return 'failed'
         finally:
-            conn.close()
+            if conn:
+                conn.close()
 
     state.increment(details_failed=1)
     return 'failed'
 
 
 def resolve_and_write_deck_cards(cursor, deck_id, deck_cards_api, *, resolved_names=None, prefetched=None):
-    """解析 ptcgtw 卡片列表，透過 Hub / id_mapping 查 local_card_id，寫入 deck_cards。
-    同時回傳 card_list（用於 imported_decks.card_list 欄位）。
-    回傳: (card_list, matched_count, unmatched_count)
-    """
+    """解析 ptcgtw 卡片列表，透過 Hub / id_mapping 查 local_card_id，寫入 deck_cards。"""
+    validated_cards, _ = validate_raw_deck_detail(deck_cards_api)
     card_list = []
     matched = 0
     unmatched = 0
-    for card in sorted(deck_cards_api, key=lambda c: normalized_id(c.get('variant_id')) or 0):
-        vid = normalized_id(card.get('variant_id'))
-        if vid is None:
-            unmatched += 1
-            continue
-        # 「張數」（繁中）與「張数」（舊日文 key）兼容
-        qty = int(card.get("張數", card.get("張数", 1)))
-
-        if qty < 1:
-            raise ValueError('Invalid quantity')
+    for card in validated_cards:
+        vid = card['variant_id']
+        qty = card['張數']
         card_list.append({"id": vid, "c": qty})
         resolved = resolve_variant(cursor, vid, prefetched=prefetched, write_mapping=True)
         local_id = resolved.get("local_card_id")
@@ -571,34 +882,45 @@ def _collect_detail_codes(cursor, codes):
 
 def _execute(pages, worker_count, state, explicit_codes=None):
     collector = set()
-    failed = inserted = updated = unchanged = 0
+    failed = inserted = updated = unchanged = quarantined = 0
     with ThreadPoolExecutor(max_workers=worker_count) as pool:
         futures = {}
         for path, page in pages:
             page_codes = []
-            futures[jobs.submit(pool, crawl_list_page, path, page, page_codes, state=state)] = page_codes
+            futures[jobs.submit(pool, crawl_list_page, path, page, page_codes, state=state)] = (path, page_codes)
         for future in as_completed(futures):
+            path, page_codes = futures[future]
             try:
                 found, new, errors = future.result()
             except Exception:
                 failed += 1
             else:
-                failed += errors or int(not found or found != len(futures[future]))
+                failed += errors or int(not found or found != len(page_codes))
                 inserted += new
-                collector.update(futures[future])
-    # The same deck may straddle moving page boundaries. Its list and its detail
-    # are separate work units, but count each key only once within each stage.
-    updated = len(collector) - inserted
+                collector.update(page_codes)
+    # Count each distinct deck code once; updated reflects actual existing rows updated.
+    updated = max(0, len(collector) - inserted)
     state.update(decks_found=len(collector))
     codes = sorted(set(explicit_codes or []))
     pending = 0
     if collector:
         conn = database.get_db_connection()
         try:
-            codes = _collect_detail_codes(conn.cursor(), collector)
-            unchanged = len(collector) - len(codes)
+            cur = conn.cursor()
+            needed = _collect_detail_codes(cur, collector)
+            unchanged = len(collector) - len(needed)
             state.update(decks_skipped=unchanged)
+            # Persist ALL needing detail refresh into shop_detail_queue before applying batch cap!
+            if needed and _db.has_table(conn, 'shop_detail_queue'):
+                _enqueue_detail_codes(cur, needed)
+                conn.commit()
+            codes = needed
         except Exception:
+            if conn:
+                try:
+                    conn.rollback()
+                except Exception:
+                    pass
             failed += len(collector)
         finally:
             if conn:
@@ -606,41 +928,86 @@ def _execute(pages, worker_count, state, explicit_codes=None):
         pending = max(0, len(codes) - DETAIL_FETCH_CAP)
         codes = codes[:DETAIL_FETCH_CAP]
     elif pages and not failed:
-        failed = 1  # a successful page without any committed codes is not complete
-    state.update(total_details=len(codes) + pending)
+        failed = 1
+    state.update(total_details=len(codes) + pending, details_pending=pending)
     if codes:
         with ThreadPoolExecutor(max_workers=worker_count) as pool:
             futures = [jobs.submit(pool, process_deck_detail, code, state=state) for code in codes]
             for future in as_completed(futures):
                 try:
-                    success = future.result() == 'new'
+                    outcome = future.result()
                 except Exception:
-                    success = False
+                    outcome = 'failed'
                     state.increment(details_failed=1)
-                if success:
+                if outcome == 'new':
                     updated += 1
+                elif outcome == 'stale':
+                    unchanged += 1
+                elif outcome == 'quarantined':
+                    quarantined += 1
                 else:
                     failed += 1
-    return jobs.result(inserted=inserted, updated=updated, unchanged=unchanged, failed=failed, pending=pending,
-                       message=f'新增 {inserted}，更新 {updated}，失敗 {failed}，待處理 {pending}')
+    return jobs.result(
+        inserted=inserted,
+        updated=updated,
+        unchanged=unchanged,
+        quarantined=quarantined,
+        failed=failed,
+        pending=pending,
+        message=f'新增 {inserted}，更新 {updated}，隔離 {quarantined}，失敗 {failed}，待處理 {pending}',
+    )
 
 
 def _backfill_codes(limit, stale_days):
     conn = database.get_db_connection()
     try:
         cur = conn.cursor()
-        extra = "OR updated_at < CURRENT_TIMESTAMP - %s * interval '1 day'" if stale_days else ''
-        cur.execute(f"""SELECT deck_code FROM imported_decks WHERE COALESCE(card_list,'') IN ('','[]') {extra}
-                     ORDER BY updated_at ASC NULLS FIRST,deck_code LIMIT %s""",
-                    (stale_days, limit) if stale_days else (limit,))
-        return [r['deck_code'] for r in cur.fetchall()]
+        codes = []
+        seen = set()
+        if _db.has_table(conn, 'shop_detail_queue'):
+            cur.execute(
+                """
+                SELECT deck_code FROM shop_detail_queue
+                WHERE state IN ('pending', 'failed', 'quarantined')
+                  AND (retry_at IS NULL OR retry_at <= CURRENT_TIMESTAMP)
+                ORDER BY CASE state WHEN 'pending' THEN 0 WHEN 'failed' THEN 1 ELSE 2 END,
+                         enqueued_at ASC, deck_code ASC
+                LIMIT %s
+                """,
+                (limit,),
+            )
+            for row in cur.fetchall():
+                code = row['deck_code']
+                if code not in seen:
+                    seen.add(code)
+                    codes.append(code)
+        remaining = limit - len(codes)
+        if remaining > 0:
+            has_detail_ts = (
+                isinstance(getattr(conn, 'server_version', None), int)
+                and 'detail_updated_at' in _db.columns(conn, 'imported_decks')
+            )
+            ts_col = "COALESCE(detail_updated_at, updated_at)" if has_detail_ts else "updated_at"
+            extra = f"OR {ts_col} < CURRENT_TIMESTAMP - %s * interval '1 day'" if stale_days else ''
+            cur.execute(
+                f"""SELECT deck_code FROM imported_decks
+                    WHERE COALESCE(card_list,'') IN ('','[]') {extra}
+                    ORDER BY {ts_col} ASC NULLS FIRST, deck_code
+                    LIMIT %s""",
+                (stale_days, remaining) if stale_days else (remaining,),
+            )
+            for row in cur.fetchall():
+                code = row['deck_code']
+                if code not in seen:
+                    seen.add(code)
+                    codes.append(code)
+        return codes
     finally:
         if conn:
             conn.close()
 
 
 def _gap_pages(totals, limit):
-    # Independent committed cursors survive changing source sizes and restarts.
     conn = database.get_db_connection()
     try:
         cur = conn.cursor()
@@ -665,9 +1032,9 @@ def _gap_pages(totals, limit):
 
 def shop_stage(mode, worker_count, *, pages_per_source=None, pages_per_run=10, max_decks=None, stale_days=None):
     global update_state
-    state = UpdateState()  # this instance belongs exclusively to this run
+    state = UpdateState()
     state.reset(mode, 0)
-    update_state = state  # compatibility progress only
+    update_state = state
     pages, codes, cursors = [], None, {}
     stats = None
     try:
@@ -730,7 +1097,7 @@ def get_update_status():
     status = jobs.progress(update_state.to_dict(), 'jp_decks.daily', 'jp_decks.full',
                            'jp_decks.gap_fill', 'jp_decks.detail_backfill')
     with jobs.coordinator().transaction() as conn:
-        for mode in ('daily', 'gap_fill'):
+        for mode in ('daily', 'gap_fill', 'full', 'detail_backfill'):
             row = _db.one(conn, """SELECT finished_at,summary_json FROM update_job_runs
                 WHERE pipeline=%s AND status IN ('succeeded','no_change') ORDER BY finished_at DESC LIMIT 1""",
                 'jp_decks.' + mode)
@@ -739,5 +1106,12 @@ def get_update_status():
                 if mode == 'daily':
                     status.update(last_run=row['finished_at'], last_summary=summary)
                 else:
-                    status['gap_fill'] = {'last_run': row['finished_at'], 'summary': summary}
+                    status[mode] = {'last_run': row['finished_at'], 'summary': summary}
     return status
+
+
+if __name__ == '__main__':
+    cli_mode = sys.argv[1] if len(sys.argv) > 1 else 'daily'
+    cli_result = start_shop(cli_mode, background=False)
+    if not cli_result.get('success'):
+        raise SystemExit(1)

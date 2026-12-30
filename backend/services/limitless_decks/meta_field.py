@@ -1,16 +1,31 @@
-"""30-day Limitless field stats, combo naming, and permanent monthly briefs."""
+"""30-day Limitless field stats, combo naming, and permanent monthly briefs.
+
+Wave 4.3 (P0-14 + P1-18):
+- AI annotate/revise produces proposals only (never verified=True or source='manual'/'human').
+- Optimistic locking via base_revision + reset_epoch prevents late AI jobs from overwriting
+  human edits or resurrecting reset data.
+- Reset acquires exclusive lock on format_meta_state, snapshots backup into
+  format_meta_reset_backups, increments reset_epoch, and clears briefs/cache.
+- Half-open business-day 30-day window [start, end_exclusive), deduplicated tournament players,
+  strict format filtering, version-stamped format_window_cache refreshed AFTER brief writes,
+  and machine profile refreshes that never overwrite human analysis.
+"""
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import threading
 import time
 from collections import Counter, defaultdict
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from typing import Any
+from zoneinfo import ZoneInfo
 
+import config
 import database
+from services.card_identity import _db
 
 
 SCHEMA_SQL = """
@@ -131,7 +146,6 @@ FAMILY_ALIASES: dict[str, tuple[str, str]] = {
     "鹽石巨靈": ("Garganacl", "鹽石巨靈"),
 }
 
-# Keep the English keys paired with their Chinese aliases, including lone Budew.
 _STAPLE_NAMES = {
     "fezandipiti": "吉雉雞",
     "shaymin": "謝米",
@@ -146,6 +160,66 @@ _STAPLE_NAMES = {
 STAPLE_FAMILIES = set(_STAPLE_NAMES) | set(_STAPLE_NAMES.values())
 
 _CACHE_TTL_MINUTES = 20
+
+
+def _business_today() -> date:
+    tz_name = getattr(config, "AUTO_UPDATE_TIMEZONE", "Asia/Hong_Kong") or "Asia/Hong_Kong"
+    try:
+        return datetime.now(ZoneInfo(tz_name)).date()
+    except Exception:
+        return datetime.now(timezone.utc).date()
+
+
+def _has_meta_009(conn) -> bool:
+    if conn is None:
+        return False
+    return (
+        _db.has_table(conn, "format_meta_state")
+        and _db.has_table(conn, "format_brief_revisions")
+        and "revision" in _db.columns(conn, "format_archetype_briefs")
+    )
+
+
+def _current_reset_epoch(cursor, *, lock_mode: str = "") -> int:
+    if not _db.has_table(cursor.connection, "format_meta_state"):
+        return 0
+    cursor.execute(f"SELECT reset_epoch FROM format_meta_state WHERE id = 1 {lock_mode}")
+    row = cursor.fetchone()
+    if not row:
+        cursor.execute("INSERT INTO format_meta_state (id, reset_epoch) VALUES (1, 0) ON CONFLICT (id) DO NOTHING")
+        cursor.execute(f"SELECT reset_epoch FROM format_meta_state WHERE id = 1 {lock_mode}")
+        row = cursor.fetchone()
+    return int((row or {}).get("reset_epoch") or 0)
+
+
+def _meta_version_stamp(cursor) -> tuple[str, int]:
+    """Compute a unified version stamp across decks, cards, bindings, briefs, and reset_epoch."""
+    epoch = _current_reset_epoch(cursor)
+    parts = [f"epoch={epoch}"]
+    queries = [
+        ("decks", "SELECT COUNT(*) AS n, MAX(fetched_at) AS ts FROM limitless_decks"),
+        ("cards", "SELECT COUNT(*) AS n FROM limitless_deck_cards"),
+        ("entries", "SELECT COUNT(*) AS n, MAX(last_seen_at) AS ts FROM limitless_tournament_deck_entries"),
+        ("briefs", "SELECT COUNT(*) AS n, MAX(updated_at) AS ts FROM format_archetype_briefs"),
+        ("bindings", "SELECT COUNT(*) AS n, MAX(updated_at) AS ts FROM card_locale_bindings"),
+    ]
+    for label, sql in queries:
+        try:
+            with _db.savepoint(cursor.connection):
+                cursor.execute(sql)
+                row = cursor.fetchone() or {}
+                parts.append(f"{label}:{row.get('n', 0)}:{row.get('ts', '')}")
+        except Exception:
+            parts.append(f"{label}:na")
+    if "revision" in _db.columns(cursor.connection, "format_archetype_briefs"):
+        try:
+            with _db.savepoint(cursor.connection):
+                cursor.execute("SELECT COALESCE(MAX(revision), 0) AS rev FROM format_archetype_briefs")
+                parts.append(f"rev:{(cursor.fetchone() or {}).get('rev', 0)}")
+        except Exception:
+            pass
+    digest = hashlib.sha256("|".join(parts).encode("utf-8")).hexdigest()[:24]
+    return digest, epoch
 
 
 def _norm(name: str) -> str:
@@ -193,11 +267,13 @@ def classify_pokemon_lines(cards: list[dict[str, Any]]) -> dict[str, Any]:
             count = max(1, int(card.get("count") or 1))
         except Exception:
             count = 1
-        item = families.setdefault(fid, {"id": fid, "en": en, "zh": zh, "count": 0, "staple": _is_staple(fid, zh), "names": []})
+        item = families.setdefault(
+            fid,
+            {"id": fid, "en": en, "zh": zh, "count": 0, "staple": _is_staple(fid, zh), "names": []},
+        )
         item["count"] += count
         if name and name not in item["names"]:
             item["names"].append(name)
-    # Only fold Budew into the evolution line when Roselia/Roserade is present.
     if "budew" in families and "roserade" in families:
         budew = families.pop("budew")
         families["roserade"]["count"] += budew["count"]
@@ -230,30 +306,63 @@ def classify_pokemon_lines(cards: list[dict[str, Any]]) -> dict[str, Any]:
     }
 
 
-def _window_bounds(days: int) -> tuple[date, date]:
+def _window_bounds(days: int, *, reference_date: date | None = None) -> tuple[date, date]:
+    """Half-open business-day window [start, end_exclusive) covering exactly `days` calendar dates."""
     days = max(7, min(int(days or 30), 120))
-    end = date.today()
-    start = end - timedelta(days=days)
-    return start, end
+    ref = reference_date or _business_today()
+    end_exclusive = ref + timedelta(days=1)
+    start_inclusive = end_exclusive - timedelta(days=days)
+    return start_inclusive, end_exclusive
 
 
-def _fetch_window_rows(cursor, start: date, end: date, fmt: str = "standard") -> list[dict[str, Any]]:
+def _fetch_window_rows(cursor, start: date, end_exclusive: date, fmt: str = "standard") -> list[dict[str, Any]]:
+    """Query active tournament entries (fallback to decks without entries) in half-open [start, end_exclusive)."""
+    has_active = "is_active" in _db.columns(cursor.connection, "limitless_tournament_deck_entries")
+    active_sql = "AND COALESCE(e.is_active, TRUE) = TRUE" if has_active else ""
+    fmt_clean = str(fmt or "").strip()
+    fmt_filter = "AND COALESCE(t.format, '') ILIKE %s" if fmt_clean else ""
+    params: list[Any] = [start, end_exclusive]
+    if fmt_clean:
+        params.append(f"%{fmt_clean}%")
+    params2 = list(params)
+
     cursor.execute(
-        """
-        SELECT d.deck_id, d.archetype, d.title, d.placement, d.player_name,
-               t.tournament_id, t.title AS tournament_title, t.date, t.players,
-               t.location, t.format, t.source_region
-        FROM limitless_decks d
-        JOIN limitless_tournaments t ON t.tournament_id = d.tournament_id
-        WHERE t.date BETWEEN %s AND %s
-          AND (
-                %s = ''
-                OR COALESCE(t.format, '') ILIKE %s
-                OR COALESCE(t.format, '') = ''
+        f"""
+        WITH active_entries AS (
+            SELECT e.entry_id, e.deck_id,
+                   COALESCE(NULLIF(e.archetype, ''), d.archetype) AS archetype,
+                   COALESCE(NULLIF(e.title, ''), d.title) AS title,
+                   e.placement, e.player_name,
+                   t.tournament_id, t.title AS tournament_title, t.date, t.players,
+                   t.location, t.format, t.source_region
+            FROM limitless_tournament_deck_entries e
+            JOIN limitless_tournaments t ON t.tournament_id = e.tournament_id
+            LEFT JOIN limitless_decks d ON d.deck_id = e.deck_id
+            WHERE t.date >= %s AND t.date < %s
+              {active_sql}
+              {fmt_filter}
+        ),
+        fallback_decks AS (
+            SELECT d.deck_id AS entry_id, d.deck_id,
+                   d.archetype, d.title, d.placement, d.player_name,
+                   t.tournament_id, t.title AS tournament_title, t.date, t.players,
+                   t.location, t.format, t.source_region
+            FROM limitless_decks d
+            JOIN limitless_tournaments t ON t.tournament_id = d.tournament_id
+            WHERE t.date >= %s AND t.date < %s
+              {fmt_filter}
+              AND NOT EXISTS (
+                  SELECT 1 FROM limitless_tournament_deck_entries e2
+                  WHERE e2.tournament_id = t.tournament_id
+                    {"AND COALESCE(e2.is_active, TRUE) = TRUE" if has_active else ""}
               )
-        ORDER BY t.date DESC, COALESCE(t.players, 0) DESC
+        )
+        SELECT * FROM active_entries
+        UNION ALL
+        SELECT * FROM fallback_decks
+        ORDER BY date DESC, players DESC NULLS LAST, entry_id ASC
         """,
-        (start, end, fmt, f"%{fmt}%"),
+        tuple(params + params2),
     )
     return list(cursor.fetchall() or [])
 
@@ -263,8 +372,9 @@ def _fetch_pokemon_cards(cursor, deck_ids: list[str]) -> dict[str, list[dict[str
         return {}
     grouped: dict[str, list[dict[str, Any]]] = defaultdict(list)
     chunk = 400
-    for i in range(0, len(deck_ids), chunk):
-        part = deck_ids[i:i + chunk]
+    unique_ids = list(dict.fromkeys(deck_ids))
+    for i in range(0, len(unique_ids), chunk):
+        part = unique_ids[i:i + chunk]
         cursor.execute(
             """
             SELECT c.deck_id, c.card_name, c.count, c.local_tw_card_id, c.local_jp_card_id,
@@ -275,6 +385,7 @@ def _fetch_pokemon_cards(cursor, deck_ids: list[str]) -> dict[str, list[dict[str
                    jp.skills_json AS jp_skills, jp.description AS jp_description
             FROM limitless_deck_cards c
             LEFT JOIN cards tw ON tw.card_id = c.local_tw_card_id
+              AND tw.replaced_by IS NULL AND COALESCE(tw.source, 'official') <> 'replaced'
             LEFT JOIN jp_cards jp ON jp.card_id = c.local_jp_card_id
             WHERE c.language = 'jp' AND c.mode = 'normal' AND c.section = 'pokemon'
               AND c.deck_id = ANY(%s)
@@ -457,26 +568,48 @@ def get_deck_combo(deck_id: str) -> dict[str, Any] | None:
 
 
 def _official_label(archetype: str | None) -> str:
-    text = str(archetype or "").strip() or "Unknown"
-    return text
+    return str(archetype or "").strip() or "Unknown"
 
 
-def build_field_stats(days: int = 30, fmt: str = "standard", use_cache: bool = True) -> dict[str, Any]:
-    start, end = _window_bounds(days)
-    cache_key = f"field:{start}:{end}:{fmt}"
+def build_field_stats(
+    days: int = 30,
+    fmt: str = "standard",
+    use_cache: bool = True,
+    *,
+    write_cache: bool = True,
+    reference_date: date | None = None,
+) -> dict[str, Any]:
+    start, end_exclusive = _window_bounds(days, reference_date=reference_date)
+    end_inclusive = end_exclusive - timedelta(days=1)
+    cache_key = f"field:{start}:{end_exclusive}:{fmt}"
     conn = database.get_db_connection()
     if not conn:
         return {"success": False, "error": "database unavailable"}
     try:
         cursor = conn.cursor()
+        version_stamp, reset_epoch = _meta_version_stamp(cursor)
+        has_version_cols = "version_stamp" in _db.columns(conn, "format_window_cache")
+
         if use_cache:
-            cursor.execute(
-                """
-                SELECT payload, computed_at FROM format_window_cache
-                WHERE cache_key = %s AND computed_at > NOW() - (%s || ' minutes')::interval
-                """,
-                (cache_key, _CACHE_TTL_MINUTES),
-            )
+            if has_version_cols:
+                cursor.execute(
+                    """
+                    SELECT payload, computed_at FROM format_window_cache
+                    WHERE cache_key = %s
+                      AND version_stamp = %s
+                      AND reset_epoch = %s
+                      AND computed_at > NOW() - (%s || ' minutes')::interval
+                    """,
+                    (cache_key, version_stamp, reset_epoch, _CACHE_TTL_MINUTES),
+                )
+            else:
+                cursor.execute(
+                    """
+                    SELECT payload, computed_at FROM format_window_cache
+                    WHERE cache_key = %s AND computed_at > NOW() - (%s || ' minutes')::interval
+                    """,
+                    (cache_key, _CACHE_TTL_MINUTES),
+                )
             cached = cursor.fetchone()
             if cached and cached.get("payload"):
                 payload = cached["payload"]
@@ -485,69 +618,9 @@ def build_field_stats(days: int = 30, fmt: str = "standard", use_cache: bool = T
                 payload["cached"] = True
                 return payload
 
-        rows = _fetch_window_rows(cursor, start, end, fmt)
+        rows = _fetch_window_rows(cursor, start, end_exclusive, fmt)
         deck_ids = [str(row.get("deck_id")) for row in rows if row.get("deck_id")]
         pokemon_map = _fetch_pokemon_cards(cursor, deck_ids)
-
-        combo_counter: Counter[str] = Counter()
-        combo_meta: dict[str, dict[str, Any]] = {}
-        official_counter: Counter[str] = Counter()
-        combo_events: dict[str, set[str]] = defaultdict(set)
-        combo_players: dict[str, int] = defaultdict(int)
-
-        for row in rows:
-            deck_id = str(row.get("deck_id"))
-            official = _official_label(row.get("archetype") or row.get("title"))
-            official_counter[official] += 1
-            cards = pokemon_map.get(deck_id) or []
-            combo = classify_pokemon_lines(cards) if cards else {
-                "combo_key": f"title:{_norm(official) or 'unknown'}",
-                "label": official,
-                "label_zh": official,
-                "families": [],
-            }
-            key = combo["combo_key"]
-            combo_counter[key] += 1
-            combo_events[key].add(str(row.get("tournament_id") or ""))
-            try:
-                combo_players[key] += int(row.get("players") or 0)
-            except Exception:
-                pass
-            meta = combo_meta.setdefault(key, {
-                "combo_key": key,
-                "label": combo.get("label"),
-                "label_zh": combo.get("label_zh"),
-                "sample_deck_id": deck_id,
-                "official_titles": Counter(),
-            })
-            meta["official_titles"][official] += 1
-
-        total = max(1, len(rows))
-        combinations = []
-        for key, n in combo_counter.most_common():
-            meta = combo_meta[key]
-            official_titles = meta["official_titles"].most_common(4)
-            combinations.append({
-                "combo_key": key,
-                "label": meta["label"],
-                "label_zh": meta["label_zh"],
-                "n": n,
-                "share": round(n / total, 4),
-                "share_pct": f"{(n / total) * 100:.2f}%",
-                "events": len([item for item in combo_events[key] if item]),
-                "players_touched": combo_players[key],
-                "sample_deck_id": meta["sample_deck_id"],
-                "official_titles": [{"name": name, "n": count} for name, count in official_titles],
-                "has_brief": False,
-            })
-
-        cursor.execute(
-            "SELECT combo_key FROM format_archetype_briefs WHERE combo_key = ANY(%s)",
-            ([row["combo_key"] for row in combinations[:80]] or ["__none__"],),
-        )
-        existing = {row["combo_key"] for row in cursor.fetchall() or []}
-        for row in combinations:
-            row["has_brief"] = row["combo_key"] in existing
 
         tournaments: dict[str, dict[str, Any]] = {}
         for row in rows:
@@ -558,30 +631,117 @@ def build_field_stats(days: int = 30, fmt: str = "standard", use_cache: bool = T
                 "tournament_id": tid,
                 "title": row.get("tournament_title"),
                 "date": row.get("date").isoformat() if hasattr(row.get("date"), "isoformat") else row.get("date"),
-                "players": row.get("players") or 0,
+                "players": int(row.get("players") or 0),
                 "location": row.get("location"),
                 "source_region": row.get("source_region"),
                 "decks": 0,
             })
             item["decks"] += 1
 
-        t_list = sorted(tournaments.values(), key=lambda item: (item.get("date") or "", int(item.get("players") or 0)), reverse=True)
+        combo_counter: Counter[str] = Counter()
+        combo_meta: dict[str, dict[str, Any]] = {}
+        official_counter: Counter[str] = Counter()
+        combo_events: dict[str, set[str]] = defaultdict(set)
+        parsed_rows = 0
+        unparsed_decks = 0
+
+        for row in rows:
+            deck_id = str(row.get("deck_id"))
+            official = _official_label(row.get("archetype") or row.get("title"))
+            official_counter[official] += 1
+            cards = pokemon_map.get(deck_id) or []
+            if not cards:
+                # Never fabricate archetype classifications from empty/unfetched deck titles.
+                unparsed_decks += 1
+                continue
+            parsed_rows += 1
+            combo = classify_pokemon_lines(cards)
+            key = combo["combo_key"]
+            combo_counter[key] += 1
+            tid = str(row.get("tournament_id") or "")
+            if tid:
+                combo_events[key].add(tid)
+            meta = combo_meta.setdefault(key, {
+                "combo_key": key,
+                "label": combo.get("label"),
+                "label_zh": combo.get("label_zh"),
+                "sample_deck_id": deck_id,
+                "official_titles": Counter(),
+            })
+            meta["official_titles"][official] += 1
+
+        total = max(1, parsed_rows)
+        combinations = []
+        for key, n in combo_counter.most_common():
+            meta = combo_meta[key]
+            official_titles = meta["official_titles"].most_common(4)
+            # Deduplicate tournament player counts per unique tournament!
+            players_touched = sum(
+                int(tournaments[tid]["players"] or 0)
+                for tid in combo_events[key]
+                if tid in tournaments
+            )
+            combinations.append({
+                "combo_key": key,
+                "label": meta["label"],
+                "label_zh": meta["label_zh"],
+                "n": n,
+                "share": round(n / total, 4),
+                "share_pct": f"{(n / total) * 100:.2f}%",
+                "events": len(combo_events[key]),
+                "players_touched": players_touched,
+                "sample_deck_id": meta["sample_deck_id"],
+                "official_titles": [{"name": name, "n": count} for name, count in official_titles],
+                "has_brief": False,
+            })
+
+        all_keys = [row["combo_key"] for row in combinations]
+        existing = set()
+        if all_keys:
+            cursor.execute(
+                "SELECT combo_key FROM format_archetype_briefs WHERE combo_key = ANY(%s)",
+                (all_keys,),
+            )
+            existing = {row["combo_key"] for row in cursor.fetchall() or []}
+        for row in combinations:
+            row["has_brief"] = row["combo_key"] in existing
+
+        t_list = sorted(
+            tournaments.values(),
+            key=lambda item: (item.get("date") or "", int(item.get("players") or 0)),
+            reverse=True,
+        )
+        largest = max(
+            t_list,
+            key=lambda item: (int(item.get("players") or 0), item.get("date") or ""),
+        ) if t_list else None
         player_values = [int(item.get("players") or 0) for item in t_list if item.get("players")]
         payload = {
             "success": True,
             "cached": False,
-            "window": {"from": start.isoformat(), "to": end.isoformat(), "days": (end - start).days, "format": fmt},
+            "version_stamp": version_stamp,
+            "reset_epoch": reset_epoch,
+            "window": {
+                "from": start.isoformat(),
+                "to": end_inclusive.isoformat(),
+                "end_exclusive": end_exclusive.isoformat(),
+                "days": (end_exclusive - start).days,
+                "format": fmt,
+                "methodology": "active_tournament_entries",
+            },
             "tournaments": {
                 "count": len(t_list),
                 "total_players": sum(player_values),
                 "median_players": sorted(player_values)[len(player_values) // 2] if player_values else 0,
-                "largest": t_list[0] if t_list else None,
+                "largest": largest,
                 "items": t_list[:40],
             },
-            "decks": len(rows),
+            "decks": parsed_rows,
+            "entries_total": len(rows),
+            "unparsed_decks": unparsed_decks,
             "combinations": combinations,
             "official_titles": [
-                {"name": name, "n": n, "share": round(n / total, 4), "share_pct": f"{(n / total) * 100:.2f}%"}
+                {"name": name, "n": n, "share": round(n / max(1, len(rows)), 4), "share_pct": f"{(n / max(1, len(rows))) * 100:.2f}%"}
                 for name, n in official_counter.most_common(30)
             ],
             "briefs": {
@@ -589,22 +749,57 @@ def build_field_stats(days: int = 30, fmt: str = "standard", use_cache: bool = T
                 "top20_new": sum(1 for row in combinations[:20] if not row["has_brief"]),
             },
         }
-        cursor.execute(
-            """
-            INSERT INTO format_window_cache (cache_key, payload, computed_at)
-            VALUES (%s, %s::jsonb, CURRENT_TIMESTAMP)
-            ON CONFLICT (cache_key) DO UPDATE
-              SET payload = EXCLUDED.payload, computed_at = CURRENT_TIMESTAMP
-            """,
-            (cache_key, json.dumps(payload, ensure_ascii=False, default=str)),
-        )
-        conn.commit()
+        if write_cache:
+            try:
+                with _db.savepoint(conn):
+                    if has_version_cols:
+                        cursor.execute(
+                            """
+                            INSERT INTO format_window_cache
+                                (cache_key, payload, computed_at, version_stamp, reset_epoch)
+                            VALUES (%s, %s::jsonb, CURRENT_TIMESTAMP, %s, %s)
+                            ON CONFLICT (cache_key) DO UPDATE SET
+                                payload = EXCLUDED.payload,
+                                computed_at = CURRENT_TIMESTAMP,
+                                version_stamp = EXCLUDED.version_stamp,
+                                reset_epoch = EXCLUDED.reset_epoch
+                            """,
+                            (cache_key, json.dumps(payload, ensure_ascii=False, default=str), version_stamp, reset_epoch),
+                        )
+                    else:
+                        cursor.execute(
+                            """
+                            INSERT INTO format_window_cache (cache_key, payload, computed_at)
+                            VALUES (%s, %s::jsonb, CURRENT_TIMESTAMP)
+                            ON CONFLICT (cache_key) DO UPDATE
+                              SET payload = EXCLUDED.payload, computed_at = CURRENT_TIMESTAMP
+                            """,
+                            (cache_key, json.dumps(payload, ensure_ascii=False, default=str)),
+                        )
+                conn.commit()
+            except Exception:
+                # Never fail a GET if running in a read-only session.
+                try:
+                    conn.rollback()
+                except Exception:
+                    pass
         return payload
     except Exception as exc:
-        conn.rollback()
+        try:
+            conn.rollback()
+        except Exception:
+            pass
         return {"success": False, "error": str(exc)}
     finally:
         conn.close()
+
+
+def _serialize_brief_row(row: dict[str, Any]) -> dict[str, Any]:
+    item = dict(row)
+    for key in ("created_at", "updated_at", "verified_at", "proposal_created_at"):
+        if hasattr(item.get(key), "isoformat"):
+            item[key] = item[key].isoformat()
+    return item
 
 
 def list_briefs() -> dict[str, Any]:
@@ -615,20 +810,12 @@ def list_briefs() -> dict[str, Any]:
         cursor = conn.cursor()
         cursor.execute(
             """
-            SELECT combo_key, label, label_zh, first_month, last_seen_month,
-                   last_rank, last_share, last_n, sample_deck_ids, profile, analysis,
-                   created_at, updated_at
+            SELECT *
             FROM format_archetype_briefs
             ORDER BY last_seen_month DESC, last_rank NULLS LAST, label_zh
             """
         )
-        rows = []
-        for row in cursor.fetchall() or []:
-            item = dict(row)
-            for key in ("created_at", "updated_at"):
-                if hasattr(item.get(key), "isoformat"):
-                    item[key] = item[key].isoformat()
-            rows.append(item)
+        rows = [_serialize_brief_row(row) for row in cursor.fetchall() or []]
         return {"success": True, "count": len(rows), "briefs": rows}
     finally:
         conn.close()
@@ -644,39 +831,118 @@ def get_brief(combo_key: str) -> dict[str, Any]:
         row = cursor.fetchone()
         if not row:
             return {"success": False, "error": "brief not found"}
-        item = dict(row)
-        for key in ("created_at", "updated_at"):
-            if hasattr(item.get(key), "isoformat"):
-                item[key] = item[key].isoformat()
-        return {"success": True, "brief": item}
+        return {"success": True, "brief": _serialize_brief_row(row)}
     finally:
         conn.close()
 
 
+def _record_brief_revision(
+    cursor,
+    *,
+    combo_key: str,
+    revision: int,
+    reset_epoch: int,
+    source: str,
+    verified: bool,
+    actor: str,
+    note: str,
+    label_zh: str,
+    analysis: dict[str, Any],
+) -> None:
+    if not _db.has_table(cursor.connection, "format_brief_revisions"):
+        return
+    cursor.execute(
+        """
+        INSERT INTO format_brief_revisions
+            (combo_key, revision, reset_epoch, source, verified, actor, note, label_zh, analysis)
+        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb)
+        """,
+        (
+            combo_key,
+            int(revision),
+            int(reset_epoch),
+            source,
+            bool(verified),
+            str(actor or ""),
+            str(note or ""),
+            str(label_zh or ""),
+            json.dumps(analysis or {}, ensure_ascii=False, default=str),
+        ),
+    )
 
-def _serialize_brief_row(row: dict[str, Any]) -> dict[str, Any]:
-    item = dict(row)
-    for key in ("created_at", "updated_at"):
-        if hasattr(item.get(key), "isoformat"):
-            item[key] = item[key].isoformat()
-    return item
 
-
-def update_brief(combo_key: str, analysis: dict[str, Any] | None = None, label_zh: str | None = None, note: str = "") -> dict[str, Any]:
-    """Create or overwrite a stored brief analysis. Manual edits win."""
+def update_brief(
+    combo_key: str,
+    analysis: dict[str, Any] | None = None,
+    label_zh: str | None = None,
+    note: str = "",
+    *,
+    source: str = "human",
+    actor: str = "admin",
+    base_revision: int | None = None,
+    expected_reset_epoch: int | None = None,
+) -> dict[str, Any]:
+    """Human/gold brief update with optimistic revision lock. Never lets AI spoof human/verified."""
     key = str(combo_key or "").strip()
     if not key:
         return {"success": False, "error": "missing combo_key"}
+    if source not in ("human", "gold", "model", "machine"):
+        return {"success": False, "error": f"invalid source: {source}"}
+    if source == "model":
+        return propose_brief_update(
+            key,
+            analysis if isinstance(analysis, dict) else {},
+            base_revision=base_revision,
+            base_reset_epoch=expected_reset_epoch,
+            note=note,
+        )
+
     conn = database.get_db_connection()
     if not conn:
         return {"success": False, "error": "database unavailable"}
-    month = date.today().strftime("%Y-%m")
+    month = _business_today().strftime("%Y-%m")
     try:
         cursor = conn.cursor()
-        cursor.execute("SELECT * FROM format_archetype_briefs WHERE combo_key = %s", (key,))
+        has_009 = _has_meta_009(conn)
+        cur_epoch = _current_reset_epoch(cursor, lock_mode="FOR SHARE") if has_009 else 0
+        if expected_reset_epoch is not None and int(expected_reset_epoch) != cur_epoch:
+            conn.rollback()
+            return {
+                "success": False,
+                "conflict": True,
+                "stale_epoch": True,
+                "reason": "reset_epoch_mismatch",
+                "error": "Meta data has been reset; reload before saving",
+                "current_reset_epoch": cur_epoch,
+            }
+
+        cursor.execute("SELECT * FROM format_archetype_briefs WHERE combo_key = %s FOR UPDATE", (key,))
         existing = cursor.fetchone()
-        payload = analysis if isinstance(analysis, dict) else {}
+        payload = dict(analysis) if isinstance(analysis, dict) else {}
+        verified = source in ("human", "gold")
+
         if existing:
+            cur_rev = int(existing.get("revision") or 1) if has_009 else 1
+            if base_revision is not None and int(base_revision) != cur_rev:
+                conn.rollback()
+                return {
+                    "success": False,
+                    "conflict": True,
+                    "reason": "revision_conflict",
+                    "error": f"Brief revision conflict: expected {base_revision}, current is {cur_rev}",
+                    "current_revision": cur_rev,
+                    "brief": _serialize_brief_row(existing),
+                }
+            if source == "gold" and existing.get("analysis_source") == "human" and existing.get("verified"):
+                conn.rollback()
+                return {
+                    "success": False,
+                    "conflict": True,
+                    "reason": "human_verified_protected",
+                    "error": "Human-verified brief cannot be overwritten by gold overlay",
+                    "brief": _serialize_brief_row(existing),
+                }
+
             current = existing.get("analysis") if isinstance(existing.get("analysis"), dict) else {}
             if isinstance(existing.get("analysis"), str):
                 try:
@@ -687,34 +953,146 @@ def update_brief(combo_key: str, analysis: dict[str, Any] | None = None, label_z
             merged.update(payload)
             revisions = list(merged.get("revisions") or [])
             if note:
-                revisions.append({"at": datetime.utcnow().isoformat(timespec="seconds") + "Z", "note": note, "source": "manual"})
+                revisions.append({
+                    "at": datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z"),
+                    "note": note,
+                    "source": source,
+                    "actor": actor,
+                })
             merged["revisions"] = revisions[-20:]
-            merged["verified"] = True
-            cursor.execute(
-                """
-                UPDATE format_archetype_briefs
-                SET analysis = %s::jsonb,
-                    label_zh = COALESCE(NULLIF(%s, ''), label_zh),
-                    updated_at = CURRENT_TIMESTAMP
-                WHERE combo_key = %s
-                RETURNING *
-                """,
-                (json.dumps(merged, ensure_ascii=False, default=str), str(label_zh or "").strip(), key),
+            merged["verified"] = verified
+            merged["source"] = source
+            merged["verified_by"] = actor if verified else ""
+            new_rev = cur_rev + 1
+
+            if has_009:
+                cursor.execute(
+                    """
+                    UPDATE format_archetype_briefs
+                    SET analysis = %s::jsonb,
+                        label_zh = COALESCE(NULLIF(%s, ''), label_zh),
+                        revision = %s,
+                        reset_epoch = %s,
+                        analysis_source = %s,
+                        verified = %s,
+                        verified_by = %s,
+                        verified_at = CASE WHEN %s THEN CURRENT_TIMESTAMP ELSE verified_at END,
+                        proposal_status = CASE WHEN %s = 'human' THEN 'none' ELSE proposal_status END,
+                        pending_proposal = CASE WHEN %s = 'human' THEN NULL ELSE pending_proposal END,
+                        updated_at = CURRENT_TIMESTAMP
+                    WHERE combo_key = %s AND revision = %s
+                    RETURNING *
+                    """,
+                    (
+                        json.dumps(merged, ensure_ascii=False, default=str),
+                        str(label_zh or "").strip(),
+                        new_rev,
+                        cur_epoch,
+                        source,
+                        verified,
+                        actor if verified else "",
+                        verified,
+                        source,
+                        source,
+                        key,
+                        cur_rev,
+                    ),
+                )
+            else:
+                cursor.execute(
+                    """
+                    UPDATE format_archetype_briefs
+                    SET analysis = %s::jsonb,
+                        label_zh = COALESCE(NULLIF(%s, ''), label_zh),
+                        updated_at = CURRENT_TIMESTAMP
+                    WHERE combo_key = %s
+                    RETURNING *
+                    """,
+                    (json.dumps(merged, ensure_ascii=False, default=str), str(label_zh or "").strip(), key),
+                )
+            row = cursor.fetchone()
+            if not row:
+                conn.rollback()
+                return {"success": False, "conflict": True, "reason": "revision_conflict", "error": "Concurrent edit"}
+            _record_brief_revision(
+                cursor,
+                combo_key=key,
+                revision=new_rev,
+                reset_epoch=cur_epoch,
+                source=source,
+                verified=verified,
+                actor=actor,
+                note=note,
+                label_zh=row.get("label_zh") or "",
+                analysis=merged,
             )
         else:
-            payload = dict(payload)
-            payload.setdefault("verified", True)
-            payload["revisions"] = [{"at": datetime.utcnow().isoformat(timespec="seconds") + "Z", "note": note or "manual create", "source": "manual"}]
-            cursor.execute(
-                """
-                INSERT INTO format_archetype_briefs (
-                    combo_key, label, label_zh, first_month, last_seen_month, analysis
-                ) VALUES (%s, %s, %s, %s, %s, %s::jsonb)
-                RETURNING *
-                """,
-                (key, label_zh or key, label_zh or key, month, month, json.dumps(payload, ensure_ascii=False, default=str)),
+            if base_revision is not None and int(base_revision) > 0:
+                conn.rollback()
+                return {
+                    "success": False,
+                    "conflict": True,
+                    "reason": "brief_missing",
+                    "error": "Brief does not exist for requested base_revision",
+                }
+            payload["verified"] = verified
+            payload["source"] = source
+            payload["verified_by"] = actor if verified else ""
+            payload["revisions"] = [{
+                "at": datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z"),
+                "note": note or f"{source} create",
+                "source": source,
+                "actor": actor,
+            }]
+            if has_009:
+                cursor.execute(
+                    """
+                    INSERT INTO format_archetype_briefs (
+                        combo_key, label, label_zh, first_month, last_seen_month,
+                        analysis, revision, reset_epoch, analysis_source,
+                        verified, verified_by, verified_at
+                    ) VALUES (%s, %s, %s, %s, %s, %s::jsonb, 1, %s, %s, %s, %s,
+                              CASE WHEN %s THEN CURRENT_TIMESTAMP ELSE NULL END)
+                    RETURNING *
+                    """,
+                    (
+                        key,
+                        label_zh or key,
+                        label_zh or key,
+                        month,
+                        month,
+                        json.dumps(payload, ensure_ascii=False, default=str),
+                        cur_epoch,
+                        source,
+                        verified,
+                        actor if verified else "",
+                        verified,
+                    ),
+                )
+            else:
+                cursor.execute(
+                    """
+                    INSERT INTO format_archetype_briefs (
+                        combo_key, label, label_zh, first_month, last_seen_month, analysis
+                    ) VALUES (%s, %s, %s, %s, %s, %s::jsonb)
+                    RETURNING *
+                    """,
+                    (key, label_zh or key, label_zh or key, month, month, json.dumps(payload, ensure_ascii=False, default=str)),
+                )
+            row = cursor.fetchone()
+            _record_brief_revision(
+                cursor,
+                combo_key=key,
+                revision=1,
+                reset_epoch=cur_epoch,
+                source=source,
+                verified=verified,
+                actor=actor,
+                note=note or f"{source} create",
+                label_zh=row.get("label_zh") or "",
+                analysis=payload,
             )
-        row = cursor.fetchone()
+
         conn.commit()
         return {"success": True, "brief": _serialize_brief_row(row)}
     except Exception as exc:
@@ -722,6 +1100,178 @@ def update_brief(combo_key: str, analysis: dict[str, Any] | None = None, label_z
         return {"success": False, "error": str(exc)}
     finally:
         conn.close()
+
+
+def propose_brief_update(
+    combo_key: str,
+    proposal: dict[str, Any],
+    *,
+    base_revision: int | None,
+    base_reset_epoch: int | None,
+    note: str = "",
+    actor: str = "ai_model",
+) -> dict[str, Any]:
+    """Store an AI-generated proposal with strict base_revision + reset_epoch checks.
+
+    Guarantees (P0-14):
+    - NEVER sets verified=True or source='human'/'manual'.
+    - NEVER resurrects a brief deleted by reset_meta_data (rejects stale reset_epoch or missing row).
+    - NEVER overwrites human-verified analysis or newer revision; flags conflict for human review.
+    """
+    key = str(combo_key or "").strip()
+    if not key:
+        return {"success": False, "error": "missing combo_key"}
+    conn = database.get_db_connection()
+    if not conn:
+        return {"success": False, "error": "database unavailable"}
+    try:
+        cursor = conn.cursor()
+        has_009 = _has_meta_009(conn)
+        cur_epoch = _current_reset_epoch(cursor, lock_mode="FOR SHARE") if has_009 else 0
+        if base_reset_epoch is not None and int(base_reset_epoch) != cur_epoch:
+            conn.rollback()
+            return {
+                "success": False,
+                "conflict": True,
+                "stale_epoch": True,
+                "reason": "reset_epoch_mismatch",
+                "error": "Meta data reset occurred during AI inference; stale write rejected",
+                "current_reset_epoch": cur_epoch,
+            }
+
+        cursor.execute("SELECT * FROM format_archetype_briefs WHERE combo_key = %s FOR UPDATE", (key,))
+        existing = cursor.fetchone()
+        if not existing:
+            conn.rollback()
+            return {
+                "success": False,
+                "conflict": True,
+                "reason": "brief_missing",
+                "error": "Target brief does not exist (refusing AI resurrection)",
+            }
+
+        cur_rev = int(existing.get("revision") or 1) if has_009 else 1
+        clean_proposal = dict(proposal or {})
+        clean_proposal["verified"] = False
+        clean_proposal["source"] = "model"
+        clean_proposal["proposal"] = True
+        clean_proposal["proposed_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+        clean_proposal["base_revision"] = base_revision if base_revision is not None else cur_rev
+        clean_proposal["reset_epoch"] = cur_epoch
+
+        revision_drifted = base_revision is not None and int(base_revision) != cur_rev
+        is_human_protected = bool(existing.get("verified")) or existing.get("analysis_source") in ("human", "gold")
+
+        if revision_drifted:
+            # Human edited the brief while AI was inferring -> reject overwrite & record conflict proposal!
+            if has_009:
+                cursor.execute(
+                    """
+                    UPDATE format_archetype_briefs
+                    SET pending_proposal = %s::jsonb,
+                        proposal_base_revision = %s,
+                        proposal_reset_epoch = %s,
+                        proposal_status = 'conflict',
+                        proposal_created_at = CURRENT_TIMESTAMP
+                    WHERE combo_key = %s
+                    RETURNING *
+                    """,
+                    (
+                        json.dumps(clean_proposal, ensure_ascii=False, default=str),
+                        int(base_revision),
+                        cur_epoch,
+                        key,
+                    ),
+                )
+                row = cursor.fetchone()
+                conn.commit()
+            else:
+                conn.rollback()
+                row = existing
+            return {
+                "success": False,
+                "conflict": True,
+                "reason": "revision_conflict",
+                "error": f"Human edit occurred during AI inference (base={base_revision}, current={cur_rev})",
+                "current_revision": cur_rev,
+                "proposal": clean_proposal,
+                "brief": _serialize_brief_row(row),
+            }
+
+        # Same revision: store proposal (never verified=True, never overwriting human analysis!).
+        if has_009:
+            cursor.execute(
+                """
+                UPDATE format_archetype_briefs
+                SET pending_proposal = %s::jsonb,
+                    proposal_base_revision = %s,
+                    proposal_reset_epoch = %s,
+                    proposal_status = 'pending',
+                    proposal_created_at = CURRENT_TIMESTAMP,
+                    analysis_source = CASE WHEN analysis_source = 'machine' THEN 'model' ELSE analysis_source END,
+                    verified = CASE WHEN analysis_source IN ('human', 'gold') THEN verified ELSE FALSE END
+                WHERE combo_key = %s AND revision = %s
+                RETURNING *
+                """,
+                (
+                    json.dumps(clean_proposal, ensure_ascii=False, default=str),
+                    cur_rev,
+                    cur_epoch,
+                    key,
+                    cur_rev,
+                ),
+            )
+            row = cursor.fetchone()
+            _record_brief_revision(
+                cursor,
+                combo_key=key,
+                revision=cur_rev,
+                reset_epoch=cur_epoch,
+                source="model",
+                verified=False,
+                actor=actor,
+                note=note or "ai proposal",
+                label_zh=row.get("label_zh") or "",
+                analysis=clean_proposal,
+            )
+            conn.commit()
+            return {
+                "success": True,
+                "proposal_only": True,
+                "human_protected": is_human_protected,
+                "proposal": clean_proposal,
+                "brief": _serialize_brief_row(row),
+            }
+
+        conn.rollback()
+        return {"success": False, "error": "Migration 009 required for brief proposals"}
+    except Exception as exc:
+        conn.rollback()
+        return {"success": False, "error": str(exc)}
+    finally:
+        conn.close()
+
+
+def accept_brief_proposal(combo_key: str, *, actor: str = "admin", base_revision: int | None = None) -> dict[str, Any]:
+    """Human reviewer approves a stored AI proposal, promoting it to human-verified revision."""
+    current = get_brief(combo_key)
+    if not current.get("success"):
+        return current
+    brief = current["brief"]
+    proposal = brief.get("pending_proposal")
+    if not isinstance(proposal, dict) or not proposal:
+        return {"success": False, "error": "No pending AI proposal to accept"}
+    clean = {k: v for k, v in proposal.items() if k not in ("proposal", "proposed_at", "base_revision", "reset_epoch")}
+    return update_brief(
+        combo_key,
+        analysis=clean,
+        label_zh=brief.get("label_zh"),
+        note="accepted ai proposal",
+        source="human",
+        actor=actor,
+        base_revision=base_revision if base_revision is not None else brief.get("revision"),
+        expected_reset_epoch=brief.get("reset_epoch"),
+    )
 
 
 def _message_text(message: Any) -> str:
@@ -781,12 +1331,31 @@ def _extract_json_object(text: str) -> dict[str, Any] | None:
     return None
 
 
+def _snapshot_brief_for_ai(combo_key: str) -> tuple[dict[str, Any] | None, int, int]:
+    """Read brief + (revision, reset_epoch) in a short read transaction before AI inference."""
+    conn = database.get_db_connection()
+    if not conn:
+        return None, 0, 0
+    try:
+        cursor = conn.cursor()
+        epoch = _current_reset_epoch(cursor) if _has_meta_009(conn) else 0
+        cursor.execute("SELECT * FROM format_archetype_briefs WHERE combo_key = %s", (combo_key,))
+        row = cursor.fetchone()
+        if not row:
+            return None, 0, epoch
+        brief = _serialize_brief_row(row)
+        return brief, int(brief.get("revision") or 1), epoch
+    finally:
+        conn.close()
+
+
 def revise_brief_with_ai(combo_key: str, message: str) -> dict[str, Any]:
-    """Ask the chat model to propose an analysis patch, then save it."""
+    """Ask the chat model to propose an analysis patch, then store as unverified proposal (P0-14)."""
     from services.ai_assistant.client import AIClientError, AIConfigError, chat_message
 
-    current = get_brief(combo_key)
-    brief = current.get("brief") if current.get("success") else {"combo_key": combo_key, "analysis": {}, "label_zh": combo_key}
+    brief, base_revision, base_epoch = _snapshot_brief_for_ai(combo_key)
+    if not brief:
+        return {"success": False, "error": "brief not found"}
     analysis = brief.get("analysis") if isinstance(brief.get("analysis"), dict) else {}
     prompt = [
         {
@@ -812,6 +1381,7 @@ def revise_brief_with_ai(combo_key: str, message: str) -> dict[str, Any]:
     ]
     raw_text = ""
     last_error = ""
+    parsed = None
     for use_format in (True, False):
         try:
             msg = chat_message(
@@ -830,37 +1400,51 @@ def revise_brief_with_ai(combo_key: str, message: str) -> dict[str, Any]:
                 continue
             if not use_format:
                 return {"success": False, "error": last_error}
-    else:
-        parsed = None
 
     if not parsed:
-        # Keep the user's correction instead of dying on format.
         parsed = {
             "tempo_note": analysis.get("tempo_note") or "",
             "quirks": analysis.get("quirks") or [],
             "combo_lines": analysis.get("combo_lines") or [],
             "note": message,
-            "reply": "模型無出到完整 JSON，已把你嘅指示寫入備註，請再檢查傷害線。",
+            "reply": "模型無出到完整 JSON，已把你嘅指示整理為草稿提案，請人手覆核。",
         }
         if last_error:
             parsed["reply"] += f"（{last_error[:120]}）"
 
-    reply = str(parsed.get("reply") or parsed.get("note") or "已按你嘅指示更新分析")
+    reply = str(parsed.get("reply") or parsed.get("note") or "已產生 AI 修改提案，待人工覆核")
     parsed["reply"] = reply
-    saved = update_brief(combo_key, analysis=parsed, label_zh=brief.get("label_zh"), note=f"ai: {message[:180]}")
+    saved = propose_brief_update(
+        combo_key,
+        parsed,
+        base_revision=base_revision,
+        base_reset_epoch=base_epoch,
+        note=f"ai revise: {message[:180]}",
+    )
     saved["proposal"] = parsed
     saved["reply"] = reply
     saved["raw"] = raw_text[:500]
     return saved
 
 
-def run_monthly_briefs(days: int = 30, quota: int = 20, fmt: str = "standard") -> dict[str, Any]:
-    """Fill up to `quota` NEW combo briefs from current window ranking. Never re-analyze stored keys."""
-    field = build_field_stats(days=days, fmt=fmt, use_cache=False)
+def run_monthly_briefs(
+    days: int = 30,
+    quota: int = 20,
+    fmt: str = "standard",
+    *,
+    auto_annotate: bool = True,
+    reference_date: date | None = None,
+) -> dict[str, Any]:
+    """Fill up to `quota` NEW briefs and refresh machine profiles WITHOUT overwriting human analysis.
+
+    Refreshes format_window_cache AFTER briefs commit so has_brief is immediately same-generation.
+    """
+    field = build_field_stats(days=days, fmt=fmt, use_cache=False, write_cache=False, reference_date=reference_date)
     if not field.get("success"):
         return field
-    month = date.today().strftime("%Y-%m")
+    month = (reference_date or _business_today()).strftime("%Y-%m")
     combinations = field.get("combinations") or []
+    sample_version = str(field.get("version_stamp") or "")
     conn = database.get_db_connection()
     if not conn:
         return {"success": False, "error": "database unavailable"}
@@ -868,75 +1452,166 @@ def run_monthly_briefs(days: int = 30, quota: int = 20, fmt: str = "standard") -
     skipped = []
     try:
         cursor = conn.cursor()
+        has_009 = _has_meta_009(conn)
+        cur_epoch = _current_reset_epoch(cursor, lock_mode="FOR SHARE") if has_009 else 0
         cursor.execute("SELECT combo_key FROM format_archetype_briefs")
         existing = {row["combo_key"] for row in cursor.fetchall() or []}
         slots = max(1, min(int(quota or 20), 20))
+
         for rank, combo in enumerate(combinations, start=1):
             key = combo["combo_key"]
-            if key in existing:
-                cursor.execute(
-                    """
-                    UPDATE format_archetype_briefs
-                    SET last_seen_month = %s, last_rank = %s, last_share = %s, last_n = %s, updated_at = CURRENT_TIMESTAMP
-                    WHERE combo_key = %s
-                    """,
-                    (month, rank, combo.get("share"), combo.get("n"), key),
-                )
-                skipped.append({"combo_key": key, "label_zh": combo.get("label_zh"), "reason": "already_analyzed", "rank": rank})
-                continue
-            if len(created) >= slots:
-                continue
             sample_id = combo.get("sample_deck_id")
             grouped = _fetch_pokemon_cards(cursor, [sample_id] if sample_id else [])
             cards = grouped.get(str(sample_id) or "") or []
             classified = classify_pokemon_lines(cards) if cards else combo
             profile = _profile_from_cards(cards, classified)
+            profile_version = hashlib.sha256(
+                json.dumps(profile, ensure_ascii=False, sort_keys=True, default=str).encode("utf-8")
+            ).hexdigest()[:16]
+
+            if key in existing:
+                # P1-18: Refresh machine profile/stats ONLY — NEVER overwrite human analysis or verified flags!
+                if has_009:
+                    cursor.execute(
+                        """
+                        UPDATE format_archetype_briefs
+                        SET last_seen_month = %s,
+                            last_rank = %s,
+                            last_share = %s,
+                            last_n = %s,
+                            sample_deck_ids = CASE WHEN %s <> '' THEN %s::jsonb ELSE sample_deck_ids END,
+                            profile = CASE WHEN %s THEN %s::jsonb ELSE profile END,
+                            profile_version = %s,
+                            sample_version = %s,
+                            updated_at = CURRENT_TIMESTAMP
+                        WHERE combo_key = %s
+                        """,
+                        (
+                            month,
+                            rank,
+                            combo.get("share"),
+                            combo.get("n"),
+                            str(sample_id or ""),
+                            json.dumps([sample_id] if sample_id else [], ensure_ascii=False),
+                            bool(cards),
+                            json.dumps(profile, ensure_ascii=False, default=str),
+                            profile_version,
+                            sample_version,
+                            key,
+                        ),
+                    )
+                else:
+                    cursor.execute(
+                        """
+                        UPDATE format_archetype_briefs
+                        SET last_seen_month = %s, last_rank = %s, last_share = %s, last_n = %s,
+                            profile = CASE WHEN %s THEN %s::jsonb ELSE profile END,
+                            updated_at = CURRENT_TIMESTAMP
+                        WHERE combo_key = %s
+                        """,
+                        (
+                            month,
+                            rank,
+                            combo.get("share"),
+                            combo.get("n"),
+                            bool(cards),
+                            json.dumps(profile, ensure_ascii=False, default=str),
+                            key,
+                        ),
+                    )
+                skipped.append({"combo_key": key, "label_zh": combo.get("label_zh"), "reason": "profile_refreshed", "rank": rank})
+                continue
+
+            if len(created) >= slots:
+                continue
+
             analysis = {
-                "source": "full_skill_catalog",
+                "source": "machine",
                 "tempo_note": None,
                 "combo_lines": profile.get("skill_catalog") or [],
                 "pokemon_kits": profile.get("pokemon_kits") or [],
                 "verified": False,
                 "note": "已列出代表牌表每張寶可夢嘅特性同招式全文（含穿備戰等效果）。尚未判斷邊條先係主打點。",
             }
-            cursor.execute(
-                """
-                INSERT INTO format_archetype_briefs (
-                    combo_key, label, label_zh, first_month, last_seen_month,
-                    last_rank, last_share, last_n, sample_deck_ids, profile, analysis
-                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb, %s::jsonb, %s::jsonb)
-                """,
-                (
-                    key, combo.get("label"), combo.get("label_zh"), month, month,
-                    rank, combo.get("share"), combo.get("n"),
-                    json.dumps([sample_id] if sample_id else [], ensure_ascii=False),
-                    json.dumps(profile, ensure_ascii=False, default=str),
-                    json.dumps(analysis, ensure_ascii=False, default=str),
-                ),
+            if has_009:
+                cursor.execute(
+                    """
+                    INSERT INTO format_archetype_briefs (
+                        combo_key, label, label_zh, first_month, last_seen_month,
+                        last_rank, last_share, last_n, sample_deck_ids, profile, analysis,
+                        revision, reset_epoch, analysis_source, verified, profile_version, sample_version
+                    ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb, %s::jsonb, %s::jsonb,
+                              1, %s, 'machine', FALSE, %s, %s)
+                    """,
+                    (
+                        key, combo.get("label"), combo.get("label_zh"), month, month,
+                        rank, combo.get("share"), combo.get("n"),
+                        json.dumps([sample_id] if sample_id else [], ensure_ascii=False),
+                        json.dumps(profile, ensure_ascii=False, default=str),
+                        json.dumps(analysis, ensure_ascii=False, default=str),
+                        cur_epoch, profile_version, sample_version,
+                    ),
+                )
+            else:
+                cursor.execute(
+                    """
+                    INSERT INTO format_archetype_briefs (
+                        combo_key, label, label_zh, first_month, last_seen_month,
+                        last_rank, last_share, last_n, sample_deck_ids, profile, analysis
+                    ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb, %s::jsonb, %s::jsonb)
+                    """,
+                    (
+                        key, combo.get("label"), combo.get("label_zh"), month, month,
+                        rank, combo.get("share"), combo.get("n"),
+                        json.dumps([sample_id] if sample_id else [], ensure_ascii=False),
+                        json.dumps(profile, ensure_ascii=False, default=str),
+                        json.dumps(analysis, ensure_ascii=False, default=str),
+                    ),
+                )
+            _record_brief_revision(
+                cursor,
+                combo_key=key,
+                revision=1,
+                reset_epoch=cur_epoch,
+                source="machine",
+                verified=False,
+                actor="system",
+                note="monthly brief init",
+                label_zh=combo.get("label_zh") or "",
+                analysis=analysis,
             )
             created.append({"combo_key": key, "label_zh": combo.get("label_zh"), "rank": rank, "share_pct": combo.get("share_pct")})
             existing.add(key)
+
         conn.commit()
-        created_keys = [row["combo_key"] for row in created]
-        annotate_status = start_brief_annotations(created_keys)
-        return {
-            "success": True,
-            "month": month,
-            "window": field.get("window"),
-            "quota": slots,
-            "created": created,
-            "skipped_existing": skipped[:40],
-            "created_count": len(created),
-            "skipped_count": len(skipped),
-            "annotate": annotate_status,
-        }
     except Exception as exc:
         conn.rollback()
         return {"success": False, "error": str(exc)}
     finally:
         conn.close()
 
-
+    # P1-18: Rebuild window cache AFTER briefs are committed so has_brief is immediately true!
+    refreshed_field = build_field_stats(
+        days=days, fmt=fmt, use_cache=False, write_cache=True, reference_date=reference_date
+    )
+    created_keys = [row["combo_key"] for row in created]
+    annotate_status = start_brief_annotations(created_keys) if (auto_annotate and created_keys) else {
+        "running": False,
+        "total": 0,
+        "message": "沒有新 brief 需要 AI 整理",
+    }
+    return {
+        "success": True,
+        "month": month,
+        "window": refreshed_field.get("window") if refreshed_field.get("success") else field.get("window"),
+        "version_stamp": refreshed_field.get("version_stamp") if refreshed_field.get("success") else sample_version,
+        "quota": slots,
+        "created": created,
+        "skipped_existing": skipped[:40],
+        "created_count": len(created),
+        "skipped_count": len(skipped),
+        "annotate": annotate_status,
+    }
 
 
 _ANNOTATE_LOCK = threading.Lock()
@@ -946,6 +1621,7 @@ _ANNOTATE_JOB: dict[str, Any] = {
     "total": 0,
     "done": 0,
     "failed": 0,
+    "conflicts": 0,
     "current": "",
     "last_key": "",
     "last_ok": False,
@@ -979,56 +1655,75 @@ def start_brief_annotations(combo_keys: list[str]) -> dict[str, Any]:
             payload["queued"] = list(_ANNOTATE_QUEUE)
             payload["started"] = True
             return payload
+        _ANNOTATE_QUEUE.clear()
+        _ANNOTATE_QUEUE.extend(keys)
         _ANNOTATE_JOB.update({
             "running": True,
             "total": len(keys),
             "done": 0,
             "failed": 0,
+            "conflicts": 0,
             "current": keys[0],
             "last_key": "",
             "last_ok": False,
             "last_error": "",
             "last_reply": "",
             "message": f"準備整理 {len(keys)} 份 brief",
-            "log": [{"at": datetime.utcnow().isoformat(timespec="seconds") + "Z", "step": "start", "text": f"開始整理 {len(keys)} 套", "error": "", "raw": ""}],
+            "log": [{
+                "at": datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z"),
+                "step": "start",
+                "text": f"開始整理 {len(keys)} 套",
+                "error": "",
+                "raw": "",
+            }],
         })
-    threading.Thread(target=_annotate_worker, args=(keys,), daemon=True).start()
+    threading.Thread(target=_annotate_worker, daemon=True).start()
     status = get_annotate_status()
     status["started"] = True
     return status
 
 
-def _annotate_worker(combo_keys: list[str]) -> None:
-    pending = list(combo_keys)
-    while pending:
-        key = pending.pop(0)
+def _annotate_worker() -> None:
+    """Single-lock queue drain with guaranteed outermost finally convergence (P1-18)."""
+    try:
+        while True:
+            with _ANNOTATE_LOCK:
+                if not _ANNOTATE_QUEUE:
+                    _ANNOTATE_JOB["running"] = False
+                    _ANNOTATE_JOB["current"] = ""
+                    _ANNOTATE_JOB["message"] = (
+                        f"AI 整理完成：成功 {_ANNOTATE_JOB['done']}，衝突 {_ANNOTATE_JOB['conflicts']}，失敗 {_ANNOTATE_JOB['failed']}"
+                    )
+                    return
+                key = _ANNOTATE_QUEUE.pop(0)
+                _ANNOTATE_JOB["current"] = key
+                _ANNOTATE_JOB["message"] = f"AI 三步整理中：{key}"
+            try:
+                result = annotate_brief_with_ai(key)
+            except Exception as exc:
+                result = {"success": False, "error": str(exc)}
+            with _ANNOTATE_LOCK:
+                _ANNOTATE_JOB["last_key"] = key
+                _ANNOTATE_JOB["last_ok"] = bool(result.get("success"))
+                _ANNOTATE_JOB["last_error"] = "" if result.get("success") else str(result.get("error") or "整理失敗")
+                _ANNOTATE_JOB["last_reply"] = str(result.get("reply") or "")
+                if result.get("success"):
+                    _ANNOTATE_JOB["done"] += 1
+                elif result.get("conflict"):
+                    _ANNOTATE_JOB["conflicts"] += 1
+                    _ANNOTATE_JOB["message"] = _ANNOTATE_JOB["last_error"]
+                else:
+                    _ANNOTATE_JOB["failed"] += 1
+                    _ANNOTATE_JOB["message"] = _ANNOTATE_JOB["last_error"]
+    finally:
         with _ANNOTATE_LOCK:
-            _ANNOTATE_JOB["current"] = key
-            _ANNOTATE_JOB["message"] = f"AI 三步整理中：{key}"
-        result = annotate_brief_with_ai(key)
-        with _ANNOTATE_LOCK:
-            _ANNOTATE_JOB["last_key"] = key
-            _ANNOTATE_JOB["last_ok"] = bool(result.get("success"))
-            _ANNOTATE_JOB["last_error"] = "" if result.get("success") else str(result.get("error") or "整理失敗")
-            _ANNOTATE_JOB["last_reply"] = str(result.get("reply") or "")
-            if result.get("success"):
-                _ANNOTATE_JOB["done"] += 1
-            else:
-                _ANNOTATE_JOB["failed"] += 1
-                _ANNOTATE_JOB["message"] = _ANNOTATE_JOB["last_error"]
-            pending.extend(_ANNOTATE_QUEUE)
-            _ANNOTATE_QUEUE.clear()
-    with _ANNOTATE_LOCK:
-        _ANNOTATE_JOB["running"] = False
-        _ANNOTATE_JOB["current"] = ""
-        _ANNOTATE_JOB["message"] = (
-            f"AI 整理完成：成功 {_ANNOTATE_JOB['done']}，失敗 {_ANNOTATE_JOB['failed']}"
-        )
+            _ANNOTATE_JOB["running"] = False
+            _ANNOTATE_JOB["current"] = ""
 
 
 def append_annotate_log(step: str, text: str, error: str = "", raw: str = "") -> None:
     entry = {
-        "at": datetime.utcnow().isoformat(timespec="seconds") + "Z",
+        "at": datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z"),
         "step": step,
         "text": text,
         "error": error,
@@ -1200,7 +1895,6 @@ def _ai_json(system: str, payload: dict[str, Any], tool: dict[str, Any] | None =
     return None, raw_text, last_error
 
 
-
 def _infer_roles_from_kits(profile: dict[str, Any]) -> dict[str, Any]:
     """Tag ability vs attack focus from card text. Never crown printed 200 as the finisher."""
     kits = profile.get("pokemon_kits") or profile.get("attackers") or []
@@ -1287,8 +1981,7 @@ def _infer_roles_from_kits(profile: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-
-def gold_brief_path(combo_key: str) -> "Any":
+def gold_brief_path(combo_key: str) -> Any:
     from pathlib import Path
     root = Path(__file__).resolve().parent / "gold"
     return root / f"{combo_key}.json"
@@ -1309,8 +2002,11 @@ def apply_gold_brief(combo_key: str) -> dict[str, Any] | None:
     gold = load_gold_brief(combo_key)
     if not gold:
         return None
-    current = get_brief(combo_key)
-    brief = current.get("brief") if current.get("success") else {"combo_key": combo_key, "analysis": {}, "label_zh": combo_key}
+    brief, base_rev, base_epoch = _snapshot_brief_for_ai(combo_key)
+    if not brief:
+        return None
+    if brief.get("analysis_source") == "human" and brief.get("verified"):
+        return None
     analysis = brief.get("analysis") if isinstance(brief.get("analysis"), dict) else {}
     merged = dict(analysis)
     merged["pokemon_roles"] = gold.get("roles") or []
@@ -1319,25 +2015,32 @@ def apply_gold_brief(combo_key: str) -> dict[str, Any] | None:
     merged["advantages"] = gold.get("advantages") or []
     merged["weaknesses"] = gold.get("weaknesses") or []
     merged["reply"] = gold.get("reply") or "已套用人手金標準"
-    merged["source"] = "gold_brief"
     merged["annotated"] = True
-    merged["verified"] = True
-    saved = update_brief(combo_key, analysis=merged, label_zh=brief.get("label_zh"), note="gold brief overlay")
+    saved = update_brief(
+        combo_key,
+        analysis=merged,
+        label_zh=brief.get("label_zh"),
+        note="gold brief overlay",
+        source="gold",
+        actor="gold",
+        base_revision=base_rev,
+        expected_reset_epoch=base_epoch,
+    )
     saved["reply"] = merged["reply"]
     saved["gold"] = True
     return saved
 
 
 def annotate_brief_with_ai(combo_key: str) -> dict[str, Any]:
-    """3-step pipeline: roles -> kill/utility lines -> gameplan writeup."""
+    """3-step pipeline: roles -> kill/utility lines -> gameplan proposal (P0-14)."""
     gold_hit = apply_gold_brief(combo_key)
     if gold_hit:
         append_annotate_log("gold", f"套用人手金標準：{combo_key}")
         return gold_hit
-    current = get_brief(combo_key)
-    if not current.get("success"):
-        return current
-    brief = current["brief"]
+
+    brief, base_revision, base_epoch = _snapshot_brief_for_ai(combo_key)
+    if not brief:
+        return {"success": False, "error": "brief not found"}
     analysis = brief.get("analysis") if isinstance(brief.get("analysis"), dict) else {}
     profile = brief.get("profile") if isinstance(brief.get("profile"), dict) else {}
     catalog = analysis.get("combo_lines") or profile.get("skill_catalog") or []
@@ -1370,7 +2073,6 @@ def annotate_brief_with_ai(combo_key: str) -> dict[str, Any]:
     if not roles:
         append_annotate_log("roles", "步驟 1 失敗", err1 or "角色分類失敗", raw1)
         return {"success": False, "error": err1 or "角色分類失敗", "combo_key": combo_key, "raw": raw1[:800]}
-    # Hints only. Do not overwrite the model with a single-deck lock.
 
     append_annotate_log(
         "roles",
@@ -1414,47 +2116,84 @@ def annotate_brief_with_ai(combo_key: str) -> dict[str, Any]:
         return {"success": False, "error": err3 or "打法整理失敗", "combo_key": combo_key, "raw": raw3[:800], "roles": roles, "kill_lines": lines}
     append_annotate_log("writeup", str(writeup.get("reply") or "步驟 3 完成"), raw=json.dumps(writeup, ensure_ascii=False, default=str)[:800])
 
-    merged = dict(analysis)
-    merged["pokemon_roles"] = roles.get("roles") if isinstance(roles, dict) else roles
-    merged["role_groups"] = {
+    proposal = dict(analysis)
+    proposal["pokemon_roles"] = roles.get("roles") if isinstance(roles, dict) else roles
+    proposal["role_groups"] = {
         "main_attackers": roles.get("main_attackers") if isinstance(roles, dict) else [],
         "tools": roles.get("tools") if isinstance(roles, dict) else [],
         "engines": roles.get("engines") if isinstance(roles, dict) else [],
         "techs": roles.get("techs") if isinstance(roles, dict) else [],
     }
-    merged["kill_lines"] = lines.get("kill_lines") if isinstance(lines, dict) else lines
+    proposal["kill_lines"] = lines.get("kill_lines") if isinstance(lines, dict) else lines
     for field in ("gameplan", "advantages", "weaknesses", "tempo_note", "reply"):
         if field in writeup:
-            merged[field] = writeup[field]
-    merged["pipeline"] = ["roles", "kill_lines", "writeup"]
-    merged["source"] = "catalog+role+kill+writeup"
-    merged["annotated"] = True
+            proposal[field] = writeup[field]
+    proposal["pipeline"] = ["roles", "kill_lines", "writeup"]
+    proposal["annotated"] = True
+    proposal["verified"] = False
+    proposal["source"] = "model"
     with _ANNOTATE_LOCK:
-        merged["pipeline_log"] = list(_ANNOTATE_JOB.get("log") or [])[-20:]
-    saved = update_brief(combo_key, analysis=merged, label_zh=brief.get("label_zh"), note="ai pipeline roles/kills/writeup")
-    saved["reply"] = writeup.get("reply") or "已完成三角色分類、斬殺線同打法整理"
+        proposal["pipeline_log"] = list(_ANNOTATE_JOB.get("log") or [])[-20:]
+
+    saved = propose_brief_update(
+        combo_key,
+        proposal,
+        base_revision=base_revision,
+        base_reset_epoch=base_epoch,
+        note="ai pipeline roles/kills/writeup",
+    )
+    saved["reply"] = writeup.get("reply") or "已完成三步整理提案（待人工覆核）"
     return saved
 
 
-def reset_meta_data() -> dict[str, Any]:
-    """Wipe cached field stats and all stored briefs. Limitless decklists stay."""
+def reset_meta_data(*, actor: str = "admin") -> dict[str, Any]:
+    """Exclusive reset: snapshot backup, increment reset_epoch, wipe briefs & cache (P0-14)."""
     conn = database.get_db_connection()
     if not conn:
         return {"success": False, "error": "database unavailable"}
     try:
         cursor = conn.cursor()
-        cursor.execute("SELECT COUNT(*) AS n FROM format_archetype_briefs")
-        briefs = int((cursor.fetchone() or {}).get("n") or 0)
+        has_009 = _has_meta_009(conn)
+        cur_epoch = _current_reset_epoch(cursor, lock_mode="FOR UPDATE") if has_009 else 0
+
+        cursor.execute("SELECT * FROM format_archetype_briefs ORDER BY combo_key FOR UPDATE")
+        brief_rows = [_serialize_brief_row(r) for r in cursor.fetchall() or []]
         cursor.execute("SELECT COUNT(*) AS n FROM format_window_cache")
         caches = int((cursor.fetchone() or {}).get("n") or 0)
-        cursor.execute("TRUNCATE format_archetype_briefs")
-        cursor.execute("TRUNCATE format_window_cache")
+
+        new_epoch = cur_epoch + 1
+        backup_id = None
+        if has_009:
+            cursor.execute(
+                """
+                INSERT INTO format_meta_reset_backups (reset_epoch, actor, briefs_json, cache_count)
+                VALUES (%s, %s, %s::jsonb, %s)
+                RETURNING id
+                """,
+                (new_epoch, str(actor or ""), json.dumps(brief_rows, ensure_ascii=False, default=str), caches),
+            )
+            backup_id = (cursor.fetchone() or {}).get("id")
+            cursor.execute(
+                """
+                UPDATE format_meta_state
+                SET reset_epoch = %s, last_reset_at = CURRENT_TIMESTAMP, last_reset_by = %s
+                WHERE id = 1
+                """,
+                (new_epoch, str(actor or "")),
+            )
+
+        cursor.execute("DELETE FROM format_archetype_briefs")
+        cursor.execute("DELETE FROM format_window_cache")
         conn.commit()
+        with _ANNOTATE_LOCK:
+            _ANNOTATE_QUEUE.clear()
         return {
             "success": True,
-            "deleted_briefs": briefs,
+            "reset_epoch": new_epoch,
+            "backup_id": backup_id,
+            "deleted_briefs": len(brief_rows),
             "deleted_caches": caches,
-            "message": f"已清空 {briefs} 份 brief 同 {caches} 份統計快取。Limitless 牌表未刪。",
+            "message": f"已清空 {len(brief_rows)} 份 brief 同 {caches} 份統計快取（已備份，epoch={new_epoch}）。Limitless 牌表未刪。",
         }
     except Exception as exc:
         conn.rollback()

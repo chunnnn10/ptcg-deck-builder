@@ -99,6 +99,8 @@ def _logic_from_row(row):
             "validation_errors": row.get('validation_errors') or [],
         }
     if row.get('logic_json'):
+        if isinstance(row['logic_json'], dict):
+            return row['logic_json']
         try:
             return json.loads(row['logic_json'])
         except Exception:
@@ -573,12 +575,34 @@ def _verify(cursor, bundle):
         'update_cursors': 'source,next_page',
         'update_host_limits': 'host,next_at,permits',
         'auto_update_runs': 'id,run_id,attempt,service,kind,success,message,started_at,finished_at,stats_json,failure_count',
-        'imported_decks': 'card_list,updated_at',
-        'limitless_deck_cards': 'deck_id,mode,language,binding_source',
+        'imported_decks': 'card_list,updated_at,list_updated_at,detail_updated_at,detail_generation,detail_status,raw_detail_json,detail_error',
+        'shop_detail_queue': 'deck_code,source,state,attempts,last_error,raw_payload,enqueued_at,updated_at,retry_at',
+        'shop_source_bounds': 'source_path,known_pages,per_page,last_page_count,known_total,probe_status,last_verified_at,last_checked_at,last_error',
+        'deck_search_index_staging': 'generation,deck_id,card_name,count',
+        'deck_search_index_state': 'id,active_generation,rebuilt_at',
+        'limitless_deck_cards': 'deck_id,mode,language,binding_source,generation,binding_confidence',
+        'limitless_deck_snapshots': 'deck_id,mode,language,generation,raw_hash,card_count,line_count,status,gap_reason,fetched_at',
+        'limitless_deck_staging': 'deck_id,mode,language,generation,raw_hash,title,raw_text,cards_json,staged_at',
+        'limitless_tournament_deck_entries': 'entry_id,tournament_id,deck_id,is_active,retired_at,snapshot_generation',
+        'format_meta_state': 'id,reset_epoch,last_reset_at,last_reset_by',
+        'format_meta_reset_backups': 'id,reset_epoch,actor,briefs_json,cache_count,created_at',
+        'format_brief_revisions': 'id,combo_key,revision,reset_epoch,source,verified,actor,note,label_zh,analysis,created_at',
+        'format_archetype_briefs': ('combo_key,revision,reset_epoch,analysis_source,verified,verified_by,verified_at,'
+                                    'pending_proposal,proposal_base_revision,proposal_reset_epoch,proposal_status,'
+                                    'proposal_created_at,profile_version,sample_version'),
+        'format_window_cache': 'cache_key,payload,computed_at,version_stamp,reset_epoch',
+        'card_role_label_progress': 'card_id,processed_at,attempt_count,card_text_hash,model_version,rules_version,outcome,last_error',
+        'card_role_tags': 'id,card_id,role,status,reviewed_by,card_text_hash,model_version,rules_version',
+        'regulation_state': 'id,version,updated_at',
+        'ai_embedding_cursors': 'source_key,last_key,regulation_version,model,completed_at,updated_at',
+        'data_health_reports': 'id,trigger,needs_repair,acknowledged,repair_started,data_generation,probes_json,repair_plan_json',
     }.items():
         cursor.execute(f'SELECT {columns} FROM {table} LIMIT 0')
     for index in ('uq_current_logic','uq_card_promotion','idx_identity_pending','uq_update_job_slot','uq_update_job_idempotency','uq_deck_search_index_deck_card',
-                  'idx_update_job_active','idx_id_mapping_confidence','idx_jp_expansion_sets_card_set_code'):
+                  'idx_update_job_active','idx_id_mapping_confidence','idx_jp_expansion_sets_card_set_code',
+                  'idx_imported_decks_detail_status','idx_shop_detail_queue_state_updated','idx_dsi_staging_gen_deck',
+                  'idx_limitless_deck_cards_gen','idx_limitless_snapshots_status','idx_limitless_entries_active',
+                  'idx_format_brief_revisions_key'):
         cursor.execute('SELECT 1 FROM pg_index WHERE indexrelid=%s::regclass AND indisvalid', (index,))
         if not cursor.fetchone():
             raise RuntimeError(f'Missing required index {index}')

@@ -61,12 +61,20 @@ function useIOManager(deck, addToDeck, currentDeckName, workspaceAPI = null) {
     const limitlessTournamentPage = ref(1);
     const limitlessTournamentTotalPages = ref(1);
     const selectedLimitlessDeck = ref(null);
+    const selectedLimitlessEntry = ref(null);
     const limitlessDetailLoading = ref(false);
     const limitlessCardsLoading = ref(false);
     const limitlessLang = ref("tw");
     const limitlessMode = ref("normal");
     const limitlessImporting = ref(false);
     const limitlessImportMissing = ref([]);
+    let limitlessTournamentSeq = 0;
+    let limitlessDeckSeq = 0;
+    let limitlessCardsSeq = 0;
+    let limitlessComboSeq = 0;
+    let limitlessImportSeq = 0;
+    let jpListSeq = 0;
+    let jpLoadSeq = 0;
     // 手機版 LimitLess 分步瀏覽：'tournaments' | 'decks' | 'detail'（桌面三欄並排不受影響）
     const limitlessMobileTab = ref("tournaments");
     const limitlessField = ref(null);
@@ -111,13 +119,30 @@ function useIOManager(deck, addToDeck, currentDeckName, workspaceAPI = null) {
         };
     };
 
-    const openImportMissingNotice = ({ source = "import", title = "牌組導入", importedCount = 0, missing = [] } = {}) => {
+    const openImportMissingNotice = ({
+        source = "import",
+        title = "牌組導入",
+        importedCount = 0,
+        missing = [],
+        pendingConfirm = false,
+        onConfirm = null,
+    } = {}) => {
         importMissingNotice.value = {
             source,
             title,
             importedCount: Number(importedCount || 0),
-            missing: (missing || []).map(normalizeMissingImportCard)
+            missing: (missing || []).map(normalizeMissingImportCard),
+            pendingConfirm: !!pendingConfirm,
+            onConfirm: typeof onConfirm === "function" ? onConfirm : null,
         };
+    };
+
+    const confirmPendingMissingImport = () => {
+        const notice = importMissingNotice.value;
+        if (!notice) return;
+        const cb = notice.onConfirm;
+        importMissingNotice.value = null;
+        if (typeof cb === "function") cb();
     };
 
     const closeImportMissingNotice = () => {
@@ -268,55 +293,94 @@ function useIOManager(deck, addToDeck, currentDeckName, workspaceAPI = null) {
     };
 
     const openLimitlessTournament = async (tournamentId) => {
+        const seq = ++limitlessTournamentSeq;
         limitlessDecksLoading.value = true;
         selectedLimitlessDeck.value = null;
+        selectedLimitlessEntry.value = null;
         try {
             const params = new URLSearchParams({ q: limitlessDeckSearchQuery.value.trim() });
             const res = await fetch(`/api/limitless-tournaments/${encodeURIComponent(tournamentId)}/decks?${params.toString()}`);
             const data = await res.json();
+            if (seq !== limitlessTournamentSeq) return;
             if (data.success) {
                 selectedLimitlessTournament.value = data.tournament;
                 limitlessDecks.value = data.decks || [];
                 // 手機版自動切到「牌組」頁（桌面三欄無影響）
                 limitlessMobileTab.value = "decks";
-                if (limitlessDecks.value.length) await openLimitlessDeck(limitlessDecks.value[0].deck_id);
+                if (limitlessDecks.value.length) await openLimitlessDeck(limitlessDecks.value[0]);
             }
         } catch (e) {
             console.error(e);
         } finally {
-            limitlessDecksLoading.value = false;
+            if (seq === limitlessTournamentSeq) limitlessDecksLoading.value = false;
         }
     };
 
     const searchLimitlessDecks = (page = 1) => searchLimitlessTournaments(page);
 
-    const openLimitlessDeck = async (deckId) => {
+    const isLimitlessModeAvailable = (mode = limitlessMode.value) => {
+        const detail = selectedLimitlessDeck.value;
+        if (!detail || !detail.deck) return false;
+        const avail = detail.available || {};
+        const hasTw = Boolean(avail.tw && avail.tw[mode]);
+        const hasJp = Boolean(avail.jp && avail.jp[mode]);
+        return hasTw || hasJp;
+    };
+
+    const openLimitlessDeck = async (deckOrEntry) => {
+        const entry = (deckOrEntry && typeof deckOrEntry === "object") ? { ...deckOrEntry } : null;
+        const deckId = entry ? entry.deck_id : deckOrEntry;
+        if (!deckId) return;
+
+        const seq = ++limitlessDeckSeq;
+        limitlessCardsSeq += 1;
+        limitlessComboSeq += 1;
         limitlessDetailLoading.value = true;
+        limitlessCardsLoading.value = false;
         selectedLimitlessDeck.value = null;
+        selectedLimitlessEntry.value = entry;
+        selectedLimitlessCombo.value = null;
+        limitlessImportMissing.value = [];
+
         try {
             const res = await fetch(`/api/limitless-decks/${encodeURIComponent(deckId)}`);
             const data = await res.json();
+            if (seq !== limitlessDeckSeq) return;
             if (data.success) {
+                if (entry && data.deck) {
+                    data.deck = {
+                        ...data.deck,
+                        entry_id: entry.entry_id || data.deck.entry_id,
+                        player_name: entry.player_name || data.deck.player_name,
+                        placement: entry.placement || data.deck.placement,
+                    };
+                }
+                if (!data.cards) data.cards = { tw: {}, jp: {}, en: {} };
                 selectedLimitlessDeck.value = data;
-                if (!selectedLimitlessDeck.value.cards) selectedLimitlessDeck.value.cards = { tw: {}, jp: {}, en: {} };
                 const available = data.available || {};
-                limitlessLang.value = available.tw && available.tw.normal ? "tw" : (available.jp && available.jp.normal ? "jp" : "en");
-                limitlessMode.value = "normal";
-                limitlessImportMissing.value = [];
-                selectedLimitlessCombo.value = null;
+                const nextMode = (available.tw && available.tw.normal) || (available.jp && available.jp.normal) || (available.en && available.en.normal)
+                    ? "normal"
+                    : ((available.tw && available.tw.bling) || (available.jp && available.jp.bling) || (available.en && available.en.bling) ? "bling" : "normal");
+                const nextLang = available.tw && available.tw[nextMode]
+                    ? "tw"
+                    : (available.jp && available.jp[nextMode] ? "jp" : "en");
+                limitlessMode.value = nextMode;
+                limitlessLang.value = nextLang;
                 // 手機版自動切到「牌表」頁（桌面三欄無影響）
                 limitlessMobileTab.value = "detail";
                 await loadLimitlessCards();
+                if (seq !== limitlessDeckSeq) return;
+                const comboSeq = ++limitlessComboSeq;
                 try {
                     const comboRes = await fetch(`/api/limitless-decks/${encodeURIComponent(deckId)}/combo`);
                     const comboData = await comboRes.json();
+                    if (comboSeq !== limitlessComboSeq || seq !== limitlessDeckSeq) return;
+                    if (!selectedLimitlessDeck.value || !selectedLimitlessDeck.value.deck || selectedLimitlessDeck.value.deck.deck_id !== deckId) return;
                     if (comboData.success && comboData.combo) {
                         selectedLimitlessCombo.value = comboData.combo;
-                        if (selectedLimitlessDeck.value && selectedLimitlessDeck.value.deck) {
-                            selectedLimitlessDeck.value.deck.combo_label_zh = comboData.combo.label_zh;
-                            selectedLimitlessDeck.value.deck.combo_label = comboData.combo.label;
-                            selectedLimitlessDeck.value.deck.combo_key = comboData.combo.combo_key;
-                        }
+                        selectedLimitlessDeck.value.deck.combo_label_zh = comboData.combo.label_zh;
+                        selectedLimitlessDeck.value.deck.combo_label = comboData.combo.label;
+                        selectedLimitlessDeck.value.deck.combo_key = comboData.combo.combo_key;
                     }
                 } catch (comboErr) {
                     console.error(comboErr);
@@ -325,15 +389,20 @@ function useIOManager(deck, addToDeck, currentDeckName, workspaceAPI = null) {
                 alert(data.error || "Limitless deck not found");
             }
         } catch (e) {
+            if (seq !== limitlessDeckSeq) return;
             console.error(e);
             alert("Limitless deck load failed");
         } finally {
-            limitlessDetailLoading.value = false;
+            if (seq === limitlessDeckSeq) limitlessDetailLoading.value = false;
         }
     };
 
     const closeLimitlessDeckDetail = () => {
+        limitlessDeckSeq += 1;
+        limitlessCardsSeq += 1;
+        limitlessComboSeq += 1;
         selectedLimitlessDeck.value = null;
+        selectedLimitlessEntry.value = null;
     };
 
     const setLimitlessMobileTab = (tab) => {
@@ -343,19 +412,29 @@ function useIOManager(deck, addToDeck, currentDeckName, workspaceAPI = null) {
     const loadLimitlessCards = async () => {
         const detail = selectedLimitlessDeck.value;
         if (!detail || !detail.deck) return;
+        const deckId = detail.deck.deck_id;
+        const lang = limitlessLang.value;
+        const mode = limitlessMode.value;
         if (!detail.cards) detail.cards = { tw: {}, jp: {}, en: {} };
-        if (!detail.cards[limitlessLang.value]) detail.cards[limitlessLang.value] = {};
-        if (detail.cards[limitlessLang.value][limitlessMode.value]) return;
+        if (!detail.cards[lang]) detail.cards[lang] = {};
+        if (detail.cards[lang][mode]) return;
+
+        const seq = ++limitlessCardsSeq;
         limitlessCardsLoading.value = true;
         try {
-            const params = new URLSearchParams({ language: limitlessLang.value, mode: limitlessMode.value });
-            const res = await fetch(`/api/limitless-decks/${encodeURIComponent(detail.deck.deck_id)}/cards?${params.toString()}`);
+            const params = new URLSearchParams({ language: lang, mode });
+            const res = await fetch(`/api/limitless-decks/${encodeURIComponent(deckId)}/cards?${params.toString()}`);
             const data = await res.json();
-            if (data.success) detail.cards[limitlessLang.value][limitlessMode.value] = data.cards || [];
+            if (seq !== limitlessCardsSeq) return;
+            if (selectedLimitlessDeck.value !== detail || !detail.deck || detail.deck.deck_id !== deckId) return;
+            if (data.success) {
+                if (!detail.cards[lang]) detail.cards[lang] = {};
+                detail.cards[lang][mode] = data.cards || [];
+            }
         } catch (e) {
             console.error(e);
         } finally {
-            limitlessCardsLoading.value = false;
+            if (seq === limitlessCardsSeq) limitlessCardsLoading.value = false;
         }
     };
 
@@ -400,16 +479,34 @@ function useIOManager(deck, addToDeck, currentDeckName, workspaceAPI = null) {
     const nextLimitlessPage = () => { if (limitlessTournamentPage.value < limitlessTournamentTotalPages.value) searchLimitlessTournaments(limitlessTournamentPage.value + 1); };
 
     const importLimitlessDeck = async () => {
-        if (!selectedLimitlessDeck.value || limitlessImporting.value) return;
+        const detail = selectedLimitlessDeck.value;
+        if (!detail || !detail.deck || limitlessImporting.value) return;
+        const mode = limitlessMode.value;
+        if (!isLimitlessModeAvailable(mode)) {
+            alert("目前所選版本的牌表尚未同步，無法匯入");
+            return;
+        }
+        const entry = selectedLimitlessEntry.value;
+        const frozen = {
+            deckId: detail.deck.deck_id,
+            entryId: (entry && entry.entry_id) || detail.deck.entry_id || null,
+            mode,
+            title: detail.deck.title || "LimitLess Deck",
+            tournament: detail.deck.tournament_title || "",
+            player: (entry && entry.player_name) || detail.deck.player_name || "",
+            placement: (entry && entry.placement) || detail.deck.placement || null,
+        };
+        const seq = ++limitlessImportSeq;
         limitlessImporting.value = true;
         limitlessImportMissing.value = [];
         try {
-            const res = await fetch(`/api/limitless-decks/${encodeURIComponent(selectedLimitlessDeck.value.deck.deck_id)}/import`, {
+            const res = await fetch(`/api/limitless-decks/${encodeURIComponent(frozen.deckId)}/import`, {
                 method: "POST",
                 headers: { "Content-Type": "application/json" },
-                body: JSON.stringify({ language: "tw", mode: limitlessMode.value })
+                body: JSON.stringify({ language: "tw", mode: frozen.mode })
             });
             const raw = await res.text();
+            if (seq !== limitlessImportSeq) return;
             let data = {};
             try {
                 data = JSON.parse(raw);
@@ -417,36 +514,48 @@ function useIOManager(deck, addToDeck, currentDeckName, workspaceAPI = null) {
                 throw new Error(`導入失敗 HTTP ${res.status}`);
             }
             if (data.success) {
-                const title = data.name || selectedLimitlessDeck.value.deck.title || "LimitLess Deck";
-                openDeckInTab({
+                const title = data.name || frozen.title;
+                const missing = Array.isArray(data.missing) ? data.missing : [];
+                const payload = {
                     source: "limitless",
                     title,
                     cards: data.deck || [],
                     meta: {
-                        deck_id: selectedLimitlessDeck.value.deck.deck_id,
-                        tournament: selectedLimitlessDeck.value.deck.tournament_title,
-                        player: selectedLimitlessDeck.value.deck.player_name
-                    }
-                }, "匯入 LimitLess 牌組");
-                limitlessImportMissing.value = data.missing || [];
-                if (limitlessImportMissing.value.length) {
+                        deck_id: frozen.deckId,
+                        entry_id: frozen.entryId,
+                        mode: frozen.mode,
+                        tournament: frozen.tournament,
+                        player: frozen.player,
+                        placement: frozen.placement,
+                        missing_cards: missing.map(normalizeMissingImportCard),
+                    },
+                };
+                limitlessImportMissing.value = missing;
+                if (missing.length) {
                     openImportMissingNotice({
                         source: "limitless",
                         title,
                         importedCount: data.imported_count || (data.deck || []).length,
-                        missing: limitlessImportMissing.value
+                        missing,
+                        pendingConfirm: true,
+                        onConfirm: () => {
+                            openDeckInTab(payload, "匯入 LimitLess 牌組");
+                            showLimitlessDeckLibrary.value = false;
+                        },
                     });
                 } else {
+                    openDeckInTab(payload, "匯入 LimitLess 牌組");
                     showLimitlessDeckLibrary.value = false;
                 }
             } else {
                 alert(data.error || "Limitless deck import failed");
             }
         } catch (e) {
+            if (seq !== limitlessImportSeq) return;
             console.error(e);
             alert("Limitless deck import request failed");
         } finally {
-            limitlessImporting.value = false;
+            if (seq === limitlessImportSeq) limitlessImporting.value = false;
         }
     };
 
@@ -697,20 +806,18 @@ function useIOManager(deck, addToDeck, currentDeckName, workspaceAPI = null) {
 
     const openJpDeckLibrary = async () => {
         showJpDeckLibrary.value = true;
-        if (jpDecks.value.length === 0) {
-            jpDeckPage.value = 1;
-            jpDeckSearchQuery.value = "";
-            await searchJpDecks();
-        }
+        await searchJpDecks(jpDeckPage.value || 1);
     };
 
     const searchJpDecks = async (page = 1) => {
+        const seq = ++jpListSeq;
         jpDecksLoading.value = true;
         try {
             const q = encodeURIComponent(jpDeckSearchQuery.value.trim());
             const sort = jpDeckSortMode.value;
             const res = await fetch(`/api/decks/japanese/list?q=${q}&page=${page}&sort=${sort}`);
             const data = await res.json();
+            if (seq !== jpListSeq) return;
             if (data.success) {
                 jpDecks.value = data.decks || [];
                 jpDeckPage.value = data.page || 1;
@@ -720,41 +827,55 @@ function useIOManager(deck, addToDeck, currentDeckName, workspaceAPI = null) {
         } catch (e) {
             console.error(e);
         } finally {
-            jpDecksLoading.value = false;
+            if (seq === jpListSeq) jpDecksLoading.value = false;
         }
     };
 
     const loadJpDeck = async (code) => {
+        const seq = ++jpLoadSeq;
         jpDecksLoading.value = true;
         try {
-            const res = await fetch(`/api/decks/japanese/${code}`);
+            const res = await fetch(`/api/decks/japanese/${encodeURIComponent(code)}`);
             const data = await res.json();
+            if (seq !== jpLoadSeq) return;
             if (data.success) {
                 const title = data.name || `日本牌組 ${code}`;
-                openDeckInTab({
+                const missing = Array.isArray(data.missing_cards) ? data.missing_cards : [];
+                const payload = {
                     source: "japanese",
                     title,
                     cards: data.deck || [],
-                    meta: { code }
-                }, "匯入日本牌組");
-                jpImportMissing.value = data.missing_cards || [];
-                if (jpImportMissing.value.length) {
+                    meta: {
+                        code,
+                        missing_cards: missing.map(normalizeMissingImportCard),
+                    },
+                };
+                jpImportMissing.value = missing;
+                if (missing.length) {
                     openImportMissingNotice({
                         source: "japanese",
                         title,
                         importedCount: data.imported_count || (data.deck || []).length,
-                        missing: jpImportMissing.value
+                        missing,
+                        pendingConfirm: true,
+                        onConfirm: () => {
+                            openDeckInTab(payload, "匯入日本牌組");
+                            showJpDeckLibrary.value = false;
+                        },
                     });
+                } else {
+                    openDeckInTab(payload, "匯入日本牌組");
+                    showJpDeckLibrary.value = false;
                 }
-                showJpDeckLibrary.value = false;
             } else {
                 alert("載入失敗: " + data.error);
             }
         } catch (e) {
+            if (seq !== jpLoadSeq) return;
             console.error(e);
             alert("連線失敗");
         } finally {
-            jpDecksLoading.value = false;
+            if (seq === jpLoadSeq) jpDecksLoading.value = false;
         }
     };
 
@@ -1000,10 +1121,10 @@ function useIOManager(deck, addToDeck, currentDeckName, workspaceAPI = null) {
         selectedLimitlessTournament, limitlessDecks, limitlessDecksLoading, limitlessDeckSearchQuery,
         limitlessDeckSortMode, limitlessDeckRegion, limitlessDeckFormat, limitlessDeckPage,
         limitlessDeckTotalPages, limitlessTournamentPage, limitlessTournamentTotalPages,
-        selectedLimitlessDeck, limitlessDetailLoading, limitlessCardsLoading, limitlessLang,
-        limitlessMode, openLimitlessDeckLibrary, searchLimitlessDecks, openLimitlessDeck,
+        selectedLimitlessDeck, selectedLimitlessEntry, limitlessDetailLoading, limitlessCardsLoading, limitlessLang,
+        limitlessMode, isLimitlessModeAvailable, openLimitlessDeckLibrary, searchLimitlessDecks, openLimitlessDeck,
         searchLimitlessTournaments, openLimitlessTournament, importLimitlessDeck,
-        limitlessImporting, limitlessImportMissing, importMissingNotice, closeImportMissingNotice,
+        limitlessImporting, limitlessImportMissing, importMissingNotice, closeImportMissingNotice, confirmPendingMissingImport,
         limitlessMobileTab, setLimitlessMobileTab,
         limitlessField, limitlessFieldLoading, limitlessFieldDays, loadLimitlessField,
         limitlessPieSlices, limitlessPieGradient, limitlessBriefs, selectedLimitlessCombo,

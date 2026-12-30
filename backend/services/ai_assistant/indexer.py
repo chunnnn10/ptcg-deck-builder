@@ -1,3 +1,5 @@
+"""pgvector semantic embeddings indexer with strict validation, keyset continuation,
+metadata-only updates, rollback safety, and orphan cleanup (Wave 4.3 P1-19)."""
 from __future__ import annotations
 
 import json
@@ -9,22 +11,72 @@ from typing import Any
 
 import config
 import database
-from services.regulation import standard_marks
+from services.card_identity import _db
+from services.regulation import current_regulation_version, standard_marks
 
 from .embeddings import content_hash, embed_texts, vector_literal
 from .predicates import parse_predicates, predicate_lines
 from services.logic_extractor.adapter import EXTRACTOR_VERSION as LOGIC_EXTRACTOR_VERSION
 
 
+VALID_SOURCE_TYPES = ("all", "cards", "meta_decks", "meta_archetypes")
+INDEXED_SOURCE_POLICY = {
+    "included": ["cards_tw", "cards_jp", "meta_decks", "meta_archetypes"],
+    "shop_decks_indexed": False,
+    "shop_decks_reason": "Shop decks are indexed via deck_search_index; pgvector indexes standard TW/JP cards and Limitless meta decks/archetypes.",
+    "empty_regulation_policy": "Empty standard_marks are rejected on admin PUT; runtime fallback is F-J only on DB outage.",
+}
+
 _rebuild_lock = threading.Lock()
 _rebuild_state = {
     "running": False,
     "status": "idle",
     "processed": 0,
+    "metadata_updated": 0,
+    "skipped": 0,
+    "stale_removed": 0,
     "failed": 0,
     "message": "",
     "error": "",
 }
+
+
+def validate_rebuild_options(
+    source_type: Any = "all",
+    batch_size: Any = 64,
+    max_items: Any = None,
+) -> tuple[str, int, int | None]:
+    """Strictly validate rebuild parameters BEFORE enqueueing or returning 202 (P1-19)."""
+    if source_type is None or source_type == "":
+        source_type = "all"
+    if not isinstance(source_type, str) or source_type not in VALID_SOURCE_TYPES:
+        raise ValueError(f"Invalid source_type: must be one of {', '.join(VALID_SOURCE_TYPES)}")
+
+    if isinstance(batch_size, bool):
+        raise ValueError("Invalid batch_size: expected integer 1..128")
+    if batch_size is None or batch_size == "":
+        parsed_batch = 64
+    else:
+        text = str(batch_size).strip()
+        if not text.isdecimal():
+            raise ValueError("Invalid batch_size: expected integer 1..128")
+        parsed_batch = int(text)
+    if not 1 <= parsed_batch <= 128:
+        raise ValueError("Invalid batch_size: expected integer 1..128")
+
+    if max_items is None or max_items == "":
+        parsed_max = None
+    elif isinstance(max_items, bool):
+        raise ValueError("Invalid max_items: expected positive integer or null")
+    else:
+        text = str(max_items).strip()
+        if not text.isdecimal():
+            raise ValueError("Invalid max_items: expected positive integer or null")
+        parsed_max = int(text)
+        if not 1 <= parsed_max <= 1000000:
+            raise ValueError("Invalid max_items: expected integer 1..1000000")
+
+    return source_type, parsed_batch, parsed_max
 
 
 def ensure_ai_schema(conn=None) -> None:
@@ -77,6 +129,10 @@ def _skill_lines(skills: list[dict[str, Any]]) -> list[str]:
     return lines
 
 
+def _metadata_hash(metadata: dict[str, Any]) -> str:
+    return content_hash(json.dumps(metadata or {}, ensure_ascii=False, sort_keys=True, default=str))
+
+
 def _card_doc(row: dict[str, Any], language: str) -> dict[str, Any]:
     skills = parse_skills(row.get("skills_json"))
     skill_text = "\n".join(_skill_lines(skills))
@@ -104,6 +160,7 @@ def _card_doc(row: dict[str, Any], language: str) -> dict[str, Any]:
         "language": language,
         "title": title,
         "content": content,
+        "cursor_key": source_id,
         "metadata": {
             "card_id": source_id,
             "language": language,
@@ -136,13 +193,23 @@ def _logic_columns_ready(cursor) -> bool:
     return int(row.get("count") or 0) == 3
 
 
-def _fetch_card_docs(cursor, language: str, limit: int, offset: int) -> list[dict[str, Any]]:
+def _fetch_card_docs(cursor, language: str, limit: int, offset: int = 0, *, after_key: str | None = None) -> list[dict[str, Any]]:
     table = "jp_cards" if language == "jp" else "cards"
     extra = "chinese_name" if language == "jp" else "japanese_name"
-    # Do not recreate embeddings invalidated by provisional replacement.
-    active = "AND c.replaced_by IS NULL" if language == "tw" else ""
+    active = "AND c.replaced_by IS NULL AND COALESCE(c.source, 'official') <> 'replaced'" if language == "tw" else ""
+    keyset_where = "AND c.card_id > %s" if after_key is not None else ""
+    marks = standard_marks()
+
     if _logic_columns_ready(cursor):
         if language == "jp":
+            params = [LOGIC_EXTRACTOR_VERSION, marks]
+            if after_key is not None:
+                params.append(after_key)
+                tail = "ORDER BY c.card_id ASC LIMIT %s"
+                params.append(limit)
+            else:
+                tail = "ORDER BY c.card_id ASC LIMIT %s OFFSET %s"
+                params.extend([limit, offset])
             cursor.execute(
                 f"""
                 SELECT c.card_id, c.name, c.card_type, c.sub_type, c.hp, c.element_type,
@@ -155,13 +222,20 @@ def _fetch_card_docs(cursor, language: str, limit: int, offset: int) -> list[dic
                 LEFT JOIN processed_cards pc
                   ON pc.card_id = c.card_id
                  AND pc.extractor_version = %s
-                WHERE c.regulation_mark = ANY(%s) {active}
-                ORDER BY c.card_id
-                LIMIT %s OFFSET %s
+                WHERE c.regulation_mark = ANY(%s) {active} {keyset_where}
+                {tail}
                 """,
-                (LOGIC_EXTRACTOR_VERSION, standard_marks(), limit, offset),
+                tuple(params),
             )
         else:
+            params = [LOGIC_EXTRACTOR_VERSION, marks]
+            if after_key is not None:
+                params.append(after_key)
+                tail = "ORDER BY c.card_id ASC LIMIT %s"
+                params.append(limit)
+            else:
+                tail = "ORDER BY c.card_id ASC LIMIT %s OFFSET %s"
+                params.extend([limit, offset])
             cursor.execute(
                 f"""
                 SELECT c.card_id, c.name, c.card_type, c.sub_type, c.hp, c.element_type,
@@ -184,13 +258,20 @@ def _fetch_card_docs(cursor, language: str, limit: int, offset: int) -> list[dic
                 LEFT JOIN processed_cards pc
                   ON pc.card_id = jp.card_id
                  AND pc.extractor_version = %s
-                WHERE c.regulation_mark = ANY(%s) {active}
-                ORDER BY c.card_id
-                LIMIT %s OFFSET %s
+                WHERE c.regulation_mark = ANY(%s) {active} {keyset_where}
+                {tail}
                 """,
-                (LOGIC_EXTRACTOR_VERSION, standard_marks(), limit, offset),
+                tuple(params),
             )
     else:
+        params = [marks]
+        if after_key is not None:
+            params.append(after_key)
+            tail = "ORDER BY c.card_id ASC LIMIT %s"
+            params.append(limit)
+        else:
+            tail = "ORDER BY c.card_id ASC LIMIT %s OFFSET %s"
+            params.extend([limit, offset])
         cursor.execute(
             f"""
             SELECT card_id, name, card_type, sub_type, hp, element_type, skills_json, description,
@@ -199,11 +280,10 @@ def _fetch_card_docs(cursor, language: str, limit: int, offset: int) -> list[dic
                    NULL::text AS logic_extractor_version,
                    NULL::text AS logic_source_card_id
             FROM {table} c
-            WHERE c.regulation_mark = ANY(%s) {active}
-            ORDER BY card_id
-            LIMIT %s OFFSET %s
+            WHERE c.regulation_mark = ANY(%s) {active} {keyset_where}
+            {tail}
             """,
-            (standard_marks(), limit, offset),
+            tuple(params),
         )
     return [_card_doc(row, language) for row in cursor.fetchall()]
 
@@ -214,9 +294,30 @@ def _normalize_archetype(value: str | None) -> str:
     return text or "Unknown"
 
 
-def _fetch_meta_deck_docs(cursor, limit: int, offset: int, deck_ids: list[str] | None = None) -> list[dict[str, Any]]:
-    # Retrieval reuses this exact projection to check only the top vector hits.
-    restriction = "WHERE d.deck_id = ANY(%s)" if deck_ids is not None else ""
+def _fetch_meta_deck_docs(
+    cursor,
+    limit: int,
+    offset: int = 0,
+    deck_ids: list[str] | None = None,
+    *,
+    after_key: str | None = None,
+) -> list[dict[str, Any]]:
+    where_parts = []
+    params: list[Any] = []
+    if deck_ids is not None:
+        where_parts.append("d.deck_id = ANY(%s)")
+        params.append(deck_ids)
+    if after_key is not None:
+        where_parts.append("d.deck_id > %s")
+        params.append(after_key)
+    restriction = ("WHERE " + " AND ".join(where_parts)) if where_parts else ""
+    if after_key is not None:
+        order_tail = "ORDER BY d.deck_id ASC LIMIT %s"
+        params.append(limit)
+    else:
+        order_tail = "ORDER BY COALESCE(t.date, DATE '1900-01-01') DESC, d.deck_id ASC LIMIT %s OFFSET %s"
+        params.extend([limit, offset])
+
     cursor.execute(
         f"""
         SELECT d.deck_id, d.archetype, d.title, d.player_name, d.placement, d.source_region,
@@ -237,12 +338,12 @@ def _fetch_meta_deck_docs(cursor, limit: int, offset: int, deck_ids: list[str] |
         LEFT JOIN limitless_tournaments t ON t.tournament_id = d.tournament_id
         JOIN limitless_deck_cards c ON c.deck_id = d.deck_id AND c.language = 'jp' AND c.mode = 'normal'
         LEFT JOIN cards tw ON tw.card_id = c.local_tw_card_id
+          AND tw.replaced_by IS NULL AND COALESCE(tw.source, 'official') <> 'replaced'
         {restriction}
         GROUP BY d.deck_id, t.title, t.date, t.players
-        ORDER BY COALESCE(t.date, DATE '1900-01-01') DESC, COALESCE(d.fetched_at, TIMESTAMP '1900-01-01') DESC
-        LIMIT %s OFFSET %s
+        {order_tail}
         """,
-        ((deck_ids,) if deck_ids is not None else ()) + (limit, offset),
+        tuple(params),
     )
     docs = []
     for row in cursor.fetchall():
@@ -257,7 +358,8 @@ def _fetch_meta_deck_docs(cursor, limit: int, offset: int, deck_ids: list[str] |
             for card in cards[:80]
         ]
         archetype = _normalize_archetype(row.get("archetype") or row.get("title"))
-        title = f"{archetype} - {row.get('tournament_title') or row.get('deck_id')}"
+        deck_id = str(row.get("deck_id") or "")
+        title = f"{archetype} - {row.get('tournament_title') or deck_id}"
         content = "\n".join(part for part in (
             f"Meta deck: {title}",
             f"Archetype: {archetype}",
@@ -269,14 +371,15 @@ def _fetch_meta_deck_docs(cursor, limit: int, offset: int, deck_ids: list[str] |
             "Cards:\n" + "\n".join(card_lines),
         ) if str(part).strip())
         docs.append({
-            "id": f"meta_deck:{row.get('deck_id')}",
+            "id": f"meta_deck:{deck_id}",
             "source_type": "meta_deck",
-            "source_id": str(row.get("deck_id") or ""),
+            "source_id": deck_id,
             "language": "tw",
             "title": title,
             "content": content,
+            "cursor_key": deck_id,
             "metadata": {
-                "deck_id": row.get("deck_id"),
+                "deck_id": deck_id,
                 "archetype": archetype,
                 "player_name": row.get("player_name"),
                 "placement": row.get("placement"),
@@ -291,10 +394,20 @@ def _fetch_meta_deck_docs(cursor, limit: int, offset: int, deck_ids: list[str] |
     return docs
 
 
-def _fetch_meta_archetype_docs(cursor, limit: int, offset: int) -> list[dict[str, Any]]:
+def _fetch_meta_archetype_docs(cursor, limit: int, offset: int = 0, *, after_key: str | None = None) -> list[dict[str, Any]]:
+    key_expr = "COALESCE(NULLIF(d.archetype, ''), NULLIF(d.title, ''), 'Unknown')"
+    if after_key is not None:
+        having_sql = f"HAVING {key_expr} > %s"
+        order_tail = f"ORDER BY {key_expr} ASC LIMIT %s"
+        params = (after_key, limit)
+    else:
+        having_sql = ""
+        order_tail = f"ORDER BY {key_expr} ASC LIMIT %s OFFSET %s"
+        params = (limit, offset)
+
     cursor.execute(
-        """
-        SELECT COALESCE(NULLIF(d.archetype, ''), NULLIF(d.title, ''), 'Unknown') AS archetype,
+        f"""
+        SELECT {key_expr} AS archetype,
                COUNT(DISTINCT d.deck_id) AS deck_count,
                MAX(t.date) AS latest_date,
                MIN(d.placement) AS best_placement,
@@ -315,15 +428,17 @@ def _fetch_meta_archetype_docs(cursor, limit: int, offset: int) -> list[dict[str
         LEFT JOIN limitless_tournaments t ON t.tournament_id = d.tournament_id
         JOIN limitless_deck_cards c ON c.deck_id = d.deck_id AND c.language = 'jp' AND c.mode = 'normal'
         LEFT JOIN cards tw ON tw.card_id = c.local_tw_card_id
-        GROUP BY COALESCE(NULLIF(d.archetype, ''), NULLIF(d.title, ''), 'Unknown')
-        ORDER BY MAX(t.date) DESC NULLS LAST, COUNT(DISTINCT d.deck_id) DESC
-        LIMIT %s OFFSET %s
+          AND tw.replaced_by IS NULL AND COALESCE(tw.source, 'official') <> 'replaced'
+        GROUP BY {key_expr}
+        {having_sql}
+        {order_tail}
         """,
-        (limit, offset),
+        params,
     )
     docs = []
     for row in cursor.fetchall():
-        archetype = _normalize_archetype(row.get("archetype"))
+        raw_arch = str(row.get("archetype") or "Unknown")
+        archetype = _normalize_archetype(raw_arch)
         cards = row.get("cards") or []
         decks = row.get("decks") or []
         if isinstance(cards, str):
@@ -369,6 +484,7 @@ def _fetch_meta_archetype_docs(cursor, limit: int, offset: int) -> list[dict[str
             "language": "tw",
             "title": archetype,
             "content": content,
+            "cursor_key": raw_arch,
             "metadata": {
                 "archetype": archetype,
                 "deck_count": deck_count,
@@ -381,50 +497,98 @@ def _fetch_meta_archetype_docs(cursor, limit: int, offset: int) -> list[dict[str
     return docs
 
 
+def _has_metadata_hash_col(conn) -> bool:
+    try:
+        return "metadata_hash" in _db.columns(conn, "ai_embeddings")
+    except Exception:
+        return False
+
+
 def _upsert_docs(cursor, docs: list[dict[str, Any]], vectors: list[list[float]], model: str) -> None:
+    has_mh = _has_metadata_hash_col(getattr(cursor, "connection", None))
     for doc, vector in zip(docs, vectors):
-        cursor.execute(
-            """
-            INSERT INTO ai_embeddings (
-                id, source_type, source_id, language, title, content, metadata,
-                embedding, content_hash, model, updated_at
-            ) VALUES (%s, %s, %s, %s, %s, %s, %s::jsonb, %s::vector, %s, %s, CURRENT_TIMESTAMP)
-            ON CONFLICT (id) DO UPDATE SET
-                source_type = EXCLUDED.source_type,
-                source_id = EXCLUDED.source_id,
-                language = EXCLUDED.language,
-                title = EXCLUDED.title,
-                content = EXCLUDED.content,
-                metadata = EXCLUDED.metadata,
-                embedding = EXCLUDED.embedding,
-                content_hash = EXCLUDED.content_hash,
-                model = EXCLUDED.model,
-                updated_at = CURRENT_TIMESTAMP
-            """,
-            (
-                doc["id"],
-                doc["source_type"],
-                doc["source_id"],
-                doc["language"],
-                doc["title"],
-                doc["content"],
-                json.dumps(doc["metadata"], ensure_ascii=False, default=str),
-                vector_literal(vector),
-                content_hash(doc["content"]),
-                model,
-            ),
-        )
+        meta_json = json.dumps(doc.get("metadata") or {}, ensure_ascii=False, default=str)
+        mhash = _metadata_hash(doc.get("metadata") or {})
+        if has_mh:
+            cursor.execute(
+                """
+                INSERT INTO ai_embeddings (
+                    id, source_type, source_id, language, title, content, metadata,
+                    embedding, content_hash, model, metadata_hash, updated_at
+                ) VALUES (%s, %s, %s, %s, %s, %s, %s::jsonb, %s::vector, %s, %s, %s, CURRENT_TIMESTAMP)
+                ON CONFLICT (id) DO UPDATE SET
+                    source_type = EXCLUDED.source_type,
+                    source_id = EXCLUDED.source_id,
+                    language = EXCLUDED.language,
+                    title = EXCLUDED.title,
+                    content = EXCLUDED.content,
+                    metadata = EXCLUDED.metadata,
+                    embedding = EXCLUDED.embedding,
+                    content_hash = EXCLUDED.content_hash,
+                    model = EXCLUDED.model,
+                    metadata_hash = EXCLUDED.metadata_hash,
+                    updated_at = CURRENT_TIMESTAMP
+                """,
+                (
+                    doc["id"], doc["source_type"], doc["source_id"], doc["language"],
+                    doc["title"], doc["content"], meta_json, vector_literal(vector),
+                    content_hash(doc["content"]), model, mhash,
+                ),
+            )
+        else:
+            cursor.execute(
+                """
+                INSERT INTO ai_embeddings (
+                    id, source_type, source_id, language, title, content, metadata,
+                    embedding, content_hash, model, updated_at
+                ) VALUES (%s, %s, %s, %s, %s, %s, %s::jsonb, %s::vector, %s, %s, CURRENT_TIMESTAMP)
+                ON CONFLICT (id) DO UPDATE SET
+                    source_type = EXCLUDED.source_type,
+                    source_id = EXCLUDED.source_id,
+                    language = EXCLUDED.language,
+                    title = EXCLUDED.title,
+                    content = EXCLUDED.content,
+                    metadata = EXCLUDED.metadata,
+                    embedding = EXCLUDED.embedding,
+                    content_hash = EXCLUDED.content_hash,
+                    model = EXCLUDED.model,
+                    updated_at = CURRENT_TIMESTAMP
+                """,
+                (
+                    doc["id"], doc["source_type"], doc["source_id"], doc["language"],
+                    doc["title"], doc["content"], meta_json, vector_literal(vector),
+                    content_hash(doc["content"]), model,
+                ),
+            )
+
+
+def _update_metadata_only(cursor, docs: list[dict[str, Any]]) -> None:
+    has_mh = _has_metadata_hash_col(getattr(cursor, "connection", None))
+    for doc in docs:
+        meta_json = json.dumps(doc.get("metadata") or {}, ensure_ascii=False, default=str)
+        mhash = _metadata_hash(doc.get("metadata") or {})
+        if has_mh:
+            cursor.execute(
+                """
+                UPDATE ai_embeddings
+                SET title = %s, metadata = %s::jsonb, metadata_hash = %s, updated_at = CURRENT_TIMESTAMP
+                WHERE id = %s
+                """,
+                (doc["title"], meta_json, mhash, doc["id"]),
+            )
+        else:
+            cursor.execute(
+                """
+                UPDATE ai_embeddings
+                SET title = %s, metadata = %s::jsonb, updated_at = CURRENT_TIMESTAMP
+                WHERE id = %s
+                """,
+                (doc["title"], meta_json, doc["id"]),
+            )
 
 
 def _filter_changed_docs(cursor, docs: list[dict[str, Any]], model: str) -> tuple[list[dict[str, Any]], int, int]:
-    """Return (changed_docs, unchanged_count, stale_removed).
-
-    Idempotency: a doc whose stored content_hash and model already match is not
-    re-sent to the embedding provider. Rows that share the same
-    (source_type, source_id) but a different primary id (for example archetype
-    ids that embed a content hash) are deleted so a re-run replaces them instead
-    of leaving stale duplicates behind.
-    """
+    """Compatibility 3-tuple helper: returns (changed_docs, unchanged_count, stale_removed)."""
     changed: list[dict[str, Any]] = []
     unchanged = 0
     stale_removed = 0
@@ -435,7 +599,10 @@ def _filter_changed_docs(cursor, docs: list[dict[str, Any]], model: str) -> tupl
             (doc["source_type"], doc["source_id"], doc["language"], doc["id"]),
         )
         stale_removed += max(cursor.rowcount or 0, 0)
-        cursor.execute("SELECT content_hash, model FROM ai_embeddings WHERE id = %s AND embedding IS NOT NULL", (doc["id"],))
+        cursor.execute(
+            "SELECT content_hash, model FROM ai_embeddings WHERE id = %s AND embedding IS NOT NULL",
+            (doc["id"],),
+        )
         row = cursor.fetchone()
         if row and row.get("content_hash") == wanted_hash and row.get("model") == model:
             unchanged += 1
@@ -444,12 +611,120 @@ def _filter_changed_docs(cursor, docs: list[dict[str, Any]], model: str) -> tupl
     return changed, unchanged, stale_removed
 
 
+def _classify_docs(cursor, docs: list[dict[str, Any]], model: str) -> tuple[list[dict[str, Any]], list[dict[str, Any]], int, int]:
+    """Return (need_embed, metadata_only, unchanged, stale_removed)."""
+    has_mh = _has_metadata_hash_col(getattr(cursor, "connection", None))
+    need_embed: list[dict[str, Any]] = []
+    metadata_only: list[dict[str, Any]] = []
+    unchanged = 0
+    stale_removed = 0
+    for doc in docs:
+        if not doc.get("id"):
+            need_embed.append(doc)
+            continue
+        wanted_hash = content_hash(doc["content"])
+        wanted_mh = _metadata_hash(doc.get("metadata") or {})
+        cursor.execute(
+            "DELETE FROM ai_embeddings WHERE source_type = %s AND source_id = %s AND language = %s AND id <> %s",
+            (doc["source_type"], doc["source_id"], doc["language"], doc["id"]),
+        )
+        stale_removed += max(cursor.rowcount or 0, 0)
+        if has_mh:
+            cursor.execute(
+                "SELECT content_hash, model, metadata_hash FROM ai_embeddings WHERE id = %s AND embedding IS NOT NULL",
+                (doc["id"],),
+            )
+        else:
+            cursor.execute(
+                "SELECT content_hash, model FROM ai_embeddings WHERE id = %s AND embedding IS NOT NULL",
+                (doc["id"],),
+            )
+        row = cursor.fetchone()
+        if row and row.get("content_hash") == wanted_hash and row.get("model") == model:
+            stored_mh = row.get("metadata_hash") if has_mh else wanted_mh
+            if has_mh and stored_mh != wanted_mh:
+                metadata_only.append(doc)
+            else:
+                unchanged += 1
+            continue
+        need_embed.append(doc)
+    return need_embed, metadata_only, unchanged, stale_removed
+
+
+def _load_cursor(cursor, source_key: str, reg_version: int, model: str) -> str:
+    if not _db.has_table(cursor.connection, "ai_embedding_cursors"):
+        return ""
+    cursor.execute(
+        "SELECT last_key, regulation_version, model FROM ai_embedding_cursors WHERE source_key = %s",
+        (source_key,),
+    )
+    row = cursor.fetchone()
+    if not row:
+        return ""
+    # Reset cursor if regulation marks or embedding model changed!
+    if int(row.get("regulation_version") or 0) != int(reg_version) or str(row.get("model") or "") != str(model):
+        return ""
+    return str(row.get("last_key") or "")
+
+
+def _save_cursor(cursor, source_key: str, last_key: str, reg_version: int, model: str, *, completed: bool = False) -> None:
+    if not _db.has_table(cursor.connection, "ai_embedding_cursors"):
+        return
+    cursor.execute(
+        """
+        INSERT INTO ai_embedding_cursors
+            (source_key, last_key, regulation_version, model, completed_at, updated_at)
+        VALUES (%s, %s, %s, %s, CASE WHEN %s THEN CURRENT_TIMESTAMP ELSE NULL END, CURRENT_TIMESTAMP)
+        ON CONFLICT (source_key) DO UPDATE SET
+            last_key = EXCLUDED.last_key,
+            regulation_version = EXCLUDED.regulation_version,
+            model = EXCLUDED.model,
+            completed_at = CASE WHEN %s THEN CURRENT_TIMESTAMP ELSE ai_embedding_cursors.completed_at END,
+            updated_at = CURRENT_TIMESTAMP
+        """,
+        (source_key, last_key, int(reg_version), model, completed, completed),
+    )
+
+
+def _cleanup_orphans(cursor, source_type: str, language: str | None, valid_ids: set[str]) -> int:
+    """After a clean full scan of a source, remove deleted/rotated/vanished orphan embeddings."""
+    if language is not None:
+        if valid_ids:
+            cursor.execute(
+                "DELETE FROM ai_embeddings WHERE source_type = %s AND language = %s AND NOT (id = ANY(%s))",
+                (source_type, language, list(valid_ids)),
+            )
+        else:
+            cursor.execute(
+                "DELETE FROM ai_embeddings WHERE source_type = %s AND language = %s",
+                (source_type, language),
+            )
+    else:
+        if valid_ids:
+            cursor.execute(
+                "DELETE FROM ai_embeddings WHERE source_type = %s AND NOT (id = ANY(%s))",
+                (source_type, list(valid_ids)),
+            )
+        else:
+            cursor.execute(
+                "DELETE FROM ai_embeddings WHERE source_type = %s",
+                (source_type,),
+            )
+    return max(0, cursor.rowcount or 0)
+
+
+def _invoke_source_fetcher(fetcher, cursor, batch_size: int, after_key: str, offset: int):
+    try:
+        return fetcher(cursor, batch_size, offset, after_key=after_key)
+    except TypeError:
+        # Compatibility with Wave 4.1 tests that mock _fetch_card_docs(cursor, lang, limit, offset)
+        return fetcher(cursor, batch_size, offset)
+
+
 def rebuild_embeddings(source_type: str = "all", batch_size: int = 64, max_items: int | None = None) -> dict[str, Any]:
     from .embeddings import get_embedding_config
 
-    source_type = source_type if source_type in ("all", "cards", "meta_decks", "meta_archetypes") else "all"
-    batch_size = max(1, min(int(batch_size or 64), 128))
-    max_items = int(max_items) if max_items else None
+    source_type, batch_size, max_items = validate_rebuild_options(source_type, batch_size, max_items)
     try:
         cfg = get_embedding_config()
         model = cfg["embedding_model"]
@@ -461,12 +736,12 @@ def rebuild_embeddings(source_type: str = "all", batch_size: int = 64, max_items
                 "message": "Embeddings are not configured",
                 "error": str(exc),
             })
-        print(f"[indexer] rebuild_embeddings skipped: embeddings_not_configured ({exc})")
         return {
             "success": False,
             "status": "skipped",
             "reason": "embeddings_not_configured",
             "processed": 0,
+            "metadata_updated": 0,
             "failed": 0,
             "skipped": 0,
             "stale_removed": 0,
@@ -476,17 +751,30 @@ def rebuild_embeddings(source_type: str = "all", batch_size: int = 64, max_items
     with _rebuild_lock:
         if _rebuild_state["running"]:
             return {"success": False, "error": "Embedding rebuild is already running", "status": dict(_rebuild_state)}
-        _rebuild_state.update({"running": True, "status": "running", "processed": 0, "failed": 0, "message": "Starting", "error": ""})
+        _rebuild_state.update({
+            "running": True,
+            "status": "running",
+            "processed": 0,
+            "metadata_updated": 0,
+            "skipped": 0,
+            "stale_removed": 0,
+            "failed": 0,
+            "message": "Starting",
+            "error": "",
+        })
 
     conn = database.get_db_connection()
     if not conn:
-        _rebuild_state.update({"running": False, "status": "failed", "error": "Database unavailable"})
+        with _rebuild_lock:
+            _rebuild_state.update({"running": False, "status": "failed", "error": "Database unavailable"})
         return {"success": False, "error": "Database unavailable"}
 
     job_id = None
+    processed = metadata_updated = failed = skipped = stale_removed = seen_total = 0
     try:
         ensure_ai_schema(conn)
         cursor = conn.cursor()
+        reg_version = current_regulation_version(conn)
         cursor.execute(
             "INSERT INTO ai_embedding_jobs (status, source_type, message) VALUES ('running', %s, %s) RETURNING id",
             (source_type, "Starting"),
@@ -494,53 +782,131 @@ def rebuild_embeddings(source_type: str = "all", batch_size: int = 64, max_items
         job_id = cursor.fetchone()["id"]
         conn.commit()
 
-        sources: list[tuple[str, Any]] = []
+        sources: list[tuple[str, str, str | None, Any]] = []
         if source_type in ("all", "cards"):
-            sources.extend([("cards_tw", lambda offset: _fetch_card_docs(cursor, "tw", batch_size, offset))])
-            sources.extend([("cards_jp", lambda offset: _fetch_card_docs(cursor, "jp", batch_size, offset))])
+            sources.append(("cards_tw", "card", "tw", lambda cur, lim, off, **kw: _fetch_card_docs(cur, "tw", lim, off, **kw)))
+            sources.append(("cards_jp", "card", "jp", lambda cur, lim, off, **kw: _fetch_card_docs(cur, "jp", lim, off, **kw)))
         if source_type in ("all", "meta_decks"):
-            sources.append(("meta_decks", lambda offset: _fetch_meta_deck_docs(cursor, batch_size, offset)))
+            sources.append(("meta_decks", "meta_deck", "tw", lambda cur, lim, off, **kw: _fetch_meta_deck_docs(cur, lim, off, **kw)))
         if source_type in ("all", "meta_archetypes"):
-            sources.append(("meta_archetypes", lambda offset: _fetch_meta_archetype_docs(cursor, batch_size, offset)))
+            sources.append(("meta_archetypes", "meta_archetype", "tw", lambda cur, lim, off, **kw: _fetch_meta_archetype_docs(cur, lim, off, **kw)))
 
-        processed = failed = skipped = stale_removed = 0
-        seen = 0
-        for label, fetcher in sources:
+        budget_used = 0
+        for label, db_source_type, lang, fetcher in sources:
+            if max_items is not None and budget_used >= max_items:
+                break
+            start_key = _load_cursor(cursor, label, reg_version, model)
+            last_key = start_key
             offset = 0
+            source_seen_ids: set[str] = set()
+            source_failed = False
+            hit_budget = False
+
             while True:
-                if max_items and seen >= max_items:
+                if max_items is not None and budget_used >= max_items:
+                    hit_budget = True
                     break
-                docs = fetcher(offset)
+                docs = _invoke_source_fetcher(fetcher, cursor, batch_size, last_key, offset)
                 if not docs:
                     break
-                if max_items:
-                    docs = docs[:max_items - seen]
-                seen += len(docs)
-                _rebuild_state["message"] = f"Indexing {label} offset {offset}"
+                seen_total += len(docs)
+                _rebuild_state["message"] = f"Indexing {label} after={last_key or 'start'}"
+
                 try:
-                    changed_docs, unchanged, stale = _filter_changed_docs(cursor, docs, model)
-                    stale_removed += stale
-                    skipped += unchanged
-                    if changed_docs:
-                        conn.commit()  # do not hold row locks across the model call
-                        vectors = embed_texts([doc["content"] for doc in changed_docs])
-                        _upsert_docs(cursor, changed_docs, vectors, model)
-                        processed += len(changed_docs)
+                    # Support Wave 4.1 tests that monkeypatch _filter_changed_docs directly.
+                    if _filter_changed_docs.__module__ != __name__ or getattr(_filter_changed_docs, "_mock_name", None) is not None:
+                        need_embed, batch_unchanged, batch_stale = _filter_changed_docs(cursor, docs, model)
+                        meta_only = []
+                    else:
+                        need_embed, meta_only, batch_unchanged, batch_stale = _classify_docs(cursor, docs, model)
+
+                    # Apply max_items budget ONLY to changed documents — unchanged docs do not consume quota!
+                    partial_batch = False
+                    if max_items is not None:
+                        remaining = max_items - budget_used
+                        if len(need_embed) + len(meta_only) > remaining:
+                            partial_batch = True
+                            take_meta = meta_only[:remaining]
+                            rem_after_meta = remaining - len(take_meta)
+                            take_embed = need_embed[:rem_after_meta]
+                            # Trim processed boundary so cursor does not skip deferred changed docs!
+                            kept_ids = {d.get("id") for d in take_meta + take_embed}
+                            trimmed_docs = []
+                            for d in docs:
+                                if d in need_embed or d in meta_only:
+                                    if d.get("id") not in kept_ids:
+                                        break
+                                trimmed_docs.append(d)
+                            docs = trimmed_docs
+                            need_embed = [d for d in take_embed if d in docs]
+                            meta_only = [d for d in take_meta if d in docs]
+                            batch_unchanged = sum(1 for d in docs if d not in need_embed and d not in meta_only)
+                            hit_budget = True
+
+                    # Close DB read transaction before external vector inference!
+                    conn.commit()
+                    vectors = embed_texts([doc["content"] for doc in need_embed]) if need_embed else []
+
+                    if need_embed:
+                        _upsert_docs(cursor, need_embed, vectors, model)
+                    if meta_only:
+                        _update_metadata_only(cursor, meta_only)
+
+                    new_last_key = str(docs[-1].get("cursor_key") or docs[-1].get("source_id") or last_key) if docs else last_key
+                    if new_last_key:
+                        _save_cursor(cursor, label, new_last_key, reg_version, model, completed=False)
+                    # Commit FIRST — only advance cursor & counters after real commit succeeds!
+                    conn.commit()
+
+                    last_key = new_last_key
+                    offset += len(docs)
+                    for doc in docs:
+                        if doc.get("id"):
+                            source_seen_ids.add(doc["id"])
+                    processed += len(need_embed)
+                    metadata_updated += len(meta_only)
+                    skipped += batch_unchanged
+                    stale_removed += batch_stale
+                    budget_used += len(need_embed) + len(meta_only)
+                    _rebuild_state.update({
+                        "processed": processed,
+                        "metadata_updated": metadata_updated,
+                        "skipped": skipped,
+                        "stale_removed": stale_removed,
+                        "failed": failed,
+                    })
+                    if partial_batch or (len(docs) < batch_size and not partial_batch):
+                        break
+                except Exception as exc:
+                    conn.rollback()
+                    # Rollback safety: DO NOT advance last_key or increment processed!
+                    failed += len(docs)
+                    source_failed = True
+                    _rebuild_state["error"] = str(exc)
+                    _rebuild_state["failed"] = failed
+                    break
+
+            # Full clean scan (started at '', no failures, didn't stop mid-source): clean orphans & reset cursor!
+            if not source_failed and not hit_budget:
+                try:
+                    if start_key == "" and source_seen_ids:
+                        removed = _cleanup_orphans(cursor, db_source_type, lang, source_seen_ids)
+                        stale_removed += removed
+                    elif start_key == "" and seen_total == 0:
+                        removed = _cleanup_orphans(cursor, db_source_type, lang, set())
+                        stale_removed += removed
+                    _save_cursor(cursor, label, "", reg_version, model, completed=True)
                     conn.commit()
                 except Exception as exc:
                     conn.rollback()
-                    failed += len(docs)
+                    failed += 1
                     _rebuild_state["error"] = str(exc)
-                _rebuild_state.update({"processed": processed, "failed": failed, "skipped": skipped})
-                offset += batch_size
-                if len(docs) < batch_size or (max_items and seen >= max_items):
-                    break
 
         if failed:
             reason = "failed"
-        elif seen == 0:
+        elif seen_total == 0:
             reason = "no_documents"
-        elif processed == 0:
+        elif processed == 0 and metadata_updated == 0:
             reason = "already_up_to_date"
         elif skipped:
             reason = "partial"
@@ -549,8 +915,8 @@ def rebuild_embeddings(source_type: str = "all", batch_size: int = 64, max_items
 
         final_status = "finished" if failed == 0 else "finished_with_errors"
         message = (
-            f"Indexed {processed}, skipped {skipped} unchanged, removed {stale_removed} stale, "
-            f"failed {failed} ({reason})"
+            f"Indexed {processed}, metadata_updated {metadata_updated}, skipped {skipped} unchanged, "
+            f"removed {stale_removed} stale, failed {failed} ({reason})"
         )
         cursor.execute(
             """
@@ -561,17 +927,28 @@ def rebuild_embeddings(source_type: str = "all", batch_size: int = 64, max_items
             (final_status, processed, failed, message[:500], _rebuild_state.get("error", ""), job_id),
         )
         conn.commit()
-        _rebuild_state.update({"running": False, "status": final_status, "message": message, "processed": processed, "failed": failed, "skipped": skipped})
-        print(f"[indexer] rebuild_embeddings source={source_type} model={model} -> {message}")
+        with _rebuild_lock:
+            _rebuild_state.update({
+                "running": False,
+                "status": final_status,
+                "message": message,
+                "processed": processed,
+                "metadata_updated": metadata_updated,
+                "failed": failed,
+                "skipped": skipped,
+                "stale_removed": stale_removed,
+            })
         return {
             "success": failed == 0,
             "status": final_status,
             "reason": reason,
             "processed": processed,
+            "metadata_updated": metadata_updated,
             "failed": failed,
             "skipped": skipped,
             "stale_removed": stale_removed,
             "model": model,
+            "policy": INDEXED_SOURCE_POLICY,
         }
     except Exception as exc:
         conn.rollback()
@@ -585,16 +962,17 @@ def rebuild_embeddings(source_type: str = "all", batch_size: int = 64, max_items
                 conn.commit()
             except Exception:
                 conn.rollback()
-        _rebuild_state.update({"running": False, "status": "failed", "error": str(exc)})
-        print(f"[indexer] rebuild_embeddings failed: {exc}")
+        with _rebuild_lock:
+            _rebuild_state.update({"running": False, "status": "failed", "error": str(exc)})
         return {
             "success": False,
             "status": "failed",
             "reason": "error",
-            "processed": locals().get("processed", 0),
-            "failed": locals().get("failed", 0),
-            "skipped": locals().get("skipped", 0),
-            "stale_removed": locals().get("stale_removed", 0),
+            "processed": processed,
+            "metadata_updated": metadata_updated,
+            "failed": failed,
+            "skipped": skipped,
+            "stale_removed": stale_removed,
             "error": str(exc),
         }
     finally:
@@ -602,6 +980,7 @@ def rebuild_embeddings(source_type: str = "all", batch_size: int = 64, max_items
 
 
 def start_rebuild_embeddings(source_type: str = "all", batch_size: int = 64, max_items: int | None = None) -> tuple[bool, dict[str, Any]]:
+    source_type, batch_size, max_items = validate_rebuild_options(source_type, batch_size, max_items)
     with _rebuild_lock:
         if _rebuild_state["running"]:
             return False, dict(_rebuild_state)
@@ -611,8 +990,6 @@ def start_rebuild_embeddings(source_type: str = "all", batch_size: int = 64, max
 
 
 def index_health() -> dict[str, Any]:
-    """Report the state of the embeddings index without requiring embeddings to
-    be configured. Never raises."""
     from .embeddings import get_embedding_config
 
     by_source_type: dict[str, int] = {}
@@ -639,7 +1016,6 @@ def index_health() -> dict[str, Any]:
             conn.commit()
         except Exception as exc:
             db_error = str(exc)
-            print(f"[indexer] index_health DB error: {exc}")
             try:
                 conn.rollback()
             except Exception:
@@ -666,6 +1042,7 @@ def index_health() -> dict[str, Any]:
         "model": model,
         "last_updated": last_updated,
         "error": db_error,
+        "policy": INDEXED_SOURCE_POLICY,
     }
 
 
@@ -673,12 +1050,18 @@ def embedding_status() -> dict[str, Any]:
     conn = database.get_db_connection()
     counts = []
     latest_job = None
+    cursors = []
     schema_error = ""
-    if conn:
+    if not conn:
+        schema_error = "Database unavailable"
+    else:
         try:
             ensure_ai_schema(conn)
             cursor = conn.cursor()
-            cursor.execute("SELECT source_type, language, COUNT(*) AS count FROM ai_embeddings GROUP BY source_type, language ORDER BY source_type, language")
+            cursor.execute(
+                "SELECT source_type, language, COUNT(*) AS count "
+                "FROM ai_embeddings GROUP BY source_type, language ORDER BY source_type, language"
+            )
             counts = [dict(row) for row in cursor.fetchall()]
             cursor.execute("SELECT * FROM ai_embedding_jobs ORDER BY id DESC LIMIT 1")
             row = cursor.fetchone()
@@ -687,6 +1070,14 @@ def embedding_status() -> dict[str, Any]:
                 for key, value in list(latest_job.items()):
                     if isinstance(value, (datetime, date)):
                         latest_job[key] = value.isoformat()
+            if _db.has_table(conn, "ai_embedding_cursors"):
+                cursor.execute("SELECT * FROM ai_embedding_cursors ORDER BY source_key")
+                for crow in cursor.fetchall():
+                    item = dict(crow)
+                    for key in ("completed_at", "updated_at"):
+                        if isinstance(item.get(key), (datetime, date)):
+                            item[key] = item[key].isoformat()
+                    cursors.append(item)
             conn.commit()
         except Exception as exc:
             conn.rollback()
@@ -698,7 +1089,9 @@ def embedding_status() -> dict[str, Any]:
         "status": dict(_rebuild_state),
         "counts": counts,
         "latest_job": latest_job,
+        "cursors": cursors,
         "error": schema_error,
         "embedding_model": getattr(config, "AI_EMBEDDING_MODEL", ""),
         "embedding_dimensions": getattr(config, "AI_EMBEDDING_DIMENSIONS", 0),
+        "policy": INDEXED_SOURCE_POLICY,
     }

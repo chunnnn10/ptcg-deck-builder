@@ -1381,13 +1381,24 @@ def ai_embeddings_status():
 @main_bp.route('/api/ai/embeddings/rebuild', methods=['POST'])
 @admin_required
 def ai_embeddings_rebuild():
-    from services.ai_assistant.indexer import start_rebuild_embeddings
+    from services.ai_assistant.indexer import start_rebuild_embeddings, validate_rebuild_options
 
     data = request.get_json(silent=True) or {}
+    if not isinstance(data, dict):
+        return jsonify({'success': False, 'error': '請提供 JSON 物件'}), 400
+    try:
+        source_type, batch_size, max_items = validate_rebuild_options(
+            source_type=data.get('source_type'),
+            batch_size=data.get('batch_size', 64),
+            max_items=data.get('max_items'),
+        )
+    except (ValueError, TypeError) as exc:
+        return jsonify({'success': False, 'error': str(exc)}), 400
+
     success, status = start_rebuild_embeddings(
-        source_type=data.get('source_type') or 'all',
-        batch_size=int(data.get('batch_size') or 64),
-        max_items=data.get('max_items'),
+        source_type=source_type,
+        batch_size=batch_size,
+        max_items=max_items,
     )
     return jsonify({'success': success, 'status': status}), 202 if success else 409
 
@@ -2016,30 +2027,57 @@ def add_card():
 @main_bp.route('/api/admin/check_version', methods=['GET'])
 @admin_required  # [新增] 權限檢查
 def check_version():
-    """檢查官網與本地的版本差異"""
+    """檢查官網與本地的版本差異（遠端非 200 或解析失敗明確回報 unknown，不誤判為最新）"""
     local_meta = crawler.load_local_meta()
     list_url = crawler.construct_filtered_url(config.DEFAULT_LIST_URL, 1, None, None)
-    official_count = 0
-    official_pages = 0
-    
+
     try:
         response = update_http.request(list_url, session=requests, headers=config.HEADERS, timeout=10)
-        if response.status_code == 200:
-            soup = BeautifulSoup(response.text, 'html.parser')
-            num_tag = soup.find('p', class_='resultNumber')
-            if num_tag:
-                official_count = int(num_tag.get_text(strip=True))
-            page_tag = soup.find('p', class_='resultTotalPages')
-            if page_tag:
-                txt = page_tag.get_text(strip=True)
-                m = re.search(r'(\d+)', txt)
-                if m: official_pages = int(m.group(1))
+        if getattr(response, 'status_code', None) != 200:
+            return jsonify({
+                'success': False,
+                'status': 'unknown',
+                'error': f'官網回傳異常狀態碼 HTTP {getattr(response, "status_code", "unknown")}',
+                'local': local_meta,
+                'official': None,
+                'needs_update': None,
+            }), 502
+
+        soup = BeautifulSoup(response.text, 'html.parser')
+        num_tag = soup.find('p', class_='resultNumber')
+        num_text = re.sub(r'[^\d]', '', num_tag.get_text(strip=True)) if num_tag else ''
+        if not num_text:
+            return jsonify({
+                'success': False,
+                'status': 'unknown',
+                'error': '無法從官網頁面解析卡片總數',
+                'local': local_meta,
+                'official': None,
+                'needs_update': None,
+            }), 502
+
+        official_count = int(num_text)
+        official_pages = 0
+        page_tag = soup.find('p', class_='resultTotalPages')
+        if page_tag:
+            txt = re.sub(r',', '', page_tag.get_text(strip=True))
+            m = re.search(r'(\d+)', txt)
+            if m:
+                official_pages = int(m.group(1))
     except Exception as e:
         print(f"Version check error: {e}")
-        return jsonify({'success': False, 'error': '伺服器內部錯誤，請稍後再試'})
+        return jsonify({
+            'success': False,
+            'status': 'unknown',
+            'error': '無法連線至官網檢查版本',
+            'local': local_meta,
+            'official': None,
+            'needs_update': None,
+        }), 502
 
     return jsonify({
         'success': True,
+        'status': 'ok',
         'local': local_meta,
         'official': {
             'total_cards': official_count,
@@ -2062,6 +2100,8 @@ def start_update():
         if data.get(key) is not None and not isinstance(data[key], str):
             raise ValueError('Invalid ' + key)
     url = (data.get('custom_url') or '').strip()
+    if url and codes:
+        raise ValueError('自定義 URL 與擴充包清單不可同時指定')
     if url:
         ok, err = validate_crawler_url(url)
         if not ok:
@@ -2295,16 +2335,33 @@ def get_regulation_settings():
 @main_bp.route('/api/admin/regulation-settings', methods=['PUT'])
 @admin_required
 def update_regulation_settings():
-    """更新賽季設定"""
+    """更新賽季設定，同步更新 DB 版本戳、卡牌賽季標記並清除退環境卡的 embedding（P1-19）"""
+    raw = request.get_json(silent=True) if callable(getattr(request, 'get_json', None)) else None
+    req_json = getattr(request, 'json', None)
+    data = raw if (isinstance(raw, dict) and ('standard_marks' in raw or not isinstance(req_json, dict))) else req_json
+    if not isinstance(data, dict):
+        return jsonify({'success': False, 'error': '請提供 JSON 物件'}), 400
+    raw_marks = data.get('standard_marks')
+    if not isinstance(raw_marks, list) or not raw_marks:
+        return jsonify({'success': False, 'error': 'standard_marks 必須為非空陣列（至少包含一個有效賽季字母 A-Z）'}), 400
+    valid_marks = []
+    for item in raw_marks:
+        if not isinstance(item, str):
+            return jsonify({'success': False, 'error': 'standard_marks 只能包含英文字母 A-Z'}), 400
+        mark = item.strip().upper()
+        if len(mark) != 1 or mark not in 'ABCDEFGHIJKLMNOPQRSTUVWXYZ':
+            return jsonify({'success': False, 'error': f'無效的賽季標記: {item}'}), 400
+        if mark not in valid_marks:
+            valid_marks.append(mark)
+    valid_marks.sort()
+
+    conn = database.get_db_connection()
+    if not conn:
+        return jsonify({'success': False, 'error': '資料庫連線失敗'}), 503
     try:
-        data = request.json
-        standard_marks = data.get('standard_marks', [])
-
-        conn = database.get_db_connection()
         cursor = conn.cursor()
-
         for letter in 'ABCDEFGHIJKLMNOPQRSTUVWXYZ':
-            is_std = letter in standard_marks
+            is_std = letter in valid_marks
             cursor.execute(
                 """INSERT INTO regulation_settings (mark, is_standard)
                    VALUES (%s, %s)
@@ -2312,13 +2369,99 @@ def update_regulation_settings():
                 (letter, is_std)
             )
 
+        is_pg = isinstance(getattr(conn, 'server_version', None), int)
+        reg_version = None
+        rotated_embeddings_deleted = 0
+        if is_pg:
+            with _db.savepoint(conn):
+                if _db.has_table(conn, 'regulation_state'):
+                    cursor.execute(
+                        """
+                        INSERT INTO regulation_state (id, version, updated_at)
+                        VALUES (1, 1, CURRENT_TIMESTAMP)
+                        ON CONFLICT (id) DO UPDATE SET
+                            version = regulation_state.version + 1,
+                            updated_at = CURRENT_TIMESTAMP
+                        RETURNING version
+                        """
+                    )
+                    vrow = cursor.fetchone()
+                    if vrow:
+                        reg_version = int(vrow['version'] if isinstance(vrow, dict) else vrow[0])
+
+            # Sync cards & jp_cards regulation_flags when columns exist.
+            for tbl in ('cards', 'jp_cards'):
+                with _db.savepoint(conn):
+                    cols = _db.columns(conn, tbl)
+                    if 'regulation_flags' in cols and 'regulation_mark' in cols:
+                        cursor.execute(
+                            f"""
+                            UPDATE {tbl}
+                            SET regulation_flags = CASE
+                                WHEN UPPER(TRIM(COALESCE(regulation_mark, ''))) = ANY(%s) THEN 'Standard'
+                                ELSE 'Expanded'
+                            END
+                            WHERE COALESCE(regulation_mark, '') <> ''
+                            """,
+                            (valid_marks,),
+                        )
+
+            # Invalidate rotated-out card embeddings & reset card embedding cursors.
+            with _db.savepoint(conn):
+                if _db.has_table(conn, 'ai_embeddings'):
+                    cursor.execute(
+                        """
+                        DELETE FROM ai_embeddings
+                        WHERE source_type = 'card' AND language = 'tw'
+                          AND source_id IN (
+                              SELECT card_id FROM cards
+                              WHERE UPPER(TRIM(COALESCE(regulation_mark, ''))) <> ALL(%s)
+                                AND UPPER(TRIM(COALESCE(card_type, ''))) NOT IN ('BASIC ENERGY', '基本能量')
+                          )
+                        """,
+                        (valid_marks,),
+                    )
+                    rotated_embeddings_deleted += max(0, cursor.rowcount or 0)
+                    cursor.execute(
+                        """
+                        DELETE FROM ai_embeddings
+                        WHERE source_type = 'card' AND language = 'jp'
+                          AND source_id IN (
+                              SELECT card_id FROM jp_cards
+                              WHERE UPPER(TRIM(COALESCE(regulation_mark, ''))) <> ALL(%s)
+                          )
+                        """,
+                        (valid_marks,),
+                    )
+                    rotated_embeddings_deleted += max(0, cursor.rowcount or 0)
+            with _db.savepoint(conn):
+                if _db.has_table(conn, 'ai_embedding_cursors'):
+                    cursor.execute(
+                        """
+                        UPDATE ai_embedding_cursors
+                        SET last_key = '', completed_at = NULL, updated_at = CURRENT_TIMESTAMP
+                        WHERE source_key IN ('cards_tw', 'cards_jp')
+                        """
+                    )
+
         conn.commit()
         invalidate_standard_marks()
-        conn.close()
-        return jsonify({'success': True, 'message': '賽季設定已更新'})
+        return jsonify({
+            'success': True,
+            'message': '賽季設定已更新',
+            'standard_marks': valid_marks,
+            'regulation_version': reg_version,
+            'rotated_embeddings_deleted': rotated_embeddings_deleted,
+        })
     except Exception as e:
         print(f"Update regulation settings error: {e}")
+        try:
+            conn.rollback()
+        except Exception:
+            pass
         return jsonify({'success': False, 'error': '伺服器內部錯誤，請稍後再試'}), 500
+    finally:
+        conn.close()
 
 
 def _expansion_snapshot():
@@ -2465,35 +2608,47 @@ def get_deck_mapping_stats():
 def start_card_role_labeling():
     """啟動效果角色標籤批次標註（背景執行緒，TW cards 表）"""
     from services.card_roles import tagger
-    data = request.json or {}
-    limit = data.get('limit')
-    worker_count = int(data.get('worker_count', 1))
+    data = request.get_json(silent=True) or {}
+    if not isinstance(data, dict):
+        return jsonify({'success': False, 'error': '請提供 JSON 物件'}), 400
+    raw_limit = data.get('limit')
+    raw_workers = data.get('worker_count', 1)
+    source = str(data.get('source') or 'cards').strip()
+    if source not in ('cards',):
+        return jsonify({'success': False, 'error': 'Invalid source'}), 400
+    try:
+        limit = jobs.integer(raw_limit, 'limit', 1, 5000) if raw_limit not in (None, '') else None
+        worker_count = jobs.integer(raw_workers, 'worker_count', 1, 4)
+    except ValueError as exc:
+        return jsonify({'success': False, 'error': str(exc)}), 400
     success, message = tagger.label_cards(
-        limit=int(limit) if limit is not None else None,
+        limit=limit,
         worker_count=worker_count,
-        source=str(data.get('source') or 'cards'),
+        source=source,
     )
-    return jsonify({'success': success, 'message': message, 'status': tagger.get_status()})
+    return jsonify({'success': success, 'message': message, 'status': tagger.get_status()}), (202 if success else 409)
 
 
 @main_bp.route('/api/admin/card-roles/status', methods=['GET'])
 @admin_required
 def get_card_role_status():
-    """查詢標註進度 + 佇列統計"""
+    """查詢標註進度 + 佇列統計（DB 失敗時回報錯誤，不偽裝成全 0）"""
     from services.card_roles import tagger
     conn = database.get_db_connection()
+    if not conn:
+        return jsonify({'success': False, 'error': '資料庫連線失敗', 'status': tagger.get_status(), 'queue': None}), 503
     queue_stats = {'pending': 0, 'approved': 0, 'rejected': 0}
-    if conn:
-        try:
-            cursor = conn.cursor()
-            cursor.execute("SELECT status, COUNT(*) AS count FROM card_role_tags GROUP BY status")
-            for row in cursor.fetchall():
-                queue_stats[str(row['status'])] = int(row['count'])
-        except Exception as e:
-            print(f"Card role status error: {e}")
-        finally:
-            conn.close()
-    return jsonify({'success': True, 'status': tagger.get_status(), 'queue': queue_stats})
+    try:
+        cursor = conn.cursor()
+        cursor.execute("SELECT status, COUNT(*) AS count FROM card_role_tags GROUP BY status")
+        for row in cursor.fetchall():
+            queue_stats[str(row['status'])] = int(row['count'])
+        return jsonify({'success': True, 'status': tagger.get_status(), 'queue': queue_stats})
+    except Exception as e:
+        print(f"Card role status error: {e}")
+        return jsonify({'success': False, 'error': '無法查詢角色標籤佇列狀態', 'status': tagger.get_status(), 'queue': None}), 500
+    finally:
+        conn.close()
 
 
 @main_bp.route('/api/admin/card-roles/list', methods=['GET'])
@@ -2601,19 +2756,30 @@ def review_card_roles():
         return jsonify({'success': False, 'error': 'ids 不能為空'}), 400
 
     status = 'approved' if action == 'approve' else 'rejected'
+    reviewer = getattr(current_user, 'username', '') or 'admin'
     conn = database.get_db_connection()
     if not conn:
         return jsonify({'success': False, 'error': '資料庫錯誤'}), 500
     try:
         cursor = conn.cursor()
-        cursor.execute(
-            """
-            UPDATE card_role_tags
-            SET status = %s, reviewed_at = CURRENT_TIMESTAMP
-            WHERE id = ANY(%s) AND status = 'pending'
-            """,
-            (status, ids),
-        )
+        if 'reviewed_by' in _db.columns(conn, 'card_role_tags'):
+            cursor.execute(
+                """
+                UPDATE card_role_tags
+                SET status = %s, reviewed_at = CURRENT_TIMESTAMP, reviewed_by = %s
+                WHERE id = ANY(%s) AND status = 'pending'
+                """,
+                (status, reviewer, ids),
+            )
+        else:
+            cursor.execute(
+                """
+                UPDATE card_role_tags
+                SET status = %s, reviewed_at = CURRENT_TIMESTAMP
+                WHERE id = ANY(%s) AND status = 'pending'
+                """,
+                (status, ids),
+            )
         conn.commit()
         return jsonify({'success': True, 'updated': cursor.rowcount})
     except Exception as e:
@@ -2628,25 +2794,25 @@ def review_card_roles():
 @admin_required
 @_write_route('admin.clear_roles', 'admin:clear')
 def clear_card_roles():
-    """清空指定狀態的佇列（pending/rejected）"""
-    data = request.json or {}
+    """清空指定狀態的佇列（pending/rejected），保留人工 approved 並預設將受影響卡重新排入重標"""
+    from services.card_roles import tagger
+    data = request.get_json(silent=True) or {}
     status = str(data.get('status') or '')
     if status not in ('pending', 'rejected'):
         return jsonify({'success': False, 'error': 'status 必須是 pending 或 rejected'}), 400
-    conn = database.get_db_connection()
-    if not conn:
-        return jsonify({'success': False, 'error': '資料庫錯誤'}), 500
+    requeue = _parse_bool_flag(data.get('requeue', True), default=True)
     try:
-        cursor = conn.cursor()
-        cursor.execute("DELETE FROM card_role_tags WHERE status = %s", (status,))
-        conn.commit()
-        return jsonify({'success': True, 'deleted': cursor.rowcount})
+        result = tagger.clear_queue(status, requeue=requeue)
+        return jsonify({
+            'success': True,
+            'deleted': result['deleted'],
+            'requeued': result['requeued'],
+            'affected_cards': result['affected_cards'],
+            'preserved_approved': True,
+        })
     except Exception as e:
         print(f"Error: {e}")
-        conn.rollback()
         return jsonify({'success': False, 'error': '伺服器內部錯誤，請稍後再試'}), 500
-    finally:
-        conn.close()
 
 
 # ==========================================
@@ -2735,29 +2901,106 @@ def cancel_update_job(run_id):
     return jsonify({'success': accepted, 'cancel_requested': accepted, 'run_id': run_id}), 202 if accepted else 409
 
 
+@main_bp.route('/api/admin/capabilities', methods=['GET'])
+@admin_required
+def admin_capabilities():
+    """前後端共用管理能力契約（P1-20），描述支援參數、預設安全範圍與非同步支援"""
+    from services.ai_assistant.indexer import INDEXED_SOURCE_POLICY, VALID_SOURCE_TYPES
+    return jsonify({
+        'success': True,
+        'capabilities': {
+            'tw_crawler': {
+                'endpoint': '/api/crawler/start',
+                'mutually_exclusive': ['custom_url', 'target_expansion_codes'],
+                'options': ['target_expansion_codes', 'target_regulations', 'update_japanese', 'skip_images', 'custom_url', 'custom_set_code', 'custom_set_name'],
+                'async': True,
+            },
+            'jp_crawler': {
+                'official_endpoint': '/api/jp/crawler/start',
+                'limitless_endpoint': '/api/limitless-jp/start',
+                'async': True,
+            },
+            'shop_decks': {
+                'daily': '/api/admin/deck-update/daily',
+                'full': '/api/admin/deck-update/full',
+                'gap_fill': '/api/admin/deck-update/gap-fill',
+                'detail_backfill': '/api/admin/deck-update/detail-backfill',
+                'clear': {
+                    'endpoint': '/api/admin/deck-update/clear',
+                    'default_tables': ['imported_decks', 'deck_cards', 'deck_search_index'],
+                    'optional_flags': {'clear_id_mapping': False},
+                },
+            },
+            'limitless': {
+                'start': '/api/admin/limitless/update/start',
+                'options': ['regions', 'include_bling', 'stale_hours', 'max_tournaments', 'max_decks', 'use_tcgdex', 'max_index_pages_per_region', 'max_tournaments_per_region'],
+                'manual_async_supported': True,
+                'rematch': {
+                    'endpoint': '/api/admin/limitless/rematch/start',
+                    'languages': ['jp', 'en'],
+                    'default_languages': ['jp'],
+                },
+            },
+            'ai_meta': {
+                'optimistic_locking': ['base_revision', 'reset_epoch'],
+                'accept_proposal_endpoint': '/api/admin/limitless-meta/briefs/<combo_key>/accept-proposal',
+            },
+            'embeddings': {
+                'endpoint': '/api/ai/embeddings/rebuild',
+                'source_types': list(VALID_SOURCE_TYPES),
+                'policy': INDEXED_SOURCE_POLICY,
+            },
+            'data_health': {
+                'scan': '/api/admin/data-health/scan',
+                'scan_async_supported': True,
+                'repair': '/api/admin/data-health/repair',
+                'repair_binds': ['report_id', 'data_generation'],
+            },
+            'backfills': {
+                'card_identity_async_supported': True,
+                'gap_a_async_supported': True,
+            },
+        },
+    })
+
+
 @main_bp.route('/api/admin/data-health', methods=['GET'])
 @admin_required
 def get_data_health():
     from services.data_health import get_status, latest_report
     report = latest_report()
-    return jsonify({'success': True, 'status': get_status(), 'report': report})
+    status = get_status()
+    if report is None and status.get('phase') == 'error':
+        return jsonify({'success': False, 'error': '資料健康狀態無法讀取', 'status': status, 'report': None}), 503
+    return jsonify({'success': True, 'status': status, 'report': report})
 
 
 @main_bp.route('/api/admin/data-health/scan', methods=['POST'])
 @admin_required
+@_job_errors
 def start_data_health_scan():
-    from services.data_health import scan_database, get_status
+    from services.data_health import scan_database, start_scan_job, get_status
+    payload = _payload()
+    if _parse_bool_flag(payload.get('async')):
+        return _accepted(start_scan_job(trigger='manual', background=True, **_claim()), '已開始背景健康檢查')
     report = scan_database(trigger='manual')
+    if report.get('error'):
+        return jsonify({'success': False, 'error': report['error'], 'report': report, 'status': get_status()}), 500
     return jsonify({'success': True, 'report': report, 'status': get_status()})
 
 
 @main_bp.route('/api/admin/data-health/ack', methods=['POST'])
 @admin_required
 def ack_data_health():
-    from services.data_health import acknowledge, latest_report
+    from services.data_health import acknowledge
     payload = request.get_json(silent=True) or {}
-    acknowledge(payload.get('report_id'))
-    return jsonify({'success': True, 'report': latest_report()})
+    if not isinstance(payload, dict):
+        return jsonify({'success': False, 'error': '請提供 JSON 物件'}), 400
+    ok, result = acknowledge(payload.get('report_id'))
+    if not ok:
+        code = 404 if 'not found' in str(result).lower() else 500
+        return jsonify({'success': False, 'error': str(result)}), code
+    return jsonify({'success': True, 'report': result})
 
 
 @main_bp.route('/api/admin/data-health/repair', methods=['POST'])
@@ -2765,7 +3008,15 @@ def ack_data_health():
 @_job_errors
 def start_data_health_repair():
     from services.data_health import start_repair
-    return _accepted(start_repair(**_claim()), '已開始背景修復')
+    data = _payload()
+    return _accepted(
+        start_repair(
+            report_id=data.get('report_id'),
+            expected_generation=data.get('data_generation'),
+            **_claim(),
+        ),
+        '已開始背景修復',
+    )
 
 
 @main_bp.route('/api/admin/provisional/extract', methods=['POST'])
@@ -2853,6 +3104,28 @@ def _card_identity_admin(*, backfill=False):
 @main_bp.route('/api/admin/card-identity/backfill', methods=['POST'])
 @admin_required
 def backfill_card_identity():
+    raw = request.get_json(silent=True) if callable(getattr(request, 'get_json', None)) else None
+    data = raw if isinstance(raw, dict) else {}
+    if _parse_bool_flag(data.get('async')):
+        @_job_errors
+        def _enqueue():
+            def work():
+                conn = database.get_db_connection()
+                if not conn:
+                    raise RuntimeError('資料庫連線失敗')
+                try:
+                    if not _db.has_table(conn, 'card_printings'):
+                        raise RuntimeError('請先套用 Migration 006')
+                    counts = run_full_backfill(conn)
+                    conn.commit()
+                    return jobs.result(updated=sum(int(v) for v in counts.values() if isinstance(v, int)), counts=counts)
+                except Exception:
+                    conn.rollback()
+                    raise
+                finally:
+                    conn.close()
+            return _accepted(jobs.run('card_identity.backfill', 'cards:all', work, background=True, params=data, **_claim()), '已開始背景卡牌識別回填')
+        return _enqueue()
     return _card_identity_admin(backfill=True)
 
 
@@ -3001,13 +3274,19 @@ def put_limitless_meta_brief(combo_key):
     from services.limitless_decks.meta_field import update_brief
 
     data = request.get_json(silent=True) or {}
+    actor = getattr(current_user, 'username', '') or 'admin'
     result = update_brief(
         combo_key,
         analysis=data.get('analysis') if isinstance(data.get('analysis'), dict) else None,
         label_zh=data.get('label_zh'),
         note=str(data.get('note') or 'manual edit'),
+        source='human',
+        actor=actor,
+        base_revision=data.get('base_revision'),
+        expected_reset_epoch=data.get('reset_epoch'),
     )
-    return jsonify(result), 200 if result.get('success') else 400
+    status = 200 if result.get('success') else (409 if result.get('conflict') else 400)
+    return jsonify(result), status
 
 
 @main_bp.route('/api/admin/limitless-meta/briefs/<path:combo_key>/revise', methods=['POST'])
@@ -3020,7 +3299,24 @@ def revise_limitless_meta_brief(combo_key):
     if not message:
         return jsonify({'success': False, 'error': '請輸入要改邊啲分析'}), 400
     result = revise_brief_with_ai(combo_key, message)
-    return jsonify(result), 200 if result.get('success') else 400
+    status = 200 if result.get('success') else (409 if result.get('conflict') else 400)
+    return jsonify(result), status
+
+
+@main_bp.route('/api/admin/limitless-meta/briefs/<path:combo_key>/accept-proposal', methods=['POST'])
+@admin_required
+def accept_limitless_meta_proposal(combo_key):
+    from services.limitless_decks.meta_field import accept_brief_proposal
+
+    data = request.get_json(silent=True) or {}
+    actor = getattr(current_user, 'username', '') or 'admin'
+    result = accept_brief_proposal(
+        combo_key,
+        actor=actor,
+        base_revision=data.get('base_revision'),
+    )
+    status = 200 if result.get('success') else (409 if result.get('conflict') else 400)
+    return jsonify(result), status
 
 
 @main_bp.route('/api/admin/limitless-meta/reset', methods=['POST'])
@@ -3029,7 +3325,8 @@ def revise_limitless_meta_brief(combo_key):
 def reset_limitless_meta_data():
     from services.limitless_decks.meta_field import reset_meta_data
 
-    result = reset_meta_data()
+    actor = getattr(current_user, 'username', '') or 'admin'
+    result = reset_meta_data(actor=actor)
     return jsonify(result), 200 if result.get('success') else 500
 
 
@@ -3146,18 +3443,23 @@ def get_limitless_update_status():
 @_job_errors
 def refresh_limitless_indexes():
     from services.limitless_decks.updater import refresh_indexes, validated_options
-    data = validated_options(_payload())
+    raw = dict(_payload())
+    is_async = _parse_bool_flag(raw.pop('async', False))
+    data = validated_options(raw)
 
     def work():
         index = refresh_indexes(data['regions'], data.get('max_tournaments'),
                                 max_pages_per_region=data.get('max_index_pages_per_region'),
                                 max_tournaments_per_region=data.get('max_tournaments_per_region'))
         return jobs.result(updated=index['tournaments'], failed=int(not index['tournaments']), **index)
-    return _limitless_response('indexes', work, data)
+    return _limitless_response('indexes', work, data, background=is_async)
 
 
-def _limitless_response(kind, work, data):
-    result = jobs.run('limitless.' + kind, 'decks:limitless', work, params=data, **_claim())
+def _limitless_response(kind, work, data, *, background=False):
+    if background:
+        run_id = jobs.run('limitless.' + kind, 'decks:limitless', work, background=True, params=data, **_claim())
+        return _accepted(run_id, f'Limitless {kind} 任務已排程')
+    result = jobs.run('limitless.' + kind, 'decks:limitless', work, timeout=120, params=data, **_claim())
     return jsonify({'success': result['success'], 'run_id': result['run_id'], 'result': result,
                     'error': None if result['success'] else result['message']}), 200 if result['success'] else 502
 
@@ -3167,10 +3469,12 @@ def _limitless_response(kind, work, data):
 @_job_errors
 def update_limitless_tournament(tournament_id):
     from services.limitless_decks.updater import update_tournament, validated_options
-    data = validated_options({'stale_hours': 0, **_payload()})
+    raw = dict(_payload())
+    is_async = _parse_bool_flag(raw.pop('async', False))
+    data = validated_options({'stale_hours': 0, **raw})
     return _limitless_response('tournament', lambda: update_tournament(
         tournament_id, data['include_bling'], data['stale_hours'], data.get('max_decks'),
-        use_tcgdex=data['use_tcgdex']), dict(data, tournament_id=tournament_id))
+        use_tcgdex=data['use_tcgdex']), dict(data, tournament_id=tournament_id), background=is_async)
 
 
 @main_bp.route('/api/admin/limitless/update/deck/<path:deck_id>', methods=['POST'])
@@ -3178,9 +3482,11 @@ def update_limitless_tournament(tournament_id):
 @_job_errors
 def update_limitless_deck(deck_id):
     from services.limitless_decks.updater import update_deck, validated_options
-    data = validated_options(_payload())
+    raw = dict(_payload())
+    is_async = _parse_bool_flag(raw.pop('async', False))
+    data = validated_options(raw)
     return _limitless_response('deck', lambda: update_deck(deck_id, data['include_bling'],
-        use_tcgdex=data['use_tcgdex']), dict(data, deck_id=deck_id))
+        use_tcgdex=data['use_tcgdex']), dict(data, deck_id=deck_id), background=is_async)
 
 
 @main_bp.route('/api/admin/limitless/rematch/stats')
@@ -3189,7 +3495,9 @@ def limitless_rematch_stats():
     from services.limitless_decks.rematcher import missing_stats
 
     try:
-        return jsonify({'success': True, 'stats': missing_stats()})
+        langs_raw = (request.args.get('languages') or '').strip()
+        languages = [x.strip() for x in langs_raw.split(',') if x.strip()] if langs_raw else None
+        return jsonify({'success': True, 'stats': missing_stats(languages=languages)})
     except Exception as e:
         print(f"Error: {e}")
         return jsonify({'success': False, 'error': '伺服器內部錯誤，請稍後再試'}), 500
@@ -3242,16 +3550,95 @@ def _deck_variant_aliases(conn, *, card_ids=(), variant_ids=()):
     return try_hub(conn, lookup) or {}
 
 
+def _normalize_variant_int(raw_id):
+    """Parse integer variant_id from int, '12', or 'v_12'; return None otherwise."""
+    if raw_id is None or isinstance(raw_id, bool):
+        return None
+    text = str(raw_id).strip()
+    if text.startswith('v_'):
+        text = text[2:]
+    return int(text) if text.isdecimal() else None
+
+
+def _build_jp_search_term_specs(conn, cursor, safe_terms, *, is_pg):
+    """Expand each search term independently (no global OR merge, no 80-id truncation)."""
+    specs = []
+    like_op = "ILIKE" if is_pg else "LIKE"
+    for term in safe_terms:
+        aliases = {term}
+        bare = re.sub(r'(?i)(ex|gx|vstar|vmax|v)$', '', term).strip()
+        if bare:
+            aliases.update({bare, f"{bare}ex", f"{bare}EX"})
+        term_card_ids = []
+        term_variant_ids = set()
+        try:
+            like_params = []
+            like_sql = []
+            for seed in ({term, bare} if bare else {term}):
+                like_sql.append(f"name {like_op} %s OR japanese_name {like_op} %s")
+                like_params.extend([f"%{seed}%", f"%{seed}%"])
+            cursor.execute(
+                f"SELECT card_id, name, japanese_name FROM cards WHERE {' OR '.join(like_sql)}",
+                like_params,
+            )
+            for row in cursor.fetchall():
+                cid = row.get("card_id")
+                if cid:
+                    term_card_ids.append(str(cid))
+                for name in (row.get("name"), row.get("japanese_name")):
+                    text = str(name or "").strip()
+                    if text:
+                        aliases.add(text)
+            if term_card_ids:
+                known = _deck_variant_aliases(conn, card_ids=term_card_ids)
+                for vid in known:
+                    parsed = _normalize_variant_int(vid)
+                    if parsed is not None:
+                        term_variant_ids.add(parsed)
+                if is_pg:
+                    cursor.execute(
+                        "SELECT external_variant_id FROM id_mapping WHERE local_card_id = ANY(%s)",
+                        (term_card_ids,),
+                    )
+                else:
+                    ph = ','.join(['%s'] * len(term_card_ids))
+                    cursor.execute(
+                        f"SELECT external_variant_id FROM id_mapping WHERE local_card_id IN ({ph})",
+                        term_card_ids,
+                    )
+                for mapped in cursor.fetchall():
+                    parsed = _normalize_variant_int(mapped.get("external_variant_id"))
+                    if parsed is not None:
+                        term_variant_ids.add(parsed)
+        except Exception:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        specs.append({
+            "term": term,
+            "aliases": sorted(a for a in aliases if a),
+            "patterns": [f"%{a}%" for a in sorted(aliases) if a],
+            "card_ids": sorted(set(term_card_ids)),
+            "variant_ids": sorted(term_variant_ids),
+        })
+    return specs
+
+
 @main_bp.route('/api/decks/japanese/list')
 def get_japanese_decks():
     """
-    日本牌組列表 — 高速版：使用 deck_search_index 預計算表
-    - 多詞搜索：空白分隔 → COUNT DISTINCT card_name → 關聯度排序
-    - 動態 Hashtag：從 card_list + mapping_cache 解析
+    日本牌組列表 — 嚴格多詞跨列 AND + 精確 typed variant_id 查詢（P0-11 / P1-14 / Audit B P1-17）
+    - 每個詞各自對 deck_search_index / deck_cards / jsonb card_list 做獨立 EXISTS，再以 AND 交集
+    - 列表與 total COUNT 共用完全一致的 WHERE 條件，杜絕分頁與總數漂移
+    - variant_id 僅做精確整數比對（支援 int / "12" / "v_12"），絕不做子字串 LIKE
     """
     search_query = request.args.get('q', '').strip()
     sort_mode = request.args.get('sort', 'match_count')
-    page = int(request.args.get('page', 1))
+    try:
+        page = max(1, int(request.args.get('page', 1)))
+    except (TypeError, ValueError):
+        page = 1
     per_page = 20
 
     conn = database.get_db_connection()
@@ -3260,6 +3647,7 @@ def get_japanese_decks():
 
     try:
         cursor = conn.cursor()
+        is_pg = isinstance(getattr(conn, 'server_version', None), int)
         search_terms = [t for t in re.split(r'[\s\u3000]+', search_query) if t] if search_query else []
 
         if search_terms:
@@ -3267,118 +3655,195 @@ def get_japanese_decks():
             if not safe_terms:
                 return jsonify({'success': True, 'decks': [], 'total': 0, 'page': page, 'pages': 1, 'suggestion': None})
 
-            alias_groups = []
-            variant_ids = set()
-            for term in safe_terms:
-                aliases = {term}
-                bare = re.sub(r'(?i)(ex|gx|vstar|vmax|v)$', '', term).strip()
-                if bare:
-                    aliases.update({bare, f"{bare}ex", f"{bare}EX"})
-                try:
-                    like_params = []
-                    like_sql = []
-                    for seed in {term, bare} if bare else {term}:
-                        like_sql.append("name ILIKE %s OR japanese_name ILIKE %s")
-                        like_params.extend([f"%{seed}%", f"%{seed}%"])
-                    cursor.execute(
-                        f"SELECT card_id, name, japanese_name FROM cards WHERE {' OR '.join(like_sql)} LIMIT 40",
-                        like_params,
-                    )
-                    card_ids = []
-                    for row in cursor.fetchall():
-                        if row.get("card_id"):
-                            card_ids.append(row["card_id"])
-                        for name in (row.get("name"), row.get("japanese_name")):
-                            text = str(name or "").strip()
-                            if text:
-                                aliases.add(text)
-                    if card_ids:
-                        known = _deck_variant_aliases(conn, card_ids=card_ids)
-                        variant_ids.update(int(vid) for vid in known if vid.isdecimal())
-                        cursor.execute(
-                            "SELECT external_variant_id FROM id_mapping WHERE local_card_id = ANY(%s)",
-                            (card_ids,),
-                        )
-                        for mapped in cursor.fetchall():
-                            if mapped.get("external_variant_id") is not None:
-                                variant_ids.add(int(mapped["external_variant_id"]))
-                except Exception:
-                    conn.rollback()
-                alias_groups.append([f"%{alias}%" for alias in aliases if alias])
+            specs = _build_jp_search_term_specs(conn, cursor, safe_terms, is_pg=is_pg)
 
-            index_wheres = []
-            card_wheres = []
-            params = []
-            card_params = []
-            match_parts = []
-            for aliases in alias_groups:
-                index_wheres.append("(" + " OR ".join(["dsi.card_name ILIKE %s"] * len(aliases)) + ")")
-                card_wheres.append("(" + " OR ".join(["c.name ILIKE %s OR c.japanese_name ILIKE %s"] * len(aliases)) + ")")
-                params.extend(aliases)
-                card_params.extend([item for alias in aliases for item in (alias, alias)])
-                match_parts.append("MAX(CASE WHEN " + " OR ".join(["dsi.card_name ILIKE %s"] * len(aliases)) + " THEN 1 ELSE 0 END)")
-            match_expr = " + ".join(match_parts)
-
-            order_clause = "matched_card_count DESC, match_count DESC, d.deck_date DESC"
-            if sort_mode == 'date':
-                order_clause = "d.deck_date DESC, matched_card_count DESC, match_count DESC"
-
-            list_wheres = []
-            list_params = []
-            for vid in sorted(variant_ids)[:80]:
-                list_wheres.append("d.card_list LIKE %s OR d.card_list LIKE %s")
-                list_params.extend([f'%"id": {vid}%', f'%"id":{vid}%'])
-            live_sql = (
-                "SELECT d.id FROM imported_decks d WHERE " + " OR ".join(list_wheres)
-                if list_wheres else
-                "SELECT NULL::int AS id WHERE FALSE"
-            )
-
-            count_sql = f"""
-                SELECT COUNT(*) AS cnt FROM (
-                    SELECT dsi.deck_id FROM deck_search_index dsi WHERE {' AND '.join(index_wheres)}
-                    UNION
-                    {live_sql}
-                ) hits
-            """
-            cursor.execute(count_sql, params + list_params)
-            total_count = cursor.fetchone()['cnt']
-
-            search_sql = f"""
-                WITH matched_decks AS (
-                    SELECT dsi.deck_id,
-                           ({match_expr}) as match_count,
-                           COALESCE(SUM(dsi.count), 0) as matched_card_count
-                    FROM deck_search_index dsi
-                    WHERE {' AND '.join(index_wheres)}
-                    GROUP BY dsi.deck_id
-                    UNION
-                    SELECT live.id AS deck_id, %s AS match_count, 1 AS matched_card_count
-                    FROM ({live_sql}) live
+            if is_pg:
+                json_valid_sql = (
+                    "pg_input_is_valid(d.card_list, 'jsonb')"
+                    if conn.server_version >= 160000
+                    else "left(btrim(d.card_list), 1) = '['"
                 )
-                SELECT d.id, d.deck_code, d.title, d.deck_date, d.image_url, d.card_list, d.tags,
-                       MAX(matched_decks.match_count) AS match_count,
-                       MAX(matched_decks.matched_card_count) AS matched_card_count
-                FROM matched_decks
-                JOIN imported_decks d ON d.id = matched_decks.deck_id
-                GROUP BY d.id, d.deck_code, d.title, d.deck_date, d.image_url, d.card_list, d.tags
-                ORDER BY {order_clause}
-                LIMIT %s OFFSET %s
-            """
-            cursor.execute(
-                search_sql,
-                params + params + [len(safe_terms)] + list_params + [per_page, (page - 1) * per_page],
-            )
-            deck_rows = cursor.fetchall()
+                term_wheres = []
+                where_params = []
+                all_patterns = []
+                all_variant_ids = set()
 
-            has_full_match = bool(deck_rows) and any((r['match_count'] or 0) >= len(search_terms) for r in deck_rows)
+                for spec in specs:
+                    patterns = spec["patterns"]
+                    card_ids = spec["card_ids"]
+                    variant_ids = spec["variant_ids"]
+                    all_patterns.extend(patterns)
+                    all_variant_ids.update(variant_ids)
+
+                    branches = [
+                        """EXISTS (
+                            SELECT 1 FROM deck_search_index dsi
+                            WHERE dsi.deck_id = d.id AND dsi.count > 0 AND dsi.card_name ILIKE ANY(%s)
+                        )"""
+                    ]
+                    where_params.append(patterns)
+
+                    if card_ids:
+                        branches.append(
+                            """EXISTS (
+                                SELECT 1 FROM deck_cards dc
+                                JOIN cards c ON c.card_id = dc.local_card_id
+                                WHERE dc.deck_id = d.id AND dc.quantity > 0
+                                  AND (c.name ILIKE ANY(%s) OR c.japanese_name ILIKE ANY(%s) OR c.card_id = ANY(%s))
+                            )"""
+                        )
+                        where_params.extend([patterns, patterns, card_ids])
+                    else:
+                        branches.append(
+                            """EXISTS (
+                                SELECT 1 FROM deck_cards dc
+                                JOIN cards c ON c.card_id = dc.local_card_id
+                                WHERE dc.deck_id = d.id AND dc.quantity > 0
+                                  AND (c.name ILIKE ANY(%s) OR c.japanese_name ILIKE ANY(%s))
+                            )"""
+                        )
+                        where_params.extend([patterns, patterns])
+
+                    if variant_ids:
+                        branches.append(
+                            f"""(
+                                d.card_list IS NOT NULL AND d.card_list <> ''
+                                AND {json_valid_sql}
+                                AND jsonb_typeof(d.card_list::jsonb) = 'array'
+                                AND EXISTS (
+                                    SELECT 1 FROM jsonb_array_elements(d.card_list::jsonb) elem
+                                    WHERE COALESCE(NULLIF(regexp_replace(COALESCE(elem->>'c', '0'), '[^0-9-]', '', 'g'), ''), '0')::int > 0
+                                      AND regexp_replace(COALESCE(elem->>'id', ''), '^v_', '') ~ '^[0-9]+$'
+                                      AND (regexp_replace(COALESCE(elem->>'id', ''), '^v_', ''))::bigint = ANY(%s::bigint[])
+                                )
+                            )"""
+                        )
+                        where_params.append(variant_ids)
+
+                    term_wheres.append("(" + " OR ".join(branches) + ")")
+
+                combined_where = " AND ".join(term_wheres)
+                cursor.execute(f"SELECT COUNT(*) AS cnt FROM imported_decks d WHERE {combined_where}", where_params)
+                total_count = int(cursor.fetchone()['cnt'])
+
+                unique_patterns = sorted(set(all_patterns))
+                order_clause = "matched_card_count DESC, d.deck_date DESC, d.id DESC"
+                if sort_mode == 'date':
+                    order_clause = "d.deck_date DESC, matched_card_count DESC, d.id DESC"
+
+                list_sql = f"""
+                    SELECT d.id, d.deck_code, d.title, d.deck_date, d.image_url, d.card_list, d.tags,
+                           %s AS match_count,
+                           GREATEST(
+                               COALESCE((
+                                   SELECT SUM(dsi.count) FROM deck_search_index dsi
+                                   WHERE dsi.deck_id = d.id AND dsi.count > 0 AND dsi.card_name ILIKE ANY(%s)
+                               ), 0),
+                               1
+                           ) AS matched_card_count
+                    FROM imported_decks d
+                    WHERE {combined_where}
+                    ORDER BY {order_clause}
+                    LIMIT %s OFFSET %s
+                """
+                cursor.execute(
+                    list_sql,
+                    [len(safe_terms), unique_patterns] + where_params + [per_page, (page - 1) * per_page],
+                )
+                deck_rows = cursor.fetchall()
+            else:
+                # SQLite fallback with identical per-term AND + exact variant_id semantics.
+                cursor.execute("SELECT id, deck_code, title, deck_date, image_url, card_list, tags FROM imported_decks")
+                all_decks = cursor.fetchall()
+                index_by_deck = {}
+                if _db.has_table(conn, 'deck_search_index'):
+                    cursor.execute("SELECT deck_id, card_name, count FROM deck_search_index WHERE count > 0")
+                    for r in cursor.fetchall():
+                        index_by_deck.setdefault(r['deck_id'], []).append((str(r['card_name'] or ''), int(r['count'] or 0)))
+                cards_by_deck = {}
+                if _db.has_table(conn, 'deck_cards'):
+                    dc_cols = _db.columns(conn, 'deck_cards')
+                    qty_col = 'quantity' if 'quantity' in dc_cols else ('count' if 'count' in dc_cols else None)
+                    cid_col = 'local_card_id' if 'local_card_id' in dc_cols else ('card_id' if 'card_id' in dc_cols else None)
+                    if qty_col and cid_col:
+                        cursor.execute(
+                            f"""SELECT dc.deck_id, dc.{cid_col} AS card_id, dc.{qty_col} AS count, c.name, c.japanese_name
+                               FROM deck_cards dc LEFT JOIN cards c ON c.card_id = dc.{cid_col}
+                               WHERE dc.{qty_col} > 0"""
+                        )
+                        for r in cursor.fetchall():
+                            cards_by_deck.setdefault(r['deck_id'], []).append(r)
+
+                matched = []
+                for row in all_decks:
+                    did = row['id']
+                    try:
+                        parsed_cl = json.loads(row['card_list']) if row.get('card_list') else []
+                    except Exception:
+                        parsed_cl = []
+                    if not isinstance(parsed_cl, list):
+                        parsed_cl = []
+                    cl_variants = set()
+                    for item in parsed_cl:
+                        if not isinstance(item, dict):
+                            continue
+                        try:
+                            qty = int(item.get('c', 0))
+                        except (TypeError, ValueError):
+                            qty = 0
+                        if qty <= 0:
+                            continue
+                        vid = _normalize_variant_int(item.get('id'))
+                        if vid is not None:
+                            cl_variants.add(vid)
+
+                    ok_all = True
+                    matched_sum = 0
+                    for spec in specs:
+                        lower_aliases = [a.lower() for a in spec['aliases']]
+                        vid_set = set(spec['variant_ids'])
+                        cid_set = set(spec['card_ids'])
+                        term_hit = False
+                        for cname, cnt in index_by_deck.get(did, []):
+                            low = cname.lower()
+                            if any(a in low for a in lower_aliases):
+                                term_hit = True
+                                matched_sum += cnt
+                        if not term_hit:
+                            for crow in cards_by_deck.get(did, []):
+                                n1 = str(crow.get('name') or '').lower()
+                                n2 = str(crow.get('japanese_name') or '').lower()
+                                if str(crow.get('card_id') or '') in cid_set or any(a in n1 or a in n2 for a in lower_aliases):
+                                    term_hit = True
+                                    matched_sum += int(crow.get('count') or 0)
+                        if not term_hit and vid_set and (cl_variants & vid_set):
+                            term_hit = True
+                            matched_sum += 1
+                        if not term_hit:
+                            ok_all = False
+                            break
+                    if ok_all:
+                        item_row = dict(row)
+                        item_row['match_count'] = len(safe_terms)
+                        item_row['matched_card_count'] = max(1, matched_sum)
+                        matched.append(item_row)
+
+                if sort_mode == 'date':
+                    matched.sort(key=lambda r: (str(r.get('deck_date') or ''), int(r.get('matched_card_count') or 0), int(r['id'])), reverse=True)
+                else:
+                    matched.sort(key=lambda r: (int(r.get('matched_card_count') or 0), str(r.get('deck_date') or ''), int(r['id'])), reverse=True)
+                total_count = len(matched)
+                start_idx = (page - 1) * per_page
+                deck_rows = matched[start_idx:start_idx + per_page]
+
+            has_full_match = total_count > 0
         else:
             # 無搜索：顯示最新牌組
             cursor.execute("SELECT COUNT(*) as cnt FROM imported_decks")
             total_count = cursor.fetchone()['cnt']
             cursor.execute("""
                 SELECT id, deck_code, title, deck_date, image_url, card_list, tags
-                FROM imported_decks ORDER BY deck_date DESC LIMIT %s OFFSET %s
+                FROM imported_decks ORDER BY deck_date DESC, id DESC LIMIT %s OFFSET %s
             """, (per_page, (page - 1) * per_page))
             deck_rows = cursor.fetchall()
             has_full_match = True
@@ -3391,11 +3856,15 @@ def get_japanese_decks():
                 cl = json.loads(row['card_list']) if row.get('card_list') else []
             except Exception:
                 cl = []
+            if not isinstance(cl, list):
+                cl = []
             parsed_decks.append((row, cl))
             for item in cl:
-                vid = item.get('id')
-                if vid is not None and str(vid).isdigit():
-                    variant_ids.add(int(vid))
+                if not isinstance(item, dict):
+                    continue
+                vid = _normalize_variant_int(item.get('id'))
+                if vid is not None:
+                    variant_ids.add(vid)
 
         mapping_cache = _deck_variant_aliases(conn, variant_ids=variant_ids)
         variants = [vid for vid in variant_ids if str(vid) not in mapping_cache]
@@ -3423,11 +3892,17 @@ def get_japanese_decks():
             poke_counts = {}
             matched_names = set()
             for item in cl:
-                vid = item.get('id')
+                if not isinstance(item, dict):
+                    continue
+                vid = _normalize_variant_int(item.get('id'))
+                if vid is None:
+                    continue
                 try:
-                    qty = int(item.get('c', 1) or 1)
+                    qty = int(item.get('c', 0))
                 except (TypeError, ValueError):
-                    qty = 1
+                    qty = 0
+                if qty <= 0:
+                    continue
                 lid = mapping_cache.get(str(vid))
                 if lid and lid in name_cache:
                     cname, ctype = name_cache[lid]
@@ -3447,7 +3922,7 @@ def get_japanese_decks():
             if not dynamic_tags and row.get('tags'):
                 try:
                     dynamic_tags = json.loads(row['tags'])
-                except:
+                except Exception:
                     dynamic_tags = []
 
             results.append({
@@ -3485,7 +3960,7 @@ def get_japanese_decks():
 
 @main_bp.route('/api/decks/japanese/<deck_code>')
 def get_japanese_deck_content(deck_code):
-    """獲取特定日本牌組內容 — 從 card_list + Hub / id_mapping 即時解析"""
+    """獲取特定日本牌組內容 — 從 card_list + Hub / id_mapping 即時解析（拒絕損毀 JSON 與非正數張數）"""
     conn = database.get_db_connection()
     if not conn:
         return jsonify({'success': False, 'error': '資料庫錯誤'}), 500
@@ -3504,26 +3979,45 @@ def get_japanese_deck_content(deck_code):
             return jsonify({'success': False, 'error': '找不到牌組'}), 404
 
         deck_title = row['title'] or deck_code
-        card_list = []
-        try:
-            card_list = json.loads(row['card_list']) if row['card_list'] else []
-        except json.JSONDecodeError:
+        raw_cl = row.get('card_list')
+        if raw_cl:
+            try:
+                card_list = json.loads(raw_cl) if isinstance(raw_cl, str) else raw_cl
+            except (json.JSONDecodeError, TypeError):
+                conn.close()
+                return jsonify({'success': False, 'error': '牌組資料格式損毀，無法解析'}), 500
+            if not isinstance(card_list, list):
+                conn.close()
+                return jsonify({'success': False, 'error': '牌組資料格式損毀，無法解析'}), 500
+        else:
             card_list = []
 
-        output_cards = []
+        valid_entries = []
+        for item in card_list:
+            if not isinstance(item, dict):
+                continue
+            variant_id = _normalize_variant_int(item.get('id'))
+            if variant_id is None:
+                continue
+            raw_count = item.get('c')
+            if raw_count is None or isinstance(raw_count, bool):
+                continue
+            try:
+                count = int(raw_count)
+            except (TypeError, ValueError):
+                continue
+            if count <= 0:
+                continue
+            valid_entries.append((variant_id, count))
 
+        output_cards = []
         missing_cards = []
         fallback_count = 0
         conn.close()
-        prefetched = prefetch_variants(item.get('id') for item in card_list)
+        prefetched = prefetch_variants(vid for vid, _ in valid_entries)
         conn = database.get_db_connection()
         cursor = conn.cursor()
-        for item in card_list:
-            variant_id = item.get('id')
-            count = item.get('c', 1)
-            if not variant_id:
-                continue
-
+        for variant_id, count in valid_entries:
             resolved = resolve_variant(
                 cursor,
                 variant_id,
@@ -3994,11 +4488,13 @@ def get_gap_a_logic_status():
 
 @main_bp.route('/api/admin/logic-extractor/gap-a/backfill', methods=['POST'])
 @admin_required
+@_job_errors
 def run_gap_a_logic_backfill():
-    """執行 Gap A threshold-only 抽取回填。預設 dry-run，不寫 DB。"""
+    """執行 Gap A threshold-only 抽取回填。預設 dry-run，不寫 DB；支援 async=true 非同步排程。"""
     data = request.get_json(silent=True) or {}
     dry_run = _request_bool(data.get('dry_run'), True)
     confirm = _request_bool(data.get('confirm'), False)
+    is_async = _parse_bool_flag(data.get('async'))
 
     if not dry_run and not confirm:
         return jsonify({
@@ -4017,6 +4513,27 @@ def run_gap_a_logic_backfill():
             return jsonify({'success': False, 'error': 'offset 不能小於 0'}), 400
     except (TypeError, ValueError):
         return jsonify({'success': False, 'error': 'limit/offset 參數格式錯誤'}), 400
+
+    if is_async:
+        def work():
+            conn = database.get_db_connection()
+            if not conn:
+                raise RuntimeError('資料庫連線失敗')
+            try:
+                summary = backfill_gap_a_threshold_only(
+                    conn, limit=limit, offset=offset, dry_run=dry_run, skip_empty=skip_empty,
+                )
+                if dry_run:
+                    conn.rollback()
+                else:
+                    conn.commit()
+                return jobs.result(updated=int(summary.get('updated') or 0), summary=summary)
+            except Exception:
+                conn.rollback()
+                raise
+            finally:
+                conn.close()
+        return _accepted(jobs.run('logic_extractor.gap_a', 'cards:all', work, background=True, params=data, **_claim()), '已開始背景邏輯抽取回填')
 
     conn = database.get_db_connection()
     if not conn:

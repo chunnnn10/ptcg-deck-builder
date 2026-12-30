@@ -4,12 +4,13 @@ This directory holds verified zero-reference legacy scripts, SQLite-era utilitie
 
 Every archived file preserves its original relative path under `legacy_archive/<original-path>` so historical logic remains inspectable without cluttering active code paths or production Docker builds (`Dockerfile.prod` only copies `backend/` and `frontend/`).
 
-## Archived Files (18)
+## Archived Files (19)
 
 All files below were verified to have **zero** runtime, CI, or Docker references across `backend/`, `frontend/`, `Dockerfile*`, `docker-compose*.yml`, and `.github/workflows/deploy.yml`.
 
 | Original Path | Category | Reason Archived |
 |---|---|---|
+| `backend/services/deck_importer/deck_importer.py` | Wave 4.3 legacy shop importer | Uncoordinated legacy scraper/importer writing `imported_decks`/`deck_cards` without `card_list`, `deck_search_index`, or shared job locks. Use `backend/services/deck_importer/deck_updater.py` (CLI/API unified job). |
 | `backend/services/crawler/update_pokemon.py` | Wave 4.2 SQLite | Unreferenced HK scan; obsolete database path and unbounded queue. Do not execute. |
 | `backend/services/crawler/update_japanese_name.py` | Wave 4.2 SQLite | Unreferenced name-only PTCGSP writer. Use the printing-checked PostgreSQL supplement instead. |
 | `backend/services/crawler/crawler_app.py.bak` | Legacy SQLite crawler backup | Superseded by PostgreSQL `backend/services/crawler/crawler.py`; `.bak` leftover also risked being bundled into `Dockerfile.prod`. |
@@ -43,6 +44,3 @@ The following 3 reference files contain valuable parsing logic under active revi
   - `scripts/backup_user_data.sh` — Referenced by `backend/services/user_backup.py` and `docs/BACKUP_RESTORE.md`.
   - `參考資料/HK/擴充包彈窗完整HTML路徑.html` — Offline expansion modal HTML reference used as fallback in `backend/services/crawler/crawler.py`.
   - `參考資料/` HTML snapshots — Static HTML parser reference captures (non-executable).
-- **Deferred `backend/` legacy `.py` files (outside Phase 1B file ownership boundary)**:
-  - `backend/services/deck_importer/deck_importer.py`
-  (Left untouched during Phase 1B to avoid colliding with parallel backend refactoring; can be archived once backend cleanup completes.)

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import re
 from datetime import datetime
 from urllib.parse import urljoin, urlparse
@@ -51,8 +52,11 @@ def deck_url_from_id(deck_id: str) -> str:
 
 
 def _int_or_none(value) -> int | None:
-    match = re.search(r"\d+", str(value or ""))
-    return int(match.group(0)) if match else None
+    text = str(value or "")
+    match = re.search(r"\d{1,3}(?:,\d{3})+|\d+", text)
+    if not match:
+        return None
+    return int(match.group(0).replace(",", ""))
 
 
 def _clean_text(value: str | None) -> str:
@@ -64,7 +68,11 @@ def _parse_date(value: str | None) -> str | None:
     if not value:
         return None
     if re.match(r"^\d{4}-\d{2}-\d{2}$", value):
-        return value
+        try:
+            datetime.strptime(value, "%Y-%m-%d")
+            return value
+        except ValueError:
+            return None
     value = re.sub(r"(\d+)(st|nd|rd|th)", r"\1", value)
     for fmt in ("%d %B %Y", "%d %b %y", "%d %b %Y"):
         try:
@@ -79,14 +87,15 @@ def _parse_infobox(soup: BeautifulSoup) -> dict:
     line_el = soup.select_one(".infobox-line")
     flag_el = title_el.select_one("img.flag[alt]") if title_el else None
     line = _clean_text(line_el.get_text(" ", strip=True) if line_el else "")
-    parts = [p.strip() for p in re.split(r"\s*(?:\u2022|\u2027|\||-)\s*", line) if p.strip()]
+    # Never split on hyphens inside ISO dates (e.g. 2026-12-01 • 1,234 Players).
+    parts = [p.strip() for p in re.split(r"\s*(?:\u2022|\u2027|\|)\s*|\s+-\s+", line) if p.strip()]
     players = None
     date_value = None
     location = flag_el.get("alt") if flag_el else None
     for part in parts:
-        if "Player" in part:
+        if re.search(r"\bplayers?\b", part, re.I):
             players = _int_or_none(part)
-        elif not date_value:
+        elif not date_value and _parse_date(part):
             date_value = _parse_date(part)
         elif not location and not re.search(r"\b[A-Z0-9]{2,5}\s*-\s*[A-Z0-9]{2,5}\b", part):
             location = part
@@ -96,6 +105,25 @@ def _parse_infobox(soup: BeautifulSoup) -> dict:
         "location": location,
         "players": players,
     }
+
+
+def has_next_index_page(html: str, current_page: int) -> bool | None:
+    """Inspect real pagination links in index HTML; return True/False if pagination exists, None if absent."""
+    if not isinstance(html, (str, bytes)):
+        return None
+    soup = BeautifulSoup(html or "", "html.parser")
+    nav = soup.select_one(".pagination, ul.pagination, nav[aria-label*='page' i]")
+    page_nums = set()
+    for link in soup.select("a[href*='page=']"):
+        match = re.search(r"[?&]page=(\d+)", link.get("href") or "")
+        if match:
+            page_nums.add(int(match.group(1)))
+    if page_nums:
+        return any(num > current_page for num in page_nums)
+    if nav:
+        next_link = nav.select_one("a[rel='next'], a.next")
+        return next_link is not None
+    return None
 
 
 def parse_global_tournament_index(html: str) -> list[dict]:
@@ -238,6 +266,11 @@ def _image_map_from_visual_cards(soup: BeautifulSoup) -> dict[tuple[str, str], s
 
 
 def parse_decklist(html: str, language: str, mode: str) -> dict:
+    if language not in ("jp", "en"):
+        raise ValueError(f"Unsupported language: {language}")
+    if mode not in ("normal", "bling"):
+        raise ValueError(f"Unsupported mode: {mode}")
+
     soup = BeautifulSoup(html, "html.parser")
     title_el = soup.select_one(".decklist-title")
     title = _strip_price_from_title(title_el.get_text(" ", strip=True) if title_el else "")
@@ -252,30 +285,47 @@ def parse_decklist(html: str, language: str, mode: str) -> dict:
             count_el = link.select_one(".card-count")
             name_el = link.select_one(".card-name")
             href = link.get("href") or ""
-            match = re.search(r"/cards/(?:jp|en)/([^/]+)/([^/?#]+)", href)
+            match = re.search(r"/cards/(jp|en)/([^/]+)/([^/?#]+)", href)
+            if match:
+                link_lang = match.group(1).lower()
+                if link_lang != language:
+                    raise ValueError(
+                        f"Decklist language mismatch: requested {language}, found /cards/{link_lang}/"
+                    )
+            count = _int_or_none(count_el.get_text(strip=True) if count_el else "")
+            if not count or count <= 0:
+                raise ValueError(f"Invalid or missing card count in {language}/{mode} decklist")
+            card_name = _clean_text(name_el.get_text(" ", strip=True) if name_el else "")
+            if not card_name:
+                raise ValueError(f"Missing card name in {language}/{mode} decklist")
+
             set_img = link.select_one("img.set")
-            set_code = match.group(1) if match else (set_img.get("alt") if set_img else "")
-            set_number = match.group(2) if match else ""
+            set_code = match.group(2) if match else (set_img.get("alt") if set_img else "")
+            set_number = match.group(3) if match else ""
             line_order += 1
             cards.append({
                 "language": language,
                 "mode": mode,
                 "section": section,
                 "line_order": line_order,
-                "count": _int_or_none(count_el.get_text(strip=True) if count_el else "") or 0,
-                "card_name": _clean_text(name_el.get_text(" ", strip=True) if name_el else ""),
+                "count": count,
+                "card_name": card_name,
                 "set_code": set_code,
                 "set_number": set_number,
                 "limitless_card_url": absolute_url(href) if href else "",
                 "limitless_image_url": image_map.get((set_code, set_number), ""),
             })
 
+    raw_text = build_raw_text(cards)
+    raw_hash = hashlib.sha256(raw_text.encode("utf-8")).hexdigest() if raw_text else ""
     return {
         "title": title,
         "language": language,
         "mode": mode,
         "cards": cards,
-        "raw_text": build_raw_text(cards),
+        "total_cards": sum(int(c["count"]) for c in cards),
+        "raw_text": raw_text,
+        "raw_hash": raw_hash,
     }
 
 

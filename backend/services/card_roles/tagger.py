@@ -1,19 +1,18 @@
 """效果角色標籤（card role tags）：LLM 提取 + 程式碼驗證 + 人工審核。
 
-姊妹層 of ``logic_extractor``：
-- logic_extractor：規則式、精確 predicate（Gap A）
-- card_roles：粗粒度功能角色，LLM 提取；evidence 必須逐字存在於卡文（verifier 檢查），
-  標註結果先入 pending 佇列，人工（admin）批准後才生效。
-
-Anti-hallucination 原則：
-- LLM 只負責「提取」：從卡文提取 (role, params, evidence)
-- 角色/參數鍵的語義由 ROLE_SCHEMAS（程式碼固定字典）決定
-- verify_evidence 以純程式碼檢查 evidence 逐字存在，不存在即丟棄該角色
-- 高置信度（>= CARD_ROLE_AUTO_APPROVE_CONFIDENCE）自動批准，其餘進 pending
+Wave 4.3 (P1-08):
+- 以卡片內容 hash + 模型版本 + 規則版本驅動增量，排除 replaced 卡。
+- 區分 'labeled' / 'no_roles' / 'all_rejected' / 'empty_text' / 'retryable_error'。
+- INSERT ... ON CONFLICT DO NOTHING RETURNING id 確認實際新增筆數，不為 DO NOTHING 虛報計數。
+- 釋放 DB 讀連線後才執行 LLM 推理；每個 worker 在無 DB 連線狀態下推理，再以短交易提交。
+- 收齊 worker Future 結果並如實回報異常（失敗時絕不報 100% 完成）。
+- clear 支援重排待標記進度並保留人工已批准標籤。
 """
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor, as_completed
+import hashlib
 import json
 import re
 import threading
@@ -22,17 +21,15 @@ from typing import Any
 
 import config
 import database
-
+from services.card_identity import _db
 from services.ai_assistant.client import chat_completion
 
 AUTO_APPROVE_CONFIDENCE = float(getattr(config, "CARD_ROLE_AUTO_APPROVE_CONFIDENCE", 0.9))
 MAX_RETRIES = int(getattr(config, "CARD_ROLE_MAX_RETRIES", 3))
 DEFAULT_BATCH_SIZE = int(getattr(config, "CARD_ROLE_BATCH_SIZE", 200))
 LOW_CONFIDENCE = 0.6
+RULES_VERSION = "v2"
 
-# ==========================================
-# 角色字典（固定語義，LLM 不可自創）
-# ==========================================
 ROLE_SCHEMAS: dict[str, dict[str, Any]] = {
     "draw": {
         "description": "抽牌（從牌庫抽牌）",
@@ -122,17 +119,14 @@ ROLE_SCHEMAS: dict[str, dict[str, Any]] = {
 
 ROLE_NAMES = list(ROLE_SCHEMAS)
 
-# 可被 Agent 依參數過濾的參數鍵（防止任意鍵造成查詢面過廣）
 FILTERABLE_PARAM_KEYS = {
     "source", "old_hand", "reshuffle", "target", "count", "max_count",
     "destination", "from", "to", "target_type", "type", "condition",
 }
 
-# ==========================================
-# 全域狀態（供前端輪詢，參照 crawler 的 UPDATE_STATE 模式）
-# ==========================================
 UPDATE_STATE = {
     "running": False,
+    "status": "idle",
     "progress": 0,
     "message": "就緒",
     "logs": [],
@@ -141,13 +135,35 @@ UPDATE_STATE = {
     "labeled": 0,
     "auto_approved": 0,
     "pending_added": 0,
+    "no_roles": 0,
+    "all_rejected": 0,
     "rejected_roles": 0,
     "failed": 0,
+    "worker_errors": [],
     "started_at": "",
     "finished_at": "",
 }
 
 state_lock = threading.Lock()
+
+
+def current_model_version() -> str:
+    try:
+        from services.ai_assistant.client import get_ai_config
+        cfg = get_ai_config("chat") or {}
+        if cfg.get("model"):
+            return str(cfg["model"])
+    except Exception:
+        pass
+    return str(getattr(config, "AI_MODEL", "") or "default")
+
+
+def _has_role_009(conn) -> bool:
+    return (
+        conn is not None
+        and "card_text_hash" in _db.columns(conn, "card_role_label_progress")
+        and "outcome" in _db.columns(conn, "card_role_label_progress")
+    )
 
 
 def _log(msg: str) -> None:
@@ -161,27 +177,27 @@ def _log(msg: str) -> None:
 
 def get_status() -> dict[str, Any]:
     with state_lock:
-        return dict(UPDATE_STATE)
+        state = dict(UPDATE_STATE)
+        state["logs"] = list(UPDATE_STATE["logs"])
+        state["worker_errors"] = list(UPDATE_STATE["worker_errors"])
+        return state
 
 
-# ==========================================
-# 卡文組合（TW cards 表：description + skills_json）
-# ==========================================
 def build_tw_card_text(row: dict[str, Any]) -> str:
-    """組合 cards 表（TW 卡）的完整效果文字。
-
-    訓練家卡通常存在 description；寶可夢效果在 skills_json 的 effect 欄位。
-    """
     parts: list[str] = []
     description = (row.get("description") or "").strip()
     if description:
         parts.append(description)
-
     for text in _skill_effect_texts(row.get("skills_json")):
         if text and text not in parts:
             parts.append(text)
-
     return _normalize_text(" ".join(parts))
+
+
+def card_text_hash(row: dict[str, Any]) -> str:
+    if row.get("content_hash"):
+        return str(row["content_hash"])
+    return hashlib.sha256(build_tw_card_text(row).encode("utf-8")).hexdigest()
 
 
 def _skill_effect_texts(skills_json: Any):
@@ -207,24 +223,19 @@ def _skill_effect_texts(skills_json: Any):
 
 
 def _normalize_text(text: str) -> str:
-    """去除全部空白（含全形），用於 evidence 逐字比對。"""
     return re.sub(r"\s+", "", text or "")
 
 
-# ==========================================
-# 標註 prompt（TW 卡）
-# ==========================================
 def _role_schema_lines() -> str:
     lines = []
     for role, schema in ROLE_SCHEMAS.items():
         lines.append(f"- {role}: {schema['description']}")
         if schema.get("params"):
-            lines.append(f"  params: " + "；".join(f"{k}({v})" for k, v in schema["params"].items()))
+            lines.append("  params: " + "；".join(f"{k}({v})" for k, v in schema["params"].items()))
     return "\n".join(lines)
 
 
 def build_label_prompt(card: dict[str, Any]) -> tuple[str, str]:
-    """回傳 (system_prompt, user_prompt)。card 為 cards 表的一列。"""
     system_prompt = f"""你是一個寶可夢卡牌（PTCG）卡片效果的「功能角色」提取器。你的任務是從卡片效果文字中提取這張卡在牌組構築中的功能角色。
 
 可用的角色清單（只能從此清單選擇，一個角色最多標一次）：
@@ -280,18 +291,13 @@ def _skill_list(skills_json: Any) -> list[dict[str, Any]]:
     return result
 
 
-# ==========================================
-# Verifier（純程式碼，anti-hallucination 的守門員）
-# ==========================================
 def verify_evidence(card_text: str, evidence: Any) -> bool:
-    """evidence 必須是卡文（正規化後）的逐字子字串。"""
     if not isinstance(evidence, str) or not evidence.strip():
         return False
     return _normalize_text(evidence) in _normalize_text(card_text)
 
 
 def validate_role(card_text: str, item: dict[str, Any]) -> list[str]:
-    """驗證單一 (role, params, evidence)。回傳錯誤清單；空清單代表通過。"""
     errors: list[str] = []
     role = item.get("role")
     if not isinstance(role, str) or role not in ROLE_SCHEMAS:
@@ -314,7 +320,6 @@ def validate_role(card_text: str, item: dict[str, Any]) -> list[str]:
 
 
 def validate_payload(card_text: str, payload: Any) -> tuple[list[dict[str, Any]], list[str]]:
-    """驗證 LLM 輸出。回傳 (valid_roles, card_level_errors)。"""
     if not isinstance(payload, dict):
         return [], ["payload_not_object"]
     raw_roles = payload.get("roles")
@@ -352,80 +357,188 @@ def validate_payload(card_text: str, payload: Any) -> tuple[list[dict[str, Any]]
     return valid, errors
 
 
-# ==========================================
-# 標註執行
-# ==========================================
-def _fetch_pending_cards(conn: Any, limit: int) -> list[dict[str, Any]]:
+def _fetch_pending_cards(conn: Any, limit: int, *, model_version: str | None = None, rules_version: str = RULES_VERSION) -> list[dict[str, Any]]:
     cursor = conn.cursor()
-    cursor.execute(
-        """
-        SELECT c.card_id, c.name, c.card_type, c.sub_type, c.description, c.skills_json, c.japanese_name
-        FROM cards c
-        LEFT JOIN card_role_label_progress p ON p.card_id = c.card_id
-        WHERE p.card_id IS NULL
-          AND (
-                COALESCE(c.description, '') <> ''
-                OR (
-                    jsonb_typeof(c.skills_json) = 'array'
-                    AND jsonb_array_length(c.skills_json) > 0
-                )
-              )
-        ORDER BY c.card_id
-        LIMIT %s
-        """,
-        (limit,),
-    )
+    model = model_version or current_model_version()
+    if _has_role_009(conn):
+        cursor.execute(
+            """
+            SELECT c.card_id, c.name, c.card_type, c.sub_type, c.description, c.skills_json, c.japanese_name,
+                   md5(COALESCE(c.description, '') || '|' || COALESCE(c.skills_json::text, '')) AS content_hash
+            FROM cards c
+            LEFT JOIN card_role_label_progress p ON p.card_id = c.card_id
+            WHERE c.replaced_by IS NULL
+              AND COALESCE(c.source, 'official') <> 'replaced'
+              AND (
+                    COALESCE(c.description, '') <> ''
+                    OR (
+                        jsonb_typeof(c.skills_json) = 'array'
+                        AND jsonb_array_length(c.skills_json) > 0
+                    )
+                  )
+              AND (
+                    p.card_id IS NULL
+                    OR p.outcome = 'retryable_error'
+                    OR COALESCE(p.card_text_hash, '') <> md5(COALESCE(c.description, '') || '|' || COALESCE(c.skills_json::text, ''))
+                    OR COALESCE(p.model_version, '') <> %s
+                    OR COALESCE(p.rules_version, '') <> %s
+                  )
+            ORDER BY c.card_id
+            LIMIT %s
+            """,
+            (model, rules_version, limit),
+        )
+    else:
+        cursor.execute(
+            """
+            SELECT c.card_id, c.name, c.card_type, c.sub_type, c.description, c.skills_json, c.japanese_name
+            FROM cards c
+            LEFT JOIN card_role_label_progress p ON p.card_id = c.card_id
+            WHERE c.replaced_by IS NULL
+              AND COALESCE(c.source, 'official') <> 'replaced'
+              AND p.card_id IS NULL
+              AND (
+                    COALESCE(c.description, '') <> ''
+                    OR (
+                        jsonb_typeof(c.skills_json) = 'array'
+                        AND jsonb_array_length(c.skills_json) > 0
+                    )
+                  )
+            ORDER BY c.card_id
+            LIMIT %s
+            """,
+            (limit,),
+        )
     return [dict(row) for row in cursor.fetchall()]
 
 
-def _insert_tags(conn: Any, card_id: str, roles: list[dict[str, Any]]) -> dict[str, int]:
-    """寫入標籤；高置信度自動批准，其餘 pending。回傳 (auto_approved, pending_added)。"""
+def _upsert_progress(
+    cursor: Any,
+    card_id: str,
+    *,
+    content_hash: str,
+    model_version: str,
+    rules_version: str,
+    outcome: str,
+    last_error: str = "",
+) -> None:
+    if _has_role_009(cursor.connection):
+        cursor.execute(
+            """
+            INSERT INTO card_role_label_progress
+                (card_id, processed_at, attempt_count, card_text_hash, model_version, rules_version, outcome, last_error)
+            VALUES (%s, CURRENT_TIMESTAMP, 1, %s, %s, %s, %s, %s)
+            ON CONFLICT (card_id) DO UPDATE SET
+                processed_at = CURRENT_TIMESTAMP,
+                attempt_count = card_role_label_progress.attempt_count + 1,
+                card_text_hash = EXCLUDED.card_text_hash,
+                model_version = EXCLUDED.model_version,
+                rules_version = EXCLUDED.rules_version,
+                outcome = EXCLUDED.outcome,
+                last_error = EXCLUDED.last_error
+            """,
+            (card_id, content_hash, model_version, rules_version, outcome, str(last_error or "")[:500]),
+        )
+    else:
+        cursor.execute(
+            """
+            INSERT INTO card_role_label_progress (card_id, processed_at, attempt_count)
+            VALUES (%s, CURRENT_TIMESTAMP, 1)
+            ON CONFLICT (card_id) DO UPDATE SET
+                processed_at = CURRENT_TIMESTAMP,
+                attempt_count = card_role_label_progress.attempt_count + 1
+            """,
+            (card_id,),
+        )
+
+
+def _insert_tags(
+    conn: Any,
+    card_id: str,
+    roles: list[dict[str, Any]],
+    *,
+    content_hash: str = "",
+    model_version: str = "",
+    rules_version: str = RULES_VERSION,
+) -> dict[str, int]:
+    """Write tags using RETURNING id so ON CONFLICT DO NOTHING is never double-counted."""
     auto_approved = 0
     pending_added = 0
     cursor = conn.cursor()
+    has_009 = _has_role_009(conn)
     for role in roles:
         confidence = float(role.get("confidence") or 0.0)
         status = "approved" if confidence >= AUTO_APPROVE_CONFIDENCE else "pending"
         validation_errors: list[str] = []
         if confidence < LOW_CONFIDENCE:
             validation_errors.append(f"low_confidence:{confidence:.2f}")
-        cursor.execute(
-            """
-            INSERT INTO card_role_tags (card_id, role, params, evidence_span, source, confidence, status, validation_errors)
-            VALUES (%s, %s, %s, %s, 'llm', %s, %s, %s)
-            ON CONFLICT (card_id, role, params) DO NOTHING
-            """,
-            (
-                card_id,
-                role["role"],
-                json.dumps(role["params"], ensure_ascii=False),
-                role["evidence"],
-                confidence,
-                status,
-                validation_errors,
-            ),
-        )
-        if status == "approved":
-            auto_approved += 1
+        if has_009:
+            cursor.execute(
+                """
+                INSERT INTO card_role_tags (
+                    card_id, role, params, evidence_span, source, confidence, status,
+                    validation_errors, card_text_hash, model_version, rules_version
+                )
+                VALUES (%s, %s, %s, %s, 'llm', %s, %s, %s, %s, %s, %s)
+                ON CONFLICT (card_id, role, params) DO NOTHING
+                RETURNING id
+                """,
+                (
+                    card_id,
+                    role["role"],
+                    json.dumps(role["params"], ensure_ascii=False),
+                    role["evidence"],
+                    confidence,
+                    status,
+                    validation_errors,
+                    content_hash,
+                    model_version,
+                    rules_version,
+                ),
+            )
         else:
-            pending_added += 1
-    cursor.execute(
-        """
-        INSERT INTO card_role_label_progress (card_id, processed_at, attempt_count)
-        VALUES (%s, CURRENT_TIMESTAMP, 1)
-        ON CONFLICT (card_id) DO NOTHING
-        """,
-        (card_id,),
+            cursor.execute(
+                """
+                INSERT INTO card_role_tags (card_id, role, params, evidence_span, source, confidence, status, validation_errors)
+                VALUES (%s, %s, %s, %s, 'llm', %s, %s, %s)
+                ON CONFLICT (card_id, role, params) DO NOTHING
+                RETURNING id
+                """,
+                (
+                    card_id,
+                    role["role"],
+                    json.dumps(role["params"], ensure_ascii=False),
+                    role["evidence"],
+                    confidence,
+                    status,
+                    validation_errors,
+                ),
+            )
+        if cursor.fetchone():
+            if status == "approved":
+                auto_approved += 1
+            else:
+                pending_added += 1
+    _upsert_progress(
+        cursor,
+        card_id,
+        content_hash=content_hash,
+        model_version=model_version,
+        rules_version=rules_version,
+        outcome="labeled",
     )
     conn.commit()
-    return {"auto_approved": auto_approved, "pending_added": pending_added}
+    return {
+        "inserted": auto_approved + pending_added,
+        "auto_approved": auto_approved,
+        "pending_added": pending_added,
+    }
 
 
 def _label_one_card(card: dict[str, Any]) -> dict[str, Any]:
-    """標註單卡（最多重試 MAX_RETRIES 次）。回傳摘要；重試耗盡後拋出例外。"""
     card_text = build_tw_card_text(card)
     if not card_text:
-        return {"skipped": True, "roles": [], "errors": []}
+        return {"skipped": True, "outcome": "empty_text", "roles": [], "errors": []}
 
     system_prompt, user_prompt = build_label_prompt(card)
     messages = [
@@ -441,66 +554,42 @@ def _label_one_card(card: dict[str, Any]) -> dict[str, Any]:
             except json.JSONDecodeError as exc:
                 raise ValueError(f"LLM 回傳非 JSON: {raw[:200]}") from exc
             valid_roles, errors = validate_payload(card_text, payload)
-            return {"skipped": False, "roles": valid_roles, "errors": errors}
+            if valid_roles:
+                outcome = "labeled"
+            elif errors:
+                outcome = "all_rejected"
+            else:
+                outcome = "no_roles"
+            return {"skipped": False, "outcome": outcome, "roles": valid_roles, "errors": errors}
         except Exception as exc:
             last_error = exc
             _log(f"[retry] {card.get('name')} 第 {attempt}/{MAX_RETRIES} 次失敗: {exc}")
-            time.sleep(2 * attempt)
+            if attempt < MAX_RETRIES:
+                time.sleep(min(2 * attempt, 4))
     raise last_error or RuntimeError("LLM 標註失敗")
 
 
-def _mark_processed(conn: Any, card_id: str) -> None:
+def _mark_processed(
+    conn: Any,
+    card_id: str,
+    *,
+    content_hash: str = "",
+    model_version: str = "",
+    rules_version: str = RULES_VERSION,
+    outcome: str = "no_roles",
+    last_error: str = "",
+) -> None:
     cursor = conn.cursor()
-    cursor.execute(
-        """
-        INSERT INTO card_role_label_progress (card_id, processed_at, attempt_count)
-        VALUES (%s, CURRENT_TIMESTAMP, 1)
-        ON CONFLICT (card_id) DO NOTHING
-        """,
-        (card_id,),
+    _upsert_progress(
+        cursor,
+        card_id,
+        content_hash=content_hash,
+        model_version=model_version,
+        rules_version=rules_version,
+        outcome=outcome,
+        last_error=last_error,
     )
     conn.commit()
-
-
-def _run_batch(conn: Any, cards: list[dict[str, Any]], worker_index: int) -> dict[str, Any]:
-    summary = {"processed": 0, "labeled": 0, "auto_approved": 0, "pending_added": 0, "rejected_roles": 0, "failed": 0}
-    for card in cards:
-        card_id = str(card.get("card_id") or "")
-        try:
-            result = _label_one_card(card)
-        except Exception as exc:
-            summary["failed"] += 1
-            _log(f"[W{worker_index}] {card.get('name')} LLM 失敗（已留待下次續跑）: {exc}")
-            _advance_state({"processed": 1, "failed": 1})
-            continue
-        if result.get("skipped"):
-            # 無文字卡（如基本能量）：直接標記為已處理
-            _mark_processed(conn, card_id)
-            _advance_state({"processed": 1})
-            continue
-        roles = result.get("roles") or []
-        rejected = len(result.get("errors") or [])
-        if rejected:
-            _log(f"[W{worker_index}] {card.get('name')} 角色被 verifier 拒絕: {'; '.join(result['errors'][:5])}")
-        if roles:
-            counts = _insert_tags(conn, card_id, roles)
-            summary["labeled"] += len(roles)
-            summary["auto_approved"] += counts["auto_approved"]
-            summary["pending_added"] += counts["pending_added"]
-            _advance_state({
-                "processed": 1,
-                "labeled": len(roles),
-                "auto_approved": counts["auto_approved"],
-                "pending_added": counts["pending_added"],
-                "rejected_roles": rejected,
-            })
-        else:
-            # LLM 判定無角色（如純傷害卡）：仍標記為已處理，避免重複花費
-            _mark_processed(conn, card_id)
-            _advance_state({"processed": 1, "rejected_roles": rejected})
-        summary["processed"] += 1
-        summary["rejected_roles"] += rejected
-    return summary
 
 
 def _advance_state(delta: dict[str, int]) -> None:
@@ -510,84 +599,260 @@ def _advance_state(delta: dict[str, int]) -> None:
         UPDATE_STATE["progress"] = round(100.0 * UPDATE_STATE["processed"] / max(1, UPDATE_STATE["total"]))
 
 
+def _persist_card_outcome(card: dict[str, Any], outcome_data: dict[str, Any], model_version: str) -> dict[str, int]:
+    """Open a short write transaction ONLY after LLM inference has completed."""
+    card_id = str(card.get("card_id") or "")
+    chash = card_text_hash(card)
+    conn = database.get_db_connection()
+    if not conn:
+        raise RuntimeError("Database unavailable during tag write")
+    try:
+        outcome = outcome_data["outcome"]
+        if outcome == "labeled":
+            counts = _insert_tags(
+                conn,
+                card_id,
+                outcome_data["roles"],
+                content_hash=chash,
+                model_version=model_version,
+                rules_version=RULES_VERSION,
+            )
+            return {
+                "labeled": counts["inserted"],
+                "auto_approved": counts["auto_approved"],
+                "pending_added": counts["pending_added"],
+                "no_roles": 0,
+                "all_rejected": 0,
+            }
+        _mark_processed(
+            conn,
+            card_id,
+            content_hash=chash,
+            model_version=model_version,
+            rules_version=RULES_VERSION,
+            outcome=outcome,
+            last_error="; ".join(outcome_data.get("errors") or [])[:500],
+        )
+        return {
+            "labeled": 0,
+            "auto_approved": 0,
+            "pending_added": 0,
+            "no_roles": int(outcome == "no_roles"),
+            "all_rejected": int(outcome == "all_rejected"),
+        }
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
+def _run_batch(cards: list[dict[str, Any]], worker_index: int, model_version: str) -> dict[str, Any]:
+    """Infer with NO DB connection open, then persist each card in a short write transaction."""
+    summary = {
+        "processed": 0,
+        "labeled": 0,
+        "auto_approved": 0,
+        "pending_added": 0,
+        "no_roles": 0,
+        "all_rejected": 0,
+        "rejected_roles": 0,
+        "failed": 0,
+    }
+    for card in cards:
+        card_id = str(card.get("card_id") or "")
+        chash = card_text_hash(card)
+        try:
+            result = _label_one_card(card)
+        except Exception as exc:
+            summary["failed"] += 1
+            _log(f"[W{worker_index}] {card.get('name')} LLM 失敗（已標記 retryable_error）: {exc}")
+            conn = database.get_db_connection()
+            if conn:
+                try:
+                    _mark_processed(
+                        conn,
+                        card_id,
+                        content_hash=chash,
+                        model_version=model_version,
+                        rules_version=RULES_VERSION,
+                        outcome="retryable_error",
+                        last_error=str(exc),
+                    )
+                except Exception:
+                    conn.rollback()
+                finally:
+                    conn.close()
+            _advance_state({"processed": 1, "failed": 1})
+            continue
+
+        rejected = len(result.get("errors") or [])
+        if rejected:
+            _log(f"[W{worker_index}] {card.get('name')} 角色被 verifier 拒絕: {'; '.join(result['errors'][:5])}")
+
+        persisted = _persist_card_outcome(card, result, model_version)
+        summary["processed"] += 1
+        summary["labeled"] += persisted["labeled"]
+        summary["auto_approved"] += persisted["auto_approved"]
+        summary["pending_added"] += persisted["pending_added"]
+        summary["no_roles"] += persisted["no_roles"]
+        summary["all_rejected"] += persisted["all_rejected"]
+        summary["rejected_roles"] += rejected
+        _advance_state({
+            "processed": 1,
+            "labeled": persisted["labeled"],
+            "auto_approved": persisted["auto_approved"],
+            "pending_added": persisted["pending_added"],
+            "no_roles": persisted["no_roles"],
+            "all_rejected": persisted["all_rejected"],
+            "rejected_roles": rejected,
+        })
+    return summary
+
+
+def clear_queue(status: str, *, requeue: bool = True) -> dict[str, Any]:
+    """Delete pending/rejected tags ONLY (preserving human-approved tags) and optionally requeue progress."""
+    if status not in ("pending", "rejected"):
+        raise ValueError("status 必須是 pending 或 rejected")
+    conn = database.get_db_connection()
+    if not conn:
+        raise RuntimeError("Database unavailable")
+    try:
+        cursor = conn.cursor()
+        cursor.execute(
+            "DELETE FROM card_role_tags WHERE status = %s RETURNING card_id",
+            (status,),
+        )
+        deleted_rows = cursor.fetchall() or []
+        affected_ids = sorted({str(r["card_id"]) for r in deleted_rows if r.get("card_id")})
+        requeued = 0
+        if requeue and affected_ids:
+            cursor.execute(
+                "DELETE FROM card_role_label_progress WHERE card_id = ANY(%s)",
+                (affected_ids,),
+            )
+            requeued = max(0, cursor.rowcount or 0)
+        conn.commit()
+        return {"deleted": len(deleted_rows), "requeued": requeued, "affected_cards": len(affected_ids)}
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
+def run_label_batch(limit: int | None = None, worker_count: int = 1, source: str = "cards") -> dict[str, Any]:
+    """Synchronous batch runner collecting all worker Futures and reporting failures honestly."""
+    if source not in ("cards",):
+        raise ValueError("Invalid card role source")
+    batch = max(1, min(int(limit or DEFAULT_BATCH_SIZE), 5000))
+    workers = max(1, min(int(worker_count or 1), 4))
+    model_version = current_model_version()
+
+    conn = database.get_db_connection()
+    if not conn:
+        raise RuntimeError("資料庫連線失敗")
+    try:
+        cards = _fetch_pending_cards(conn, batch, model_version=model_version, rules_version=RULES_VERSION)
+    finally:
+        # Release DB read connection BEFORE any LLM inference begins!
+        conn.close()
+
+    with state_lock:
+        UPDATE_STATE["total"] = len(cards)
+    _log(f"本批取出 {len(cards)} 張待標註卡片，{workers} 個 worker (model={model_version}, rules={RULES_VERSION})")
+    if not cards:
+        return {"status": "no_change", "total": 0, "failed": 0, "worker_errors": [], "message": "沒有待標註的卡片"}
+
+    chunks: list[list[dict[str, Any]]] = [[] for _ in range(workers)]
+    for index, card in enumerate(cards):
+        chunks[index % workers].append(card)
+    active_chunks = [(idx, chunk) for idx, chunk in enumerate(chunks) if chunk]
+
+    worker_errors: list[str] = []
+    totals = {
+        "processed": 0,
+        "labeled": 0,
+        "auto_approved": 0,
+        "pending_added": 0,
+        "no_roles": 0,
+        "all_rejected": 0,
+        "rejected_roles": 0,
+        "failed": 0,
+    }
+    with ThreadPoolExecutor(max_workers=len(active_chunks)) as pool:
+        future_map = {
+            pool.submit(_run_batch, chunk, idx, model_version): (idx, len(chunk))
+            for idx, chunk in active_chunks
+        }
+        for future in as_completed(future_map):
+            idx, chunk_len = future_map[future]
+            try:
+                part = future.result()
+                for key in totals:
+                    totals[key] += part.get(key, 0)
+            except Exception as exc:
+                err_text = f"[W{idx}] worker 異常: {exc}"
+                worker_errors.append(err_text)
+                totals["failed"] += chunk_len
+                _log(err_text)
+                with state_lock:
+                    UPDATE_STATE["worker_errors"].append(err_text)
+                    UPDATE_STATE["failed"] += chunk_len
+
+    if worker_errors or totals["failed"] > 0:
+        status = "partial" if totals["processed"] > 0 and not (len(worker_errors) == len(active_chunks)) else "failed"
+        message = f"標註異常：處理 {totals['processed']}，失敗 {totals['failed']}"
+    else:
+        status = "succeeded"
+        message = "標註完成"
+    return {"status": status, "total": len(cards), **totals, "worker_errors": worker_errors, "message": message}
+
+
 def label_cards(limit: int | None = None, worker_count: int = 1, source: str = "cards") -> tuple[bool, str]:
     """背景執行緒分批標註 TW 卡（cards 表）。回傳 (啟動成功與否, 訊息)。"""
     with state_lock:
         if UPDATE_STATE["running"]:
             return False, "標註任務已在執行中"
-        UPDATE_STATE["running"] = True
-        UPDATE_STATE["progress"] = 0
-        UPDATE_STATE["message"] = "準備中..."
-        UPDATE_STATE["logs"] = []
-        UPDATE_STATE["total"] = 0
-        UPDATE_STATE["processed"] = 0
-        UPDATE_STATE["labeled"] = 0
-        UPDATE_STATE["auto_approved"] = 0
-        UPDATE_STATE["pending_added"] = 0
-        UPDATE_STATE["rejected_roles"] = 0
-        UPDATE_STATE["failed"] = 0
-        UPDATE_STATE["started_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
-        UPDATE_STATE["finished_at"] = ""
-
-    if source not in ("cards",):
-        source = "cards"
-    batch = max(1, min(int(limit or DEFAULT_BATCH_SIZE), 5000))
-    workers = max(1, min(int(worker_count or 1), 4))
+        UPDATE_STATE.update({
+            "running": True,
+            "status": "running",
+            "progress": 0,
+            "message": "準備中...",
+            "logs": [],
+            "total": 0,
+            "processed": 0,
+            "labeled": 0,
+            "auto_approved": 0,
+            "pending_added": 0,
+            "no_roles": 0,
+            "all_rejected": 0,
+            "rejected_roles": 0,
+            "failed": 0,
+            "worker_errors": [],
+            "started_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+            "finished_at": "",
+        })
 
     def worker_main() -> None:
-        conn = database.get_db_connection()
-        if not conn:
-            _log("資料庫連線失敗")
-            with state_lock:
-                UPDATE_STATE["running"] = False
-            return
+        outcome = {"status": "failed", "message": "標註任務失敗"}
         try:
-            try:
-                cards = _fetch_pending_cards(conn, batch)
-            finally:
-                conn.close()  # model workers must not inherit an open read transaction
-            with state_lock:
-                UPDATE_STATE["total"] = len(cards)
-            _log(f"本批取出 {len(cards)} 張未標註卡片，{workers} 個 worker")
-            if not cards:
-                _log("沒有待標註的卡片（已全部處理完畢）")
-                return
-
-            chunks: list[list[dict[str, Any]]] = [[] for _ in range(workers)]
-            for index, card in enumerate(cards):
-                chunks[index % workers].append(card)
-
-            threads = []
-            for index, chunk in enumerate(chunks):
-                if not chunk:
-                    continue
-                t = threading.Thread(
-                    target=lambda c=chunk, i=index: _worker_chunk(c, i),
-                    daemon=True,
-                )
-                t.start()
-                threads.append(t)
-            for t in threads:
-                t.join()
-        finally:
-            with state_lock:
-                UPDATE_STATE["running"] = False
-                UPDATE_STATE["progress"] = 100
-                UPDATE_STATE["finished_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
-                UPDATE_STATE["message"] = "標註完成" if UPDATE_STATE["total"] else "沒有待標註的卡片"
-            _log("標註任務結束")
-
-    def _worker_chunk(chunk: list[dict[str, Any]], worker_index: int) -> None:
-        conn = database.get_db_connection()
-        if not conn:
-            _log(f"[W{worker_index}] 資料庫連線失敗")
-            return
-        try:
-            _run_batch(conn, chunk, worker_index)
+            outcome = run_label_batch(limit=limit, worker_count=worker_count, source=source)
         except Exception as exc:
-            _log(f"[W{worker_index}] worker 異常: {exc}")
+            _log(f"標註任務異常: {exc}")
+            outcome = {"status": "failed", "message": f"標註失敗：{exc}"}
+            with state_lock:
+                UPDATE_STATE["worker_errors"].append(str(exc))
+                UPDATE_STATE["failed"] = max(1, UPDATE_STATE["failed"])
         finally:
-            conn.close()
+            with state_lock:
+                UPDATE_STATE["running"] = False
+                UPDATE_STATE["status"] = outcome["status"]
+                if outcome["status"] in ("succeeded", "no_change"):
+                    UPDATE_STATE["progress"] = 100
+                UPDATE_STATE["finished_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
+                UPDATE_STATE["message"] = outcome["message"]
+            _log(outcome["message"])
 
     t = threading.Thread(target=worker_main, daemon=True)
     t.start()

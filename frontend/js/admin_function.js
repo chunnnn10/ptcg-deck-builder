@@ -2,16 +2,79 @@
 
 function useAdminUpdate() {
     const { ref, reactive, computed } = Vue;
+
+    // === 統一冪等與輪詢協調工具（P1-20 / P1-21） ===
+    const pendingActions = reactive({});
+    const makeIdempotencyKey = (prefix) => {
+        const rand = Math.random().toString(36).slice(2, 10);
+        return `${prefix}-${Date.now()}-${rand}`;
+    };
+    const extractRunId = (data) => {
+        if (!data || typeof data !== 'object') return null;
+        return data.run_id || (data.holder && data.holder.run_id) || (data.status && data.status.run_id) || null;
+    };
+    const parseJsonSafe = async (res) => {
+        try {
+            return await res.json();
+        } catch {
+            return {};
+        }
+    };
+    const postIdempotent = async (url, body, prefix) => {
+        const headers = { 'Idempotency-Key': makeIdempotencyKey(prefix) };
+        const init = { method: 'POST', headers };
+        if (body !== undefined) {
+            headers['Content-Type'] = 'application/json';
+            init.body = JSON.stringify(body);
+        }
+        const res = await fetch(url, init);
+        const data = await parseJsonSafe(res);
+        return { res, data };
+    };
+    const createPollTracker = (maxErrors = 3) => ({
+        timer: null,
+        seq: 0,
+        errors: 0,
+        maxErrors,
+        clear() {
+            if (this.timer) {
+                clearTimeout(this.timer);
+                this.timer = null;
+            }
+        },
+        nextSeq() {
+            this.seq += 1;
+            return this.seq;
+        },
+        isCurrent(seq) {
+            return seq === this.seq;
+        },
+        resetErrors() {
+            this.errors = 0;
+        },
+        scheduleRetry(fn, baseMs = 2000) {
+            this.errors += 1;
+            if (this.errors >= this.maxErrors) {
+                return false;
+            }
+            const delay = Math.min(baseMs * Math.pow(2, this.errors - 1), 12000);
+            this.clear();
+            this.timer = setTimeout(fn, delay);
+            return true;
+        },
+    });
     
     // === 卡牌更新相關 ===
     const showUpdateModal = ref(false);
-    const uiState = ref('idle'); // idle, checking, ready, updating, formatting
+    const uiState = ref('idle'); // idle, checking, ready, unknown, updating, formatting
     const versionInfo = reactive({
         localCount: 0,
         lastUpdate: '',
-        officialCount: 0,
-        officialPages: 0,
-        diff: 0
+        officialCount: null,
+        officialPages: null,
+        diff: null,
+        status: 'idle',
+        error: ''
     });
     const customUrl = ref("");
     
@@ -26,11 +89,14 @@ function useAdminUpdate() {
 
     const updateState = reactive({
         running: false,
+        run_id: null,
         progress: 0,
         message: '就緒',
-        logs: []
+        logs: [],
+        connectionStatus: 'ok',
+        lastError: ''
     });
-    let updatePollTimer = null;
+    const updatePoll = createPollTracker(3);
 
     // === 用戶管理相關 ===
     const showAdminPanel = ref(false);
@@ -73,30 +139,46 @@ function useAdminUpdate() {
 
     // === 卡牌更新功能 ===
     const pollUpdateStatus = async () => {
-        if (updatePollTimer) clearTimeout(updatePollTimer);
+        updatePoll.clear();
+        const seq = updatePoll.nextSeq();
         try {
             const res = await fetch('/api/crawler/status');
+            if (!updatePoll.isCurrent(seq)) return;
             if (!res.ok) {
-                console.warn("Server not reachable or permission denied");
+                const retry = updatePoll.scheduleRetry(pollUpdateStatus, 1500);
+                if (!retry) {
+                    updateState.connectionStatus = 'unknown';
+                    updateState.lastError = `狀態查詢失敗 (HTTP ${res.status})`;
+                }
                 return;
             }
-            const data = await res.json();
-            
-            updateState.running = data.running;
-            updateState.progress = data.progress;
-            updateState.message = data.message;
-            updateState.logs = data.logs;
+            const data = await parseJsonSafe(res);
+            if (!updatePoll.isCurrent(seq)) return;
+            updatePoll.resetErrors();
+            updateState.connectionStatus = 'ok';
+            updateState.lastError = '';
+            updateState.running = !!data.running;
+            if (data.run_id) updateState.run_id = data.run_id;
+            updateState.progress = Number(data.progress || 0);
+            updateState.message = data.message || '';
+            updateState.logs = Array.isArray(data.logs) ? data.logs : [];
 
             if (data.running) {
                 uiState.value = 'updating';
-                updatePollTimer = setTimeout(pollUpdateStatus, 1000); 
+                updatePoll.timer = setTimeout(pollUpdateStatus, 1000);
             } else {
                 if (uiState.value === 'updating') {
                     checkVersion();
                 }
             }
         } catch (e) {
+            if (!updatePoll.isCurrent(seq)) return;
             console.error("Poll error", e);
+            const retry = updatePoll.scheduleRetry(pollUpdateStatus, 1500);
+            if (!retry) {
+                updateState.connectionStatus = 'unknown';
+                updateState.lastError = '無法連線至伺服器查詢進度';
+            }
         }
     };
 
@@ -127,12 +209,15 @@ function useAdminUpdate() {
     const showJPUpdateModal = ref(false);
     const jpUpdateState = reactive({
         running: false,
+        run_id: null,
         progress: 0,
         message: '就緒',
         logs: [],
         current_set: '',
         completed_sets: 0,
         total_sets: 0,
+        connectionStatus: 'ok',
+        lastError: ''
     });
     const jpTestSetCode = ref('SV8');
     const jpTestNumber = ref('1');
@@ -143,12 +228,13 @@ function useAdminUpdate() {
     const jpLoadingExpansions = ref(false);
     const jpWorkers = ref(5);
     const jpDelay = ref(0.3);
-    let jpPollTimer = null;
+    const jpPoll = createPollTracker(3);
 
     const openJPUpdateModal = () => {
         showJPUpdateModal.value = true;
         jpTestResult.value = null;
         fetchJPExpansions();
+        pollJPUpdateStatus();
     };
 
     const fetchJPExpansions = async () => {
@@ -211,29 +297,53 @@ function useAdminUpdate() {
     };
 
     const _startJPCrawl = async (body) => {
+        if (pendingActions.jpCrawl || jpUpdateState.running) return;
+        pendingActions.jpCrawl = true;
         try {
-            const res = await fetch('/api/limitless-jp/start', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify(body)
-            });
-            const data = await res.json();
-            if (data.status === 'success') {
+            const { res, data } = await postIdempotent('/api/limitless-jp/start', body, 'ljp');
+            const runId = extractRunId(data);
+            if (res.status === 202 || data.status === 'success' || data.success) {
+                jpUpdateState.running = true;
+                if (runId) jpUpdateState.run_id = runId;
+                pollJPUpdateStatus();
+            } else if (res.status === 409) {
+                jpUpdateState.running = true;
+                if (runId) jpUpdateState.run_id = runId;
+                jpUpdateState.message = data.message || data.error || '已有日本卡牌更新任務執行中，已接續追蹤';
                 pollJPUpdateStatus();
             } else {
-                alert(data.msg || '啟動失敗');
+                alert(data.msg || data.error || '啟動失敗');
             }
         } catch (e) {
             console.error(e);
+            alert('連線錯誤');
+        } finally {
+            pendingActions.jpCrawl = false;
         }
     };
 
     const pollJPUpdateStatus = async () => {
-        if (jpPollTimer) clearTimeout(jpPollTimer);
+        jpPoll.clear();
+        const seq = jpPoll.nextSeq();
         try {
             const res = await fetch('/api/limitless-jp/status');
-            const data = await res.json();
-            jpUpdateState.running = data.is_running;
+            if (!jpPoll.isCurrent(seq)) return;
+            if (!res.ok) {
+                const retry = jpPoll.scheduleRetry(pollJPUpdateStatus, 1500);
+                if (!retry) {
+                    jpUpdateState.connectionStatus = 'unknown';
+                    jpUpdateState.lastError = `狀態查詢失敗 (HTTP ${res.status})`;
+                }
+                return;
+            }
+            const data = await parseJsonSafe(res);
+            if (!jpPoll.isCurrent(seq)) return;
+            jpPoll.resetErrors();
+            jpUpdateState.connectionStatus = 'ok';
+            jpUpdateState.lastError = '';
+            const isRunning = Boolean(data.is_running !== undefined ? data.is_running : data.running);
+            jpUpdateState.running = isRunning;
+            if (data.run_id) jpUpdateState.run_id = data.run_id;
             jpUpdateState.progress = data.progress || 0;
             jpUpdateState.message = data.message || '';
             jpUpdateState.logs = (data.logs || []).map(l => typeof l === 'string' ? l : `[${l.time}] ${l.msg}`);
@@ -241,11 +351,17 @@ function useAdminUpdate() {
             jpUpdateState.completed_sets = data.completed_sets || 0;
             jpUpdateState.total_sets = data.total_sets || 0;
 
-            if (data.is_running) {
-                jpPollTimer = setTimeout(pollJPUpdateStatus, 1500);
+            if (isRunning) {
+                jpPoll.timer = setTimeout(pollJPUpdateStatus, 1500);
             }
         } catch (e) {
+            if (!jpPoll.isCurrent(seq)) return;
             console.error("JP poll error", e);
+            const retry = jpPoll.scheduleRetry(pollJPUpdateStatus, 2000);
+            if (!retry) {
+                jpUpdateState.connectionStatus = 'unknown';
+                jpUpdateState.lastError = '無法連線查詢日本卡牌更新進度';
+            }
         }
     };
 
@@ -273,55 +389,82 @@ function useAdminUpdate() {
 
     const checkVersion = async () => {
         uiState.value = 'checking';
+        versionInfo.status = 'checking';
+        versionInfo.error = '';
         try {
             const res = await fetch('/api/admin/check_version');
-            const data = await res.json();
-            if (data.success) {
-                versionInfo.localCount = data.local.total_cards;
-                versionInfo.lastUpdate = data.local.last_update;
+            const data = await parseJsonSafe(res);
+            if (res.ok && data.success && data.official) {
+                versionInfo.localCount = data.local ? data.local.total_cards : 0;
+                versionInfo.lastUpdate = data.local ? data.local.last_update : '';
                 versionInfo.officialCount = data.official.total_cards;
                 versionInfo.officialPages = data.official.total_pages;
-                versionInfo.diff = data.official.total_cards - data.local.total_cards;
+                versionInfo.diff = data.official.total_cards - versionInfo.localCount;
+                versionInfo.status = 'ok';
+                versionInfo.error = '';
                 uiState.value = 'ready';
             } else {
-                alert("檢查失敗: " + (data.error || '權限不足'));
-                uiState.value = 'idle';
+                versionInfo.localCount = data.local ? data.local.total_cards : versionInfo.localCount;
+                versionInfo.lastUpdate = data.local ? data.local.last_update : versionInfo.lastUpdate;
+                versionInfo.officialCount = null;
+                versionInfo.officialPages = null;
+                versionInfo.diff = null;
+                versionInfo.status = 'unknown';
+                versionInfo.error = data.error || `無法確認官網版本 (HTTP ${res.status})`;
+                uiState.value = 'ready';
+                alert("檢查失敗（狀態未知）: " + versionInfo.error);
             }
         } catch (e) {
+            versionInfo.officialCount = null;
+            versionInfo.officialPages = null;
+            versionInfo.diff = null;
+            versionInfo.status = 'unknown';
+            versionInfo.error = '連線錯誤，無法確認官網版本';
+            uiState.value = 'ready';
             alert("連線錯誤");
-            uiState.value = 'idle';
         }
     };
 
     const startUpdate = async () => {
-        if (updateState.running) return;
-        if(selectedExpansions.value.length === 0) {
-            alert('請至少選擇一個擴充包');
+        if (pendingActions.twUpdate || updateState.running) return;
+        const trimmedUrl = (customUrl.value || '').trim();
+        if (!trimmedUrl && selectedExpansions.value.length === 0) {
+            alert('請至少選擇一個擴充包，或填寫自定義搜尋網址');
             return;
         }
+        const payload = {
+            target_expansion_codes: trimmedUrl ? [] : [...selectedExpansions.value],
+            target_regulations: [...selectedRegulations.value],
+            update_japanese: !!updateJapanese.value,
+            skip_images: !!skipImages.value,
+        };
+        if (trimmedUrl) {
+            payload.custom_url = trimmedUrl;
+        }
 
+        pendingActions.twUpdate = true;
         try {
-            const res = await fetch('/api/crawler/start', { 
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ 
-                    target_expansion_codes: selectedExpansions.value,
-                    target_regulations: selectedRegulations.value,
-                    update_japanese: updateJapanese.value,
-                    skip_images: skipImages.value
-                })
-            });
-            const data = await res.json();
-            if (data.success) {
+            const { res, data } = await postIdempotent('/api/crawler/start', payload, 'tw-crawl');
+            const runId = extractRunId(data);
+            if (res.status === 202 || data.success) {
                 uiState.value = 'updating';
                 updateState.running = true;
+                updateState.run_id = runId;
                 updateState.progress = 0;
                 pollUpdateStatus();
+            } else if (res.status === 409) {
+                uiState.value = 'updating';
+                updateState.running = true;
+                updateState.run_id = runId;
+                updateState.message = data.message || data.error || '已有更新任務執行中，已接續追蹤';
+                pollUpdateStatus();
             } else {
-                alert(data.message || data.error);
+                alert(data.message || data.error || '啟動失敗');
             }
         } catch (e) {
             alert("啟動失敗: " + e.message);
+        } finally {
+            pendingActions.twUpdate = false;
         }
     };
 
@@ -751,16 +894,29 @@ function useAdminUpdate() {
     // === 牌組管理（日本/美國/City Leagues） ===
     const showDeckAdmin = ref(false);
     const deckAdminTab = ref('jp'); // jp | us | cl
+    const clearIdMapping = ref(false);
     const mappingBotCount = ref(5);
     const limitlessIncludeBling = ref(false);
     const limitlessRegionGlobal = ref(true);
     const limitlessRegionJp = ref(true);
+    const limitlessStaleHours = ref(24);
     const limitlessMaxTournaments = ref(null);
     const limitlessMaxDecks = ref(null);
     const limitlessManualTournament = ref("567");
     const limitlessManualDeck = ref("27586");
+    const limitlessManualState = reactive({
+        running: false,
+        run_id: null,
+        kind: "",
+        status: "idle",
+        message: "",
+        connectionStatus: "ok",
+        lastError: ""
+    });
+    const limitlessManualPoll = createPollTracker(3);
     const limitlessUpdateState = reactive({
         running: false,
+        run_id: null,
         mode: "",
         message: "idle",
         tournaments_found: 0,
@@ -771,13 +927,16 @@ function useAdminUpdate() {
         decks_failed: 0,
         progress: 0,
         elapsed: "",
-        logs: []
+        logs: [],
+        connectionStatus: "ok",
+        lastError: ""
     });
-    let limitlessPollTimer = null;
+    const limitlessPoll = createPollTracker(3);
 
     // === Limitless 缺卡重新對卡 ===
     const limitlessRematchState = reactive({
         running: false,
+        run_id: null,
         message: "idle",
         total: 0,
         processed: 0,
@@ -787,23 +946,39 @@ function useAdminUpdate() {
         errors: 0,
         progress: 0,
         elapsed: "",
-        use_tcgdex: false
+        use_tcgdex: false,
+        connectionStatus: "ok",
+        lastError: ""
     });
+    const limitlessRematchLanguages = ref(['jp']);
     const formatBriefRunning = ref(false);
     const formatBriefRun = ref(null);
     const formatAnnotateStatus = ref(null);
-    let formatAnnotateTimer = null;
+    const formatAnnotatePoll = createPollTracker(3);
     const pollFormatAnnotateStatus = async () => {
-        if (formatAnnotateTimer) clearTimeout(formatAnnotateTimer);
+        formatAnnotatePoll.clear();
+        const seq = formatAnnotatePoll.nextSeq();
         try {
             const res = await fetch('/api/admin/limitless-meta/annotate/status');
-            const data = await res.json();
-            if (data.success) formatAnnotateStatus.value = data.status;
+            if (!formatAnnotatePoll.isCurrent(seq)) return;
+            if (!res.ok) {
+                if (!formatAnnotatePoll.scheduleRetry(pollFormatAnnotateStatus, 2000)) {
+                    formatAnnotateStatus.value = { ...(formatAnnotateStatus.value || {}), connectionStatus: 'unknown' };
+                }
+                return;
+            }
+            const data = await parseJsonSafe(res);
+            if (!formatAnnotatePoll.isCurrent(seq)) return;
+            formatAnnotatePoll.resetErrors();
+            if (data.success) formatAnnotateStatus.value = { ...(data.status || {}), connectionStatus: 'ok' };
             if (data.status && data.status.running) {
-                formatAnnotateTimer = setTimeout(pollFormatAnnotateStatus, 2000);
+                formatAnnotatePoll.timer = setTimeout(pollFormatAnnotateStatus, 2000);
             }
         } catch (e) {
-            formatAnnotateTimer = setTimeout(pollFormatAnnotateStatus, 4000);
+            if (!formatAnnotatePoll.isCurrent(seq)) return;
+            if (!formatAnnotatePoll.scheduleRetry(pollFormatAnnotateStatus, 2000)) {
+                formatAnnotateStatus.value = { ...(formatAnnotateStatus.value || {}), connectionStatus: 'unknown' };
+            }
         }
     };
     const formatMetaResetting = ref(false);
@@ -815,11 +990,10 @@ function useAdminUpdate() {
         formatMetaResetting.value = true;
         formatMetaResetMessage.value = "";
         try {
-            const res = await fetch('/api/admin/limitless-meta/reset', { method: 'POST' });
-            const data = await res.json();
-            formatMetaResetOk.value = !!data.success;
-            formatMetaResetMessage.value = data.message || data.error || (data.success ? '已重設' : '重設失敗');
-            if (data.success) formatBriefRun.value = null;
+            const { res, data } = await postIdempotent('/api/admin/limitless-meta/reset', undefined, 'meta-reset');
+            formatMetaResetOk.value = res.ok && !!data.success;
+            formatMetaResetMessage.value = data.message || data.error || (formatMetaResetOk.value ? '已重設' : '重設失敗');
+            if (formatMetaResetOk.value) formatBriefRun.value = null;
         } catch (e) {
             formatMetaResetOk.value = false;
             formatMetaResetMessage.value = '重設連線失敗';
@@ -832,12 +1006,7 @@ function useAdminUpdate() {
         if (!confirm('確定要執行每月格式簡報（Monthly Format Briefs）？\n這會呼叫 AI 產生大量內容（quota 20、30 天資料），耗時且會消耗 AI 額度，確定要繼續嗎？')) return;
         formatBriefRunning.value = true;
         try {
-            const res = await fetch('/api/admin/limitless-meta/briefs/run', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ days: 30, quota: 20, format: 'standard' }),
-            });
-            const data = await res.json();
+            const { data } = await postIdempotent('/api/admin/limitless-meta/briefs/run', { days: 30, quota: 20, format: 'standard' }, 'meta-briefs');
             formatBriefRun.value = data;
             if (!data.success) alert(data.error || 'Meta brief 失敗');
             if (data.success) pollFormatAnnotateStatus();
@@ -850,76 +1019,110 @@ function useAdminUpdate() {
     const limitlessRematchLimit = ref(null);
     const limitlessRematchTcgdex = ref(false);
     const limitlessRematchStats = ref(null);
-    let limitlessRematchPollTimer = null;
+    const limitlessRematchPoll = createPollTracker(3);
 
     const loadRematchStats = async () => {
         try {
-            const res = await fetch('/api/admin/limitless/rematch/stats');
-            const data = await res.json();
-            if (data.success) limitlessRematchStats.value = data.stats;
+            const langs = (limitlessRematchLanguages.value || []).filter(Boolean);
+            const qs = langs.length ? `?languages=${encodeURIComponent(langs.join(','))}` : '';
+            const res = await fetch('/api/admin/limitless/rematch/stats' + qs);
+            const data = await parseJsonSafe(res);
+            if (res.ok && data.success) limitlessRematchStats.value = data.stats;
         } catch (e) { console.error('Rematch stats error:', e); }
     };
 
     const pollRematchStatus = async () => {
-        if (limitlessRematchPollTimer) clearTimeout(limitlessRematchPollTimer);
+        limitlessRematchPoll.clear();
+        const seq = limitlessRematchPoll.nextSeq();
         try {
             const res = await fetch('/api/admin/limitless/rematch/status');
-            const data = await res.json();
+            if (!limitlessRematchPoll.isCurrent(seq)) return;
+            if (!res.ok) {
+                if (!limitlessRematchPoll.scheduleRetry(pollRematchStatus, 2000)) {
+                    limitlessRematchState.connectionStatus = 'unknown';
+                    limitlessRematchState.lastError = `狀態查詢失敗 (HTTP ${res.status})`;
+                }
+                return;
+            }
+            const data = await parseJsonSafe(res);
+            if (!limitlessRematchPoll.isCurrent(seq)) return;
             if (data.success) {
+                limitlessRematchPoll.resetErrors();
+                limitlessRematchState.connectionStatus = 'ok';
+                limitlessRematchState.lastError = '';
                 Object.assign(limitlessRematchState, data.status);
                 if (data.status.running) {
-                    limitlessRematchPollTimer = setTimeout(pollRematchStatus, 2000);
+                    limitlessRematchPoll.timer = setTimeout(pollRematchStatus, 2000);
                 } else {
                     loadRematchStats();
                 }
             }
         } catch (e) {
-            limitlessRematchPollTimer = setTimeout(pollRematchStatus, 3000);
+            if (!limitlessRematchPoll.isCurrent(seq)) return;
+            if (!limitlessRematchPoll.scheduleRetry(pollRematchStatus, 2000)) {
+                limitlessRematchState.connectionStatus = 'unknown';
+                limitlessRematchState.lastError = '無法連線查詢對卡進度';
+            }
         }
     };
 
     const startLimitlessRematch = async () => {
-        if (limitlessRematchState.running) return;
+        if (pendingActions.rematch || limitlessRematchState.running) return;
+        const langs = (limitlessRematchLanguages.value || []).filter(l => l === 'jp' || l === 'en');
+        if (!langs.length) {
+            alert('請至少選擇一種語言（JP 或 EN）');
+            return;
+        }
+        pendingActions.rematch = true;
         try {
             const body = {
                 limit: limitlessRematchLimit.value || null,
-                use_tcgdex: limitlessRematchTcgdex.value,
-                languages: ['jp']
+                use_tcgdex: !!limitlessRematchTcgdex.value,
+                languages: langs
             };
-            const res = await fetch('/api/admin/limitless/rematch/start', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify(body)
-            });
-            const data = await res.json();
-            if (data.success) {
-                Object.assign(limitlessRematchState, data.status);
+            const { res, data } = await postIdempotent('/api/admin/limitless/rematch/start', body, 'll-rematch');
+            const runId = extractRunId(data);
+            if (res.status === 202 || data.success) {
+                Object.assign(limitlessRematchState, data.status || {});
+                limitlessRematchState.running = true;
+                if (runId) limitlessRematchState.run_id = runId;
+                pollRematchStatus();
+            } else if (res.status === 409) {
+                limitlessRematchState.running = true;
+                if (runId) limitlessRematchState.run_id = runId;
+                limitlessRematchState.message = data.message || data.error || '已有對卡任務執行中，已接續追蹤';
                 pollRematchStatus();
             } else {
                 alert(data.message || data.error || '重新對卡啟動失敗');
             }
         } catch (e) {
             alert('重新對卡請求失敗');
+        } finally {
+            pendingActions.rematch = false;
         }
     };
 
     const stopLimitlessRematch = async () => {
+        if (pendingActions.stopRematch) return;
+        pendingActions.stopRematch = true;
         try {
-            const res = await fetch('/api/admin/limitless/rematch/stop', { method: 'POST' });
-            const data = await res.json();
+            const { data } = await postIdempotent('/api/admin/limitless/rematch/stop', undefined, 'll-rematch-stop');
             if (data.success) {
-                Object.assign(limitlessRematchState, data.status);
+                Object.assign(limitlessRematchState, data.status || {});
                 pollRematchStatus();
             } else {
                 alert(data.message || '停止失敗');
             }
         } catch (e) {
             alert('停止請求失敗');
+        } finally {
+            pendingActions.stopRematch = false;
         }
     };
 
     const mappingState = reactive({
         running: false,
+        run_id: null,
         total: 0,
         processed: 0,
         matched: 0,
@@ -928,9 +1131,11 @@ function useAdminUpdate() {
         message: '就緒',
         progress: 0,
         elapsed: '',
-        lastResult: null  // 保留上次完成結果
+        lastResult: null,  // 保留上次完成結果
+        connectionStatus: 'ok',
+        lastError: ''
     });
-    let mappingPollTimer = null;
+    const mappingPoll = createPollTracker(3);
 
     // === 資料庫狀態 ===
     const dbStats = ref(null);
@@ -948,6 +1153,7 @@ function useAdminUpdate() {
         deckAdminTab.value = 'jp';
         loadDbStats();
         loadDeckUpdateStatus();
+        pollMappingStatus();
     };
 
     const openLimitlessAdmin = () => {
@@ -960,22 +1166,28 @@ function useAdminUpdate() {
     };
 
     const clearAllDecks = async () => {
-        if (!confirm('⚠️ 確定要刪除所有日本牌組資料？\n\n這將清除 imported_decks、deck_cards、id_mapping 三張表。\n此操作無法撤銷！')) return;
-        if (!confirm('再次確認：真的要刪除全部嗎？')) return;
+        if (pendingActions.clearDecks) return;
+        const includeMapping = !!clearIdMapping.value;
+        const tablesDesc = includeMapping
+            ? 'imported_decks、deck_cards、deck_search_index 與 id_mapping（含對照表）'
+            : 'imported_decks、deck_cards、deck_search_index（保留 id_mapping）';
+        if (!confirm(`⚠️ 確定要刪除所有日本牌組資料？\n\n將清除：${tablesDesc}。\n此操作無法撤銷！`)) return;
+        if (!confirm(`再次確認：真的要刪除（${includeMapping ? '含 id_mapping' : '保留 id_mapping'}）嗎？`)) return;
+        pendingActions.clearDecks = true;
         try {
-            const res = await fetch('/api/admin/deck-update/clear', { method: 'POST' });
-            const data = await res.json();
-            if (data.success) {
-                alert('已清除所有牌組資料');
+            const { res, data } = await postIdempotent('/api/admin/deck-update/clear', { clear_id_mapping: includeMapping }, 'clear-decks');
+            if (res.ok && data.success) {
+                alert(data.message || (includeMapping ? '已清除所有牌組資料及 id_mapping' : '已清除所有牌組資料（保留 id_mapping）'));
                 loadDbStats();
             } else {
-                alert('清除失敗: ' + data.error);
+                alert('清除失敗: ' + (data.error || data.message || `HTTP ${res.status}`));
             }
         } catch (e) { alert('連線錯誤'); }
+        finally { pendingActions.clearDecks = false; }
     };
 
     const startMapping = async () => {
-        if (mappingState.running) return;
+        if (pendingActions.mapping || mappingState.running) return;
 
         const botCount = mappingBotCount.value;
         if (botCount < 1) {
@@ -984,33 +1196,52 @@ function useAdminUpdate() {
         }
         if (!confirm(`確定要啟動牌組對應（Deck Mapping）？\n這會啟動 ${botCount} 個機器人長時間爬取並寫入資料庫，可能耗時很久，確定要繼續嗎？`)) return;
 
+        pendingActions.mapping = true;
         try {
-            const res = await fetch('/api/admin/deck-mapping/start', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ bot_count: botCount })
-            });
-            const data = await res.json();
-            if (data.success) {
+            const { res, data } = await postIdempotent('/api/admin/deck-mapping/start', { bot_count: botCount }, 'deck-map');
+            const runId = extractRunId(data);
+            if (res.status === 202 || data.success) {
                 mappingState.running = true;
-                Object.assign(mappingState, data.status);
+                Object.assign(mappingState, data.status || {});
+                if (runId) mappingState.run_id = runId;
+                pollMappingStatus();
+            } else if (res.status === 409) {
+                mappingState.running = true;
+                if (runId) mappingState.run_id = runId;
+                mappingState.message = data.message || data.error || '已有對應任務執行中，已接續追蹤';
                 pollMappingStatus();
             } else {
-                alert(data.message || '啟動失敗');
+                alert(data.message || data.error || '啟動失敗');
             }
         } catch (e) {
             alert('連線錯誤: ' + e.message);
+        } finally {
+            pendingActions.mapping = false;
         }
     };
 
     const pollMappingStatus = async () => {
-        if (mappingPollTimer) clearTimeout(mappingPollTimer);
+        mappingPoll.clear();
+        const seq = mappingPoll.nextSeq();
         try {
             const res = await fetch('/api/admin/deck-mapping/status');
-            const data = await res.json();
+            if (!mappingPoll.isCurrent(seq)) return;
+            if (!res.ok) {
+                if (!mappingPoll.scheduleRetry(pollMappingStatus, 2000)) {
+                    mappingState.connectionStatus = 'unknown';
+                    mappingState.lastError = `狀態查詢失敗 (HTTP ${res.status})`;
+                }
+                return;
+            }
+            const data = await parseJsonSafe(res);
+            if (!mappingPoll.isCurrent(seq)) return;
             if (data.success) {
+                mappingPoll.resetErrors();
+                mappingState.connectionStatus = 'ok';
+                mappingState.lastError = '';
                 const st = data.status;
-                mappingState.running = st.running;
+                mappingState.running = !!st.running;
+                if (st.run_id) mappingState.run_id = st.run_id;
                 mappingState.total = st.total;
                 mappingState.processed = st.processed;
                 mappingState.matched = st.matched;
@@ -1021,8 +1252,8 @@ function useAdminUpdate() {
                 mappingState.elapsed = st.elapsed;
 
                 if (st.running) {
-                    mappingPollTimer = setTimeout(pollMappingStatus, 2000);
-                } else {
+                    mappingPoll.timer = setTimeout(pollMappingStatus, 2000);
+                } else if (st.processed || st.matched || st.unmatched) {
                     mappingState.lastResult = {
                         processed: st.processed,
                         matched: st.matched,
@@ -1032,8 +1263,12 @@ function useAdminUpdate() {
                 }
             }
         } catch (e) {
+            if (!mappingPoll.isCurrent(seq)) return;
             console.error('Mapping poll error:', e);
-            mappingPollTimer = setTimeout(pollMappingStatus, 3000);
+            if (!mappingPoll.scheduleRetry(pollMappingStatus, 2000)) {
+                mappingState.connectionStatus = 'unknown';
+                mappingState.lastError = '無法連線查詢對照表進度';
+            }
         }
     };
 
@@ -1136,7 +1371,7 @@ function useAdminUpdate() {
     const cardRoleState = reactive({
         running: false, progress: 0, message: '就緒', logs: [],
         total: 0, processed: 0, labeled: 0, auto_approved: 0, pending_added: 0,
-        rejected_roles: 0, failed: 0,
+        rejected_roles: 0, failed: 0, connectionStatus: 'ok', lastError: ''
     });
     const cardRoleQueue = ref({ pending: 0, approved: 0, rejected: 0 });
     const cardRoleBatchSize = ref(200);
@@ -1149,7 +1384,7 @@ function useAdminUpdate() {
     const cardRolePage = ref(1);
     const cardRolePageSize = ref(20);
     const cardRoleSelected = ref(new Set());
-    let cardRolePollTimer = null;
+    const cardRolePoll = createPollTracker(3);
 
     const cardRoleAllSelected = computed(
         () => cardRoleList.value.length > 0 && cardRoleList.value.filter(t => t.status === 'pending').every(t => cardRoleSelected.value.has(t.id))
@@ -1165,8 +1400,14 @@ function useAdminUpdate() {
     const loadCardRoleStatus = async () => {
         try {
             const res = await fetch('/api/admin/card-roles/status');
-            const data = await res.json();
-            if (!data.success) return;
+            const data = await parseJsonSafe(res);
+            if (!res.ok || !data.success) {
+                cardRoleState.connectionStatus = 'unknown';
+                cardRoleState.lastError = data.error || `狀態查詢失敗 (HTTP ${res.status})`;
+                return;
+            }
+            cardRoleState.connectionStatus = 'ok';
+            cardRoleState.lastError = '';
             const st = data.status || {};
             cardRoleState.running = !!st.running;
             cardRoleState.progress = st.progress || 0;
@@ -1179,38 +1420,55 @@ function useAdminUpdate() {
             cardRoleState.pending_added = st.pending_added || 0;
             cardRoleState.rejected_roles = st.rejected_roles || 0;
             cardRoleState.failed = st.failed || 0;
-            cardRoleQueue.value = data.queue || { pending: 0, approved: 0, rejected: 0 };
-        } catch (e) { console.error('Card role status error:', e); }
+            if (data.queue) cardRoleQueue.value = data.queue;
+            if (st.running) pollCardRoleStatus();
+        } catch (e) {
+            console.error('Card role status error:', e);
+            cardRoleState.connectionStatus = 'unknown';
+        }
     };
 
     const startCardRoleLabeling = async () => {
-        if (cardRoleState.running) return;
+        if (pendingActions.cardRole || cardRoleState.running) return;
         const limit = Math.max(1, cardRoleBatchSize.value || 200);
+        pendingActions.cardRole = true;
         try {
-            const res = await fetch('/api/admin/card-roles/label', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ limit })
-            });
-            const data = await res.json();
-            if (data.success) {
+            const { res, data } = await postIdempotent('/api/admin/card-roles/label', { limit }, 'card-role');
+            if (res.status === 202 || data.success) {
                 cardRoleState.running = true;
                 Object.assign(cardRoleState, data.status || {});
                 cardRoleState.running = true;
                 pollCardRoleStatus();
                 loadCardRoleList();
+            } else if (res.status === 409) {
+                cardRoleState.running = true;
+                pollCardRoleStatus();
             } else {
-                alert(data.message || '啟動失敗');
+                alert(data.message || data.error || '啟動失敗');
             }
         } catch (e) { alert('連線錯誤: ' + e.message); }
+        finally { pendingActions.cardRole = false; }
     };
 
     const pollCardRoleStatus = async () => {
-        if (cardRolePollTimer) clearTimeout(cardRolePollTimer);
+        cardRolePoll.clear();
+        const seq = cardRolePoll.nextSeq();
         try {
             const res = await fetch('/api/admin/card-roles/status');
-            const data = await res.json();
+            if (!cardRolePoll.isCurrent(seq)) return;
+            if (!res.ok) {
+                if (!cardRolePoll.scheduleRetry(pollCardRoleStatus, 2500)) {
+                    cardRoleState.connectionStatus = 'unknown';
+                    cardRoleState.lastError = `狀態查詢失敗 (HTTP ${res.status})`;
+                }
+                return;
+            }
+            const data = await parseJsonSafe(res);
+            if (!cardRolePoll.isCurrent(seq)) return;
             if (data.success) {
+                cardRolePoll.resetErrors();
+                cardRoleState.connectionStatus = 'ok';
+                cardRoleState.lastError = '';
                 const st = data.status || {};
                 Object.assign(cardRoleState, {
                     running: !!st.running,
@@ -1225,17 +1483,20 @@ function useAdminUpdate() {
                     rejected_roles: st.rejected_roles || 0,
                     failed: st.failed || 0,
                 });
-                cardRoleQueue.value = data.queue || cardRoleQueue.value;
+                if (data.queue) cardRoleQueue.value = data.queue;
                 if (st.running) {
-                    cardRolePollTimer = setTimeout(pollCardRoleStatus, 2500);
+                    cardRolePoll.timer = setTimeout(pollCardRoleStatus, 2500);
                 } else {
-                    loadCardRoleStatus();
                     loadCardRoleList();
                 }
             }
         } catch (e) {
+            if (!cardRolePoll.isCurrent(seq)) return;
             console.error('Card role poll error:', e);
-            cardRolePollTimer = setTimeout(pollCardRoleStatus, 4000);
+            if (!cardRolePoll.scheduleRetry(pollCardRoleStatus, 2500)) {
+                cardRoleState.connectionStatus = 'unknown';
+                cardRoleState.lastError = '無法連線查詢角色標籤進度';
+            }
         }
     };
 
@@ -1356,10 +1617,12 @@ function useAdminUpdate() {
         return String(value).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
     };
 
-    // === 每日牌組更新 ===
+    // === 每日 / 完整牌組更新（通道完全隔離，不再互相覆蓋） ===
     const dailyUpdateBotCount = ref(3);
     const dailyUpdateState = reactive({
         running: false,
+        run_id: null,
+        mode: '',
         total_pages: 0,
         pages_done: 0,
         decks_found: 0,
@@ -1373,85 +1636,16 @@ function useAdminUpdate() {
         last_run: null,
         next_run: null,
         gap_fill: {},
+        connectionStatus: 'ok',
+        lastError: ''
     });
-    let dailyPollTimer = null;
+    const dailyPoll = createPollTracker(3);
 
-    const startDailyUpdate = async () => {
-        if (dailyUpdateState.running) return;
-        const botCount = dailyUpdateBotCount.value;
-        if (botCount < 1) { alert('機器人數量最少為 1'); return; }
-        if (!confirm(`確定要執行每日更新？\n這會啟動 ${botCount} 個機器人爬取並更新牌組資料，屬於長時間、耗資源的工作，確定要繼續嗎？`)) return;
-        try {
-            const res = await fetch('/api/admin/deck-update/daily', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ bot_count: botCount })
-            });
-            const data = await res.json();
-            if (data.success) {
-                dailyUpdateState.running = true;
-                Object.assign(dailyUpdateState, data.status);
-                pollDailyUpdate();
-            } else {
-                alert(data.message || '啟動失敗');
-            }
-        } catch (e) { alert('連線錯誤'); }
-    };
-
-    const pollDailyUpdate = async () => {
-        if (dailyPollTimer) clearTimeout(dailyPollTimer);
-        try {
-            const res = await fetch('/api/admin/deck-update/status');
-            const data = await res.json();
-            if (data.success) {
-                const st = data.status;
-                Object.assign(dailyUpdateState, st);
-                if (st.running) {
-                    dailyPollTimer = setTimeout(pollDailyUpdate, 2000);
-                } else {
-                    dailyUpdateState.lastResult = { new: st.decks_new, skipped: st.decks_skipped, elapsed: st.elapsed };
-                }
-            }
-        } catch (e) {
-            dailyPollTimer = setTimeout(pollDailyUpdate, 3000);
-        }
-    };
-
-    // 載入牌庫更新狀態（開啟面板時呼叫一次；進行中則接續輪詢）
-    const loadDeckUpdateStatus = async () => {
-        try {
-            const res = await fetch('/api/admin/deck-update/status');
-            const data = await res.json();
-            if (data.success) {
-                Object.assign(dailyUpdateState, data.status);
-                if (data.status.running) pollDailyUpdate();
-            }
-        } catch (e) { console.error('deck update status load error:', e); }
-    };
-
-    // 手動觸發缺漏偵測（輪轉增量，預設掃 10 頁，補齊從未匯入的牌組）
-    const startGapFill = async () => {
-        if (dailyUpdateState.running) return;
-        try {
-            const res = await fetch('/api/admin/deck-update/gap-fill', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({})
-            });
-            const data = await res.json();
-            if (data.success) {
-                Object.assign(dailyUpdateState, data.status);
-                pollDailyUpdate();
-            } else {
-                alert(data.message || '啟動失敗');
-            }
-        } catch (e) { alert('連線錯誤'); }
-    };
-
-    // === 完整牌組更新 ===
     const fullUpdateBotCount = ref(5);
     const fullUpdateState = reactive({
         running: false,
+        run_id: null,
+        mode: 'full',
         total_pages: 0,
         pages_done: 0,
         decks_found: 0,
@@ -1462,138 +1656,375 @@ function useAdminUpdate() {
         message: '就緒',
         progress: 0,
         elapsed: '',
-        lastResult: null
+        lastResult: null,
+        connectionStatus: 'ok',
+        lastError: ''
     });
-    let fullPollTimer = null;
+    const fullPoll = createPollTracker(3);
 
-    const startFullUpdate = async () => {
-        if (fullUpdateState.running) return;
-        const botCount = fullUpdateBotCount.value;
-        if (botCount < 1) { alert('機器人數量最少為 1'); return; }
-        if (!confirm(`確定要執行完整更新？\n這會啟動 ${botCount} 個機器人完整重新爬取所有牌組，非常耗時且消耗資源，確定要繼續嗎？`)) return;
-        try {
-            const res = await fetch('/api/admin/deck-update/full', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ bot_count: botCount })
-            });
-            const data = await res.json();
-            if (data.success) {
-                fullUpdateState.running = true;
-                Object.assign(fullUpdateState, data.status);
-                pollFullUpdate();
-            } else {
-                alert(data.message || '啟動失敗');
+    const _routeShopStatus = (st) => {
+        if (!st || typeof st !== 'object') return;
+        const mode = String(st.mode || '');
+        if (st.last_run !== undefined) dailyUpdateState.last_run = st.last_run;
+        if (st.next_run !== undefined) dailyUpdateState.next_run = st.next_run;
+        if (st.gap_fill !== undefined) dailyUpdateState.gap_fill = st.gap_fill;
+
+        if (mode === 'full') {
+            Object.assign(fullUpdateState, st);
+            dailyUpdateState.running = false;
+            if (!st.running && (st.decks_new || st.decks_skipped || st.pages_done)) {
+                fullUpdateState.lastResult = { new: st.decks_new, skipped: st.decks_skipped, elapsed: st.elapsed };
             }
-        } catch (e) { alert('連線錯誤'); }
+        } else {
+            Object.assign(dailyUpdateState, st);
+            fullUpdateState.running = false;
+            if (!st.running && (st.decks_new || st.decks_skipped || st.pages_done)) {
+                dailyUpdateState.lastResult = { new: st.decks_new, skipped: st.decks_skipped, elapsed: st.elapsed };
+            }
+        }
     };
 
-    const pollFullUpdate = async () => {
-        if (fullPollTimer) clearTimeout(fullPollTimer);
+    const startDailyUpdate = async () => {
+        if (pendingActions.dailyDeck || dailyUpdateState.running || fullUpdateState.running) return;
+        const botCount = dailyUpdateBotCount.value;
+        if (botCount < 1) { alert('機器人數量最少為 1'); return; }
+        if (!confirm(`確定要執行每日更新？\n這會啟動 ${botCount} 個機器人爬取並更新牌組資料，屬於長時間、耗資源的工作，確定要繼續嗎？`)) return;
+        pendingActions.dailyDeck = true;
+        try {
+            const { res, data } = await postIdempotent('/api/admin/deck-update/daily', { bot_count: botCount }, 'shop-daily');
+            const runId = extractRunId(data);
+            if (res.status === 202 || data.success) {
+                dailyUpdateState.running = true;
+                dailyUpdateState.mode = 'daily';
+                if (runId) dailyUpdateState.run_id = runId;
+                Object.assign(dailyUpdateState, data.status || {});
+                pollDailyUpdate();
+            } else if (res.status === 409) {
+                if (runId) dailyUpdateState.run_id = runId;
+                loadDeckUpdateStatus();
+            } else {
+                alert(data.message || data.error || '啟動失敗');
+            }
+        } catch (e) { alert('連線錯誤'); }
+        finally { pendingActions.dailyDeck = false; }
+    };
+
+    const pollDailyUpdate = async () => {
+        dailyPoll.clear();
+        const seq = dailyPoll.nextSeq();
         try {
             const res = await fetch('/api/admin/deck-update/status');
-            const data = await res.json();
+            if (!dailyPoll.isCurrent(seq)) return;
+            if (!res.ok) {
+                if (!dailyPoll.scheduleRetry(pollDailyUpdate, 2000)) {
+                    dailyUpdateState.connectionStatus = 'unknown';
+                    dailyUpdateState.lastError = `狀態查詢失敗 (HTTP ${res.status})`;
+                }
+                return;
+            }
+            const data = await parseJsonSafe(res);
+            if (!dailyPoll.isCurrent(seq)) return;
             if (data.success) {
-                const st = data.status;
-                Object.assign(fullUpdateState, st);
+                dailyPoll.resetErrors();
+                dailyUpdateState.connectionStatus = 'ok';
+                dailyUpdateState.lastError = '';
+                const st = data.status || {};
+                _routeShopStatus(st);
                 if (st.running) {
-                    fullPollTimer = setTimeout(pollFullUpdate, 2000);
-                } else {
-                    fullUpdateState.lastResult = { new: st.decks_new, skipped: st.decks_skipped, elapsed: st.elapsed };
+                    if (st.mode === 'full') {
+                        pollFullUpdate();
+                    } else {
+                        dailyPoll.timer = setTimeout(pollDailyUpdate, 2000);
+                    }
                 }
             }
         } catch (e) {
-            fullPollTimer = setTimeout(pollFullUpdate, 3000);
+            if (!dailyPoll.isCurrent(seq)) return;
+            if (!dailyPoll.scheduleRetry(pollDailyUpdate, 2000)) {
+                dailyUpdateState.connectionStatus = 'unknown';
+                dailyUpdateState.lastError = '無法連線查詢每日更新進度';
+            }
+        }
+    };
+
+    // 載入牌庫更新狀態（開啟面板時呼叫一次；依實際模式接續對應通道）
+    const loadDeckUpdateStatus = async () => {
+        try {
+            const res = await fetch('/api/admin/deck-update/status');
+            const data = await parseJsonSafe(res);
+            if (res.ok && data.success) {
+                const st = data.status || {};
+                _routeShopStatus(st);
+                if (st.running) {
+                    if (st.mode === 'full') pollFullUpdate();
+                    else pollDailyUpdate();
+                }
+            }
+        } catch (e) { console.error('deck update status load error:', e); }
+    };
+
+    // 手動觸發缺漏偵測（輪轉增量，預設掃 10 頁，補齊從未匯入的牌組）
+    const startGapFill = async () => {
+        if (pendingActions.gapFill || dailyUpdateState.running || fullUpdateState.running) return;
+        pendingActions.gapFill = true;
+        try {
+            const { res, data } = await postIdempotent('/api/admin/deck-update/gap-fill', {}, 'shop-gap');
+            const runId = extractRunId(data);
+            if (res.status === 202 || data.success) {
+                dailyUpdateState.running = true;
+                dailyUpdateState.mode = 'gap_fill';
+                if (runId) dailyUpdateState.run_id = runId;
+                Object.assign(dailyUpdateState, data.status || {});
+                pollDailyUpdate();
+            } else if (res.status === 409) {
+                loadDeckUpdateStatus();
+            } else {
+                alert(data.message || data.error || '啟動失敗');
+            }
+        } catch (e) { alert('連線錯誤'); }
+        finally { pendingActions.gapFill = false; }
+    };
+
+    const startFullUpdate = async () => {
+        if (pendingActions.fullDeck || fullUpdateState.running || dailyUpdateState.running) return;
+        const botCount = fullUpdateBotCount.value;
+        if (botCount < 1) { alert('機器人數量最少為 1'); return; }
+        if (!confirm(`確定要執行完整更新？\n這會啟動 ${botCount} 個機器人完整重新爬取所有牌組，非常耗時且消耗資源，確定要繼續嗎？`)) return;
+        pendingActions.fullDeck = true;
+        try {
+            const { res, data } = await postIdempotent('/api/admin/deck-update/full', { bot_count: botCount }, 'shop-full');
+            const runId = extractRunId(data);
+            if (res.status === 202 || data.success) {
+                fullUpdateState.running = true;
+                fullUpdateState.mode = 'full';
+                if (runId) fullUpdateState.run_id = runId;
+                Object.assign(fullUpdateState, data.status || {});
+                pollFullUpdate();
+            } else if (res.status === 409) {
+                loadDeckUpdateStatus();
+            } else {
+                alert(data.message || data.error || '啟動失敗');
+            }
+        } catch (e) { alert('連線錯誤'); }
+        finally { pendingActions.fullDeck = false; }
+    };
+
+    const pollFullUpdate = async () => {
+        fullPoll.clear();
+        const seq = fullPoll.nextSeq();
+        try {
+            const res = await fetch('/api/admin/deck-update/status');
+            if (!fullPoll.isCurrent(seq)) return;
+            if (!res.ok) {
+                if (!fullPoll.scheduleRetry(pollFullUpdate, 2000)) {
+                    fullUpdateState.connectionStatus = 'unknown';
+                    fullUpdateState.lastError = `狀態查詢失敗 (HTTP ${res.status})`;
+                }
+                return;
+            }
+            const data = await parseJsonSafe(res);
+            if (!fullPoll.isCurrent(seq)) return;
+            if (data.success) {
+                fullPoll.resetErrors();
+                fullUpdateState.connectionStatus = 'ok';
+                fullUpdateState.lastError = '';
+                const st = data.status || {};
+                _routeShopStatus(st);
+                if (st.running) {
+                    if (st.mode === 'full') {
+                        fullPoll.timer = setTimeout(pollFullUpdate, 2000);
+                    } else {
+                        pollDailyUpdate();
+                    }
+                }
+            }
+        } catch (e) {
+            if (!fullPoll.isCurrent(seq)) return;
+            if (!fullPoll.scheduleRetry(pollFullUpdate, 2000)) {
+                fullUpdateState.connectionStatus = 'unknown';
+                fullUpdateState.lastError = '無法連線查詢完整更新進度';
+            }
         }
     };
 
     const pollLimitlessUpdate = async () => {
-        if (limitlessPollTimer) clearTimeout(limitlessPollTimer);
+        limitlessPoll.clear();
+        const seq = limitlessPoll.nextSeq();
         try {
             const res = await fetch('/api/admin/limitless/update/status');
-            const data = await res.json();
+            if (!limitlessPoll.isCurrent(seq)) return;
+            if (!res.ok) {
+                if (!limitlessPoll.scheduleRetry(pollLimitlessUpdate, 2000)) {
+                    limitlessUpdateState.connectionStatus = 'unknown';
+                    limitlessUpdateState.lastError = `狀態查詢失敗 (HTTP ${res.status})`;
+                }
+                return;
+            }
+            const data = await parseJsonSafe(res);
+            if (!limitlessPoll.isCurrent(seq)) return;
             if (data.success) {
-                Object.assign(limitlessUpdateState, data.status);
-                if (data.status.running) {
-                    limitlessPollTimer = setTimeout(pollLimitlessUpdate, 2000);
+                limitlessPoll.resetErrors();
+                limitlessUpdateState.connectionStatus = 'ok';
+                limitlessUpdateState.lastError = '';
+                Object.assign(limitlessUpdateState, data.status || {});
+                if (data.status && data.status.running) {
+                    limitlessPoll.timer = setTimeout(pollLimitlessUpdate, 2000);
                 }
             }
         } catch (e) {
-            limitlessPollTimer = setTimeout(pollLimitlessUpdate, 3000);
+            if (!limitlessPoll.isCurrent(seq)) return;
+            if (!limitlessPoll.scheduleRetry(pollLimitlessUpdate, 2000)) {
+                limitlessUpdateState.connectionStatus = 'unknown';
+                limitlessUpdateState.lastError = '無法連線查詢 Limitless 更新進度';
+            }
+        }
+    };
+
+    const pollLimitlessManualJob = async (runId) => {
+        if (!runId) return;
+        limitlessManualPoll.clear();
+        const seq = limitlessManualPoll.nextSeq();
+        limitlessManualState.run_id = runId;
+        try {
+            const res = await fetch(`/api/admin/auto-update/jobs/${encodeURIComponent(runId)}`);
+            if (!limitlessManualPoll.isCurrent(seq)) return;
+            if (!res.ok) {
+                if (!limitlessManualPoll.scheduleRetry(() => pollLimitlessManualJob(runId), 2000)) {
+                    limitlessManualState.connectionStatus = 'unknown';
+                    limitlessManualState.lastError = `無法查詢手動任務狀態 (HTTP ${res.status})`;
+                    limitlessManualState.running = false;
+                }
+                return;
+            }
+            const data = await parseJsonSafe(res);
+            if (!limitlessManualPoll.isCurrent(seq)) return;
+            limitlessManualPoll.resetErrors();
+            limitlessManualState.connectionStatus = 'ok';
+            limitlessManualState.lastError = '';
+            const job = data.job || {};
+            limitlessManualState.status = job.status || '';
+            const active = job.status === 'queued' || job.status === 'running';
+            limitlessManualState.running = active;
+            limitlessManualState.message = (job.summary && job.summary.message) || job.error_message || job.status || '';
+            if (active) {
+                limitlessManualPoll.timer = setTimeout(() => pollLimitlessManualJob(runId), 1500);
+            } else {
+                loadRematchStats();
+            }
+        } catch (e) {
+            if (!limitlessManualPoll.isCurrent(seq)) return;
+            if (!limitlessManualPoll.scheduleRetry(() => pollLimitlessManualJob(runId), 2000)) {
+                limitlessManualState.connectionStatus = 'unknown';
+                limitlessManualState.lastError = '連線中斷，請稍後重新整理';
+                limitlessManualState.running = false;
+            }
         }
     };
 
     const startLimitlessUpdate = async () => {
-        if (limitlessUpdateState.running) return;
+        if (pendingActions.limitless || limitlessUpdateState.running) return;
         const regions = [];
         if (limitlessRegionGlobal.value) regions.push('global');
         if (limitlessRegionJp.value) regions.push('jp');
         if (regions.length === 0) return alert('Select at least one Limitless region');
         if (!confirm(`確定要啟動 Limitless 更新？\n這會長時間爬取 ${regions.join(', ')} 的賽事與牌組資料，非常耗時且消耗資源，確定要繼續嗎？`)) return;
+        pendingActions.limitless = true;
         try {
+            const stale = Number.isFinite(Number(limitlessStaleHours.value)) ? Math.max(0, Number(limitlessStaleHours.value)) : 24;
             const body = {
-                include_bling: limitlessIncludeBling.value,
+                include_bling: !!limitlessIncludeBling.value,
                 regions,
-                stale_hours: 24,
+                stale_hours: stale,
                 max_tournaments: limitlessMaxTournaments.value || null,
                 max_decks: limitlessMaxDecks.value || null
             };
-            const res = await fetch('/api/admin/limitless/update/start', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify(body)
-            });
-            const data = await res.json();
-            if (data.success) {
-                Object.assign(limitlessUpdateState, data.status);
+            const { res, data } = await postIdempotent('/api/admin/limitless/update/start', body, 'll-start');
+            const runId = extractRunId(data);
+            if (res.status === 202 || data.success) {
+                Object.assign(limitlessUpdateState, data.status || {});
+                limitlessUpdateState.running = true;
+                if (runId) limitlessUpdateState.run_id = runId;
+                pollLimitlessUpdate();
+            } else if (res.status === 409) {
+                limitlessUpdateState.running = true;
+                if (runId) limitlessUpdateState.run_id = runId;
+                limitlessUpdateState.message = data.message || data.error || '已有 Limitless 更新執行中，已接續追蹤';
                 pollLimitlessUpdate();
             } else {
-                alert(data.message || 'Limitless update failed to start');
+                alert(data.message || data.error || 'Limitless update failed to start');
             }
         } catch (e) {
             alert('Limitless update request failed');
+        } finally {
+            pendingActions.limitless = false;
         }
     };
 
     const updateLimitlessTournament = async () => {
+        if (pendingActions.llTournament || limitlessManualState.running) return;
         const tid = limitlessManualTournament.value.trim();
         if (!tid) return;
+        pendingActions.llTournament = true;
         try {
-            const res = await fetch(`/api/admin/limitless/update/tournament/${encodeURIComponent(tid)}`, {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ include_bling: limitlessIncludeBling.value, stale_hours: 0, max_decks: limitlessMaxDecks.value || null })
-            });
-            const data = await res.json();
-            if (data.success) {
+            const { res, data } = await postIdempotent(
+                `/api/admin/limitless/update/tournament/${encodeURIComponent(tid)}`,
+                { include_bling: !!limitlessIncludeBling.value, stale_hours: 0, max_decks: limitlessMaxDecks.value || null, async: true },
+                'll-tournament'
+            );
+            const runId = extractRunId(data);
+            if (res.status === 202 && runId) {
+                limitlessManualState.running = true;
+                limitlessManualState.kind = 'tournament';
+                limitlessManualState.message = data.message || '賽事更新已排程';
+                pollLimitlessManualJob(runId);
+            } else if (res.status === 409 && runId) {
+                limitlessManualState.running = true;
+                limitlessManualState.kind = 'tournament';
+                limitlessManualState.message = data.message || '已有 Limitless 任務執行中，已接續追蹤';
+                pollLimitlessManualJob(runId);
+            } else if (res.ok && data.success) {
                 alert('Tournament update finished');
-                pollLimitlessUpdate();
             } else {
-                alert(data.error || 'Tournament update failed');
+                alert(data.error || data.message || 'Tournament update failed');
             }
         } catch (e) {
             alert('Tournament update request failed');
+        } finally {
+            pendingActions.llTournament = false;
         }
     };
 
     const updateLimitlessDeck = async () => {
+        if (pendingActions.llDeck || limitlessManualState.running) return;
         const did = limitlessManualDeck.value.trim();
         if (!did) return;
+        pendingActions.llDeck = true;
         try {
-            const res = await fetch(`/api/admin/limitless/update/deck/${encodeURIComponent(did)}`, {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ include_bling: limitlessIncludeBling.value })
-            });
-            const data = await res.json();
-            if (data.success) {
+            const { res, data } = await postIdempotent(
+                `/api/admin/limitless/update/deck/${encodeURIComponent(did)}`,
+                { include_bling: !!limitlessIncludeBling.value, async: true },
+                'll-deck'
+            );
+            const runId = extractRunId(data);
+            if (res.status === 202 && runId) {
+                limitlessManualState.running = true;
+                limitlessManualState.kind = 'deck';
+                limitlessManualState.message = data.message || '牌組更新已排程';
+                pollLimitlessManualJob(runId);
+            } else if (res.status === 409 && runId) {
+                limitlessManualState.running = true;
+                limitlessManualState.kind = 'deck';
+                limitlessManualState.message = data.message || '已有 Limitless 任務執行中，已接續追蹤';
+                pollLimitlessManualJob(runId);
+            } else if (res.ok && data.success) {
                 alert('Deck update finished');
-                pollLimitlessUpdate();
             } else {
-                alert(data.error || 'Deck update failed');
+                alert(data.error || data.message || 'Deck update failed');
             }
         } catch (e) {
             alert('Deck update request failed');
+        } finally {
+            pendingActions.llDeck = false;
         }
     };
 
@@ -1601,13 +2032,16 @@ function useAdminUpdate() {
     const dataHealthState = reactive({
         running: false,
         repairing: false,
+        run_id: null,
         phase: 'idle',
         progress: 0,
         message: '就緒',
-        report: null
+        report: null,
+        connectionStatus: 'ok',
+        lastError: ''
     });
     const provisionalList = ref([]);
-    let dataHealthTimer = null;
+    const dataHealthPoll = createPollTracker(3);
 
     const openDataHealthModal = async () => {
         showDataHealthModal.value = true;
@@ -1617,66 +2051,135 @@ function useAdminUpdate() {
     };
 
     const loadDataHealth = async ({ promptIfNeeded = false } = {}) => {
+        dataHealthPoll.clear();
+        const seq = dataHealthPoll.nextSeq();
         try {
             const res = await fetch('/api/admin/data-health');
-            const data = await res.json();
+            if (!dataHealthPoll.isCurrent(seq)) return;
+            if (!res.ok) {
+                if (!dataHealthPoll.scheduleRetry(() => loadDataHealth(), 2500)) {
+                    dataHealthState.connectionStatus = 'unknown';
+                    dataHealthState.lastError = `狀態查詢失敗 (HTTP ${res.status})`;
+                }
+                return;
+            }
+            const data = await parseJsonSafe(res);
+            if (!dataHealthPoll.isCurrent(seq)) return;
             if (!data.success) return;
+            dataHealthPoll.resetErrors();
+            dataHealthState.connectionStatus = 'ok';
+            dataHealthState.lastError = '';
             Object.assign(dataHealthState, data.status || {});
-            dataHealthState.report = data.report || data.status?.report || null;
+            dataHealthState.report = data.report || (data.status && data.status.report) || null;
             if (dataHealthState.running || dataHealthState.repairing) {
-                if (dataHealthTimer) clearTimeout(dataHealthTimer);
-                dataHealthTimer = setTimeout(() => loadDataHealth(), 2000);
+                dataHealthPoll.timer = setTimeout(() => loadDataHealth(), 2000);
             }
             const report = dataHealthState.report;
             if (promptIfNeeded && report && report.needs_repair && !report.acknowledged) {
                 showDataHealthModal.value = true;
             }
         } catch (e) {
+            if (!dataHealthPoll.isCurrent(seq)) return;
             console.warn('data health load failed', e);
+            if (!dataHealthPoll.scheduleRetry(() => loadDataHealth(), 2500)) {
+                dataHealthState.connectionStatus = 'unknown';
+                dataHealthState.lastError = '無法連線查詢資料健康狀態';
+            }
         }
     };
 
     const scanDataHealth = async () => {
+        if (pendingActions.healthScan || dataHealthState.running) return;
+        pendingActions.healthScan = true;
         dataHealthState.running = true;
         dataHealthState.message = '檢查中...';
         try {
-            const res = await fetch('/api/admin/data-health/scan', { method: 'POST' });
-            const data = await res.json();
-            if (data.success) {
+            const { res, data } = await postIdempotent('/api/admin/data-health/scan', {}, 'health-scan');
+            if (res.status === 202) {
+                const runId = extractRunId(data);
+                if (runId) dataHealthState.run_id = runId;
+                dataHealthState.running = true;
+                loadDataHealth();
+            } else if (res.ok && data.success) {
                 Object.assign(dataHealthState, data.status || {});
                 dataHealthState.report = data.report;
+                dataHealthState.running = false;
             } else {
-                alert(data.error || '檢查失敗');
+                dataHealthState.running = false;
+                dataHealthState.message = data.error || `檢查失敗 (HTTP ${res.status})`;
+                alert(dataHealthState.message);
             }
         } catch (e) {
+            dataHealthState.running = false;
+            dataHealthState.message = '連線錯誤';
             alert('連線錯誤');
+        } finally {
+            pendingActions.healthScan = false;
+            if (!dataHealthState.repairing && dataHealthState.phase !== 'scanning') {
+                dataHealthState.running = false;
+            }
         }
     };
 
     const acknowledgeDataHealth = async () => {
-        await fetch('/api/admin/data-health/ack', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ report_id: dataHealthState.report && dataHealthState.report.id })
-        });
-        if (dataHealthState.report) dataHealthState.report.acknowledged = true;
-        showDataHealthModal.value = false;
+        if (pendingActions.healthAck) return;
+        pendingActions.healthAck = true;
+        try {
+            const { res, data } = await postIdempotent(
+                '/api/admin/data-health/ack',
+                { report_id: dataHealthState.report && dataHealthState.report.id },
+                'health-ack'
+            );
+            if (!res.ok || !data.success) {
+                alert('確認失敗，請稍後再試: ' + (data.error || `HTTP ${res.status}`));
+                return;
+            }
+            if (data.report) {
+                dataHealthState.report = data.report;
+            } else if (dataHealthState.report) {
+                dataHealthState.report.acknowledged = true;
+            }
+            showDataHealthModal.value = false;
+        } catch (e) {
+            alert('連線錯誤，確認未儲存');
+        } finally {
+            pendingActions.healthAck = false;
+        }
     };
 
     const repairDataHealth = async () => {
+        if (pendingActions.healthRepair || dataHealthState.repairing) return;
         if (!confirm('確認執行背景更新修復缺漏？過程可隨時喺此視窗查看進度。')) return;
+        pendingActions.healthRepair = true;
         try {
-            const res = await fetch('/api/admin/data-health/repair', { method: 'POST' });
-            const data = await res.json();
-            if (data.success) {
+            const body = {};
+            if (dataHealthState.report && dataHealthState.report.id) {
+                body.report_id = dataHealthState.report.id;
+            }
+            if (dataHealthState.report && dataHealthState.report.data_generation) {
+                body.data_generation = dataHealthState.report.data_generation;
+            }
+            const { res, data } = await postIdempotent('/api/admin/data-health/repair', body, 'health-repair');
+            const runId = extractRunId(data);
+            if (res.status === 202 || data.success) {
                 Object.assign(dataHealthState, data.status || {});
+                dataHealthState.repairing = true;
+                if (runId) dataHealthState.run_id = runId;
+                showDataHealthModal.value = true;
+                loadDataHealth();
+            } else if (res.status === 409) {
+                dataHealthState.repairing = true;
+                if (runId) dataHealthState.run_id = runId;
+                dataHealthState.message = data.message || data.error || '已有修復或更新任務執行中，已接續追蹤';
                 showDataHealthModal.value = true;
                 loadDataHealth();
             } else {
-                alert(data.message || '無法開始修復');
+                alert(data.message || data.error || '無法開始修復');
             }
         } catch (e) {
             alert('連線錯誤');
+        } finally {
+            pendingActions.healthRepair = false;
         }
     };
 
@@ -1788,6 +2291,8 @@ function useAdminUpdate() {
         // 牌組管理（日本/美國/City Leagues）
         showDeckAdmin,
         deckAdminTab,
+        clearIdMapping,
+        pendingActions,
         dbStats,
         loadDbStats,
         clearAllDecks,
@@ -1853,10 +2358,12 @@ function useAdminUpdate() {
         limitlessIncludeBling,
         limitlessRegionGlobal,
         limitlessRegionJp,
+        limitlessStaleHours,
         limitlessMaxTournaments,
         limitlessMaxDecks,
         limitlessManualTournament,
         limitlessManualDeck,
+        limitlessManualState,
         limitlessUpdateState,
         startLimitlessUpdate,
         pollLimitlessUpdate,
@@ -1865,6 +2372,7 @@ function useAdminUpdate() {
         limitlessRematchState,
         limitlessRematchLimit,
         limitlessRematchTcgdex,
+        limitlessRematchLanguages,
         limitlessRematchStats,
         startLimitlessRematch,
         stopLimitlessRematch,

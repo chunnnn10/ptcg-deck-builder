@@ -343,6 +343,25 @@ def log_event(level: str, context: str, message: str, detail: str | None = None,
             conn.close()
 
 
+def _has_limitless_009(conn) -> bool:
+    if conn is None:
+        return False
+    return (
+        isinstance(getattr(conn, 'server_version', None), int)
+        and _db.has_table(conn, 'limitless_deck_snapshots')
+        and 'generation' in _db.columns(conn, 'limitless_deck_cards')
+    )
+
+
+def _has_entry_active_col(conn) -> bool:
+    if conn is None:
+        return False
+    try:
+        return 'is_active' in _db.columns(conn, 'limitless_tournament_deck_entries')
+    except Exception:
+        return False
+
+
 def upsert_tournament(cursor, tournament: dict, raw_html: str | None = None) -> None:
     cursor.execute(
         """
@@ -351,15 +370,15 @@ def upsert_tournament(cursor, tournament: dict, raw_html: str | None = None) -> 
             last_seen_at, raw_html
         ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, CURRENT_TIMESTAMP, %s)
         ON CONFLICT (tournament_id) DO UPDATE SET
-            source_region = EXCLUDED.source_region,
-            title = COALESCE(EXCLUDED.title, limitless_tournaments.title),
+            source_region = COALESCE(NULLIF(EXCLUDED.source_region, ''), limitless_tournaments.source_region),
+            title = COALESCE(NULLIF(EXCLUDED.title, ''), limitless_tournaments.title),
             date = COALESCE(EXCLUDED.date, limitless_tournaments.date),
-            location = COALESCE(EXCLUDED.location, limitless_tournaments.location),
-            format = COALESCE(EXCLUDED.format, limitless_tournaments.format),
+            location = COALESCE(NULLIF(EXCLUDED.location, ''), limitless_tournaments.location),
+            format = COALESCE(NULLIF(EXCLUDED.format, ''), limitless_tournaments.format),
             players = COALESCE(EXCLUDED.players, limitless_tournaments.players),
-            url = COALESCE(EXCLUDED.url, limitless_tournaments.url),
+            url = COALESCE(NULLIF(EXCLUDED.url, ''), limitless_tournaments.url),
             last_seen_at = CURRENT_TIMESTAMP,
-            raw_html = COALESCE(EXCLUDED.raw_html, limitless_tournaments.raw_html)
+            raw_html = COALESCE(NULLIF(EXCLUDED.raw_html, ''), limitless_tournaments.raw_html)
         """,
         (
             tournament.get("tournament_id"),
@@ -383,14 +402,15 @@ def upsert_deck_metadata(cursor, deck: dict) -> None:
             deck_url, source_region
         ) VALUES (%s, %s, %s, %s, %s, %s, %s::jsonb, %s, %s)
         ON CONFLICT (deck_id) DO UPDATE SET
-            tournament_id = COALESCE(EXCLUDED.tournament_id, limitless_decks.tournament_id),
-            player_name = COALESCE(EXCLUDED.player_name, limitless_decks.player_name),
+            tournament_id = COALESCE(NULLIF(limitless_decks.tournament_id, ''), EXCLUDED.tournament_id),
+            player_name = COALESCE(NULLIF(EXCLUDED.player_name, ''), limitless_decks.player_name),
             placement = COALESCE(EXCLUDED.placement, limitless_decks.placement),
-            archetype = COALESCE(EXCLUDED.archetype, limitless_decks.archetype),
-            title = COALESCE(EXCLUDED.title, limitless_decks.title),
-            tags = COALESCE(EXCLUDED.tags, limitless_decks.tags),
-            deck_url = COALESCE(EXCLUDED.deck_url, limitless_decks.deck_url),
-            source_region = COALESCE(EXCLUDED.source_region, limitless_decks.source_region)
+            archetype = COALESCE(NULLIF(EXCLUDED.archetype, ''), limitless_decks.archetype),
+            title = COALESCE(NULLIF(EXCLUDED.title, ''), limitless_decks.title),
+            tags = CASE WHEN EXCLUDED.tags IS NOT NULL AND EXCLUDED.tags::text <> '[]'
+                        THEN EXCLUDED.tags ELSE limitless_decks.tags END,
+            deck_url = COALESCE(NULLIF(EXCLUDED.deck_url, ''), limitless_decks.deck_url),
+            source_region = COALESCE(NULLIF(EXCLUDED.source_region, ''), limitless_decks.source_region)
         """,
         (
             deck.get("deck_id"),
@@ -406,47 +426,148 @@ def upsert_deck_metadata(cursor, deck: dict) -> None:
     )
 
 
-def upsert_tournament_deck_entry(cursor, deck: dict, entry_order: int | None = None) -> None:
+def stable_entry_id(tournament_id: str, deck_id: str, occurrence: int = 1) -> str:
+    base = f"{tournament_id}:{deck_id}"
+    return base if occurrence <= 1 else f"{base}:{occurrence}"
+
+
+def upsert_tournament_deck_entry(
+    cursor,
+    deck: dict,
+    entry_order: int | None = None,
+    *,
+    entry_id: str | None = None,
+    snapshot_generation: int | None = None,
+) -> str | None:
     tournament_id = deck.get("tournament_id")
     deck_id = deck.get("deck_id")
     if not tournament_id or not deck_id:
-        return
+        return None
     placement = deck.get("placement")
     player_name = deck.get("player_name") or ""
-    entry_id = f"{tournament_id}:{placement or entry_order or 0}:{deck_id}:{player_name}"
-    cursor.execute(
-        """
-        INSERT INTO limitless_tournament_deck_entries (
-            entry_id, tournament_id, deck_id, player_name, placement, archetype, title,
-            tags, deck_url, source_region, entry_order, last_seen_at
-        ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s::jsonb, %s, %s, %s, CURRENT_TIMESTAMP)
-        ON CONFLICT (entry_id) DO UPDATE SET
-            tournament_id = EXCLUDED.tournament_id,
-            deck_id = EXCLUDED.deck_id,
-            player_name = COALESCE(EXCLUDED.player_name, limitless_tournament_deck_entries.player_name),
-            placement = COALESCE(EXCLUDED.placement, limitless_tournament_deck_entries.placement),
-            archetype = COALESCE(EXCLUDED.archetype, limitless_tournament_deck_entries.archetype),
-            title = COALESCE(EXCLUDED.title, limitless_tournament_deck_entries.title),
-            tags = COALESCE(EXCLUDED.tags, limitless_tournament_deck_entries.tags),
-            deck_url = COALESCE(EXCLUDED.deck_url, limitless_tournament_deck_entries.deck_url),
-            source_region = COALESCE(EXCLUDED.source_region, limitless_tournament_deck_entries.source_region),
-            entry_order = COALESCE(EXCLUDED.entry_order, limitless_tournament_deck_entries.entry_order),
-            last_seen_at = CURRENT_TIMESTAMP
-        """,
-        (
-            entry_id,
-            tournament_id,
-            deck_id,
-            player_name,
-            placement,
-            deck.get("archetype"),
-            deck.get("title"),
-            _json_value(deck.get("tags")),
-            deck.get("deck_url"),
-            deck.get("source_region"),
-            entry_order,
-        ),
-    )
+    resolved_entry_id = entry_id or stable_entry_id(str(tournament_id), str(deck_id))
+    has_active = _has_entry_active_col(getattr(cursor, 'connection', None))
+    if has_active:
+        gen = int(snapshot_generation or 1)
+        cursor.execute(
+            """
+            INSERT INTO limitless_tournament_deck_entries (
+                entry_id, tournament_id, deck_id, player_name, placement, archetype, title,
+                tags, deck_url, source_region, entry_order, last_seen_at,
+                is_active, retired_at, snapshot_generation
+            ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s::jsonb, %s, %s, %s, CURRENT_TIMESTAMP, TRUE, NULL, %s)
+            ON CONFLICT (entry_id) DO UPDATE SET
+                tournament_id = EXCLUDED.tournament_id,
+                deck_id = EXCLUDED.deck_id,
+                player_name = COALESCE(NULLIF(EXCLUDED.player_name, ''), limitless_tournament_deck_entries.player_name),
+                placement = COALESCE(EXCLUDED.placement, limitless_tournament_deck_entries.placement),
+                archetype = COALESCE(NULLIF(EXCLUDED.archetype, ''), limitless_tournament_deck_entries.archetype),
+                title = COALESCE(NULLIF(EXCLUDED.title, ''), limitless_tournament_deck_entries.title),
+                tags = CASE WHEN EXCLUDED.tags IS NOT NULL AND EXCLUDED.tags::text <> '[]'
+                            THEN EXCLUDED.tags ELSE limitless_tournament_deck_entries.tags END,
+                deck_url = COALESCE(NULLIF(EXCLUDED.deck_url, ''), limitless_tournament_deck_entries.deck_url),
+                source_region = COALESCE(NULLIF(EXCLUDED.source_region, ''), limitless_tournament_deck_entries.source_region),
+                entry_order = COALESCE(EXCLUDED.entry_order, limitless_tournament_deck_entries.entry_order),
+                last_seen_at = CURRENT_TIMESTAMP,
+                is_active = TRUE,
+                retired_at = NULL,
+                snapshot_generation = EXCLUDED.snapshot_generation
+            """,
+            (
+                resolved_entry_id,
+                tournament_id,
+                deck_id,
+                player_name,
+                placement,
+                deck.get("archetype"),
+                deck.get("title"),
+                _json_value(deck.get("tags")),
+                deck.get("deck_url"),
+                deck.get("source_region"),
+                entry_order,
+                gen,
+            ),
+        )
+    else:
+        cursor.execute(
+            """
+            INSERT INTO limitless_tournament_deck_entries (
+                entry_id, tournament_id, deck_id, player_name, placement, archetype, title,
+                tags, deck_url, source_region, entry_order, last_seen_at
+            ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s::jsonb, %s, %s, %s, CURRENT_TIMESTAMP)
+            ON CONFLICT (entry_id) DO UPDATE SET
+                tournament_id = EXCLUDED.tournament_id,
+                deck_id = EXCLUDED.deck_id,
+                player_name = COALESCE(NULLIF(EXCLUDED.player_name, ''), limitless_tournament_deck_entries.player_name),
+                placement = COALESCE(EXCLUDED.placement, limitless_tournament_deck_entries.placement),
+                archetype = COALESCE(NULLIF(EXCLUDED.archetype, ''), limitless_tournament_deck_entries.archetype),
+                title = COALESCE(NULLIF(EXCLUDED.title, ''), limitless_tournament_deck_entries.title),
+                tags = CASE WHEN EXCLUDED.tags IS NOT NULL AND EXCLUDED.tags::text <> '[]'
+                            THEN EXCLUDED.tags ELSE limitless_tournament_deck_entries.tags END,
+                deck_url = COALESCE(NULLIF(EXCLUDED.deck_url, ''), limitless_tournament_deck_entries.deck_url),
+                source_region = COALESCE(NULLIF(EXCLUDED.source_region, ''), limitless_tournament_deck_entries.source_region),
+                entry_order = COALESCE(EXCLUDED.entry_order, limitless_tournament_deck_entries.entry_order),
+                last_seen_at = CURRENT_TIMESTAMP
+            """,
+            (
+                resolved_entry_id,
+                tournament_id,
+                deck_id,
+                player_name,
+                placement,
+                deck.get("archetype"),
+                deck.get("title"),
+                _json_value(deck.get("tags")),
+                deck.get("deck_url"),
+                deck.get("source_region"),
+                entry_order,
+            ),
+        )
+    return resolved_entry_id
+
+
+def sync_tournament_entries(cursor, tournament_id: str, decks: list[dict]) -> dict:
+    """Upsert verified complete tournament snapshot entries using stable keys and retire vanished entries."""
+    has_active = _has_entry_active_col(getattr(cursor, 'connection', None))
+    next_gen = 1
+    if has_active:
+        cursor.execute(
+            "SELECT COALESCE(MAX(snapshot_generation), 0) AS max_gen "
+            "FROM limitless_tournament_deck_entries WHERE tournament_id = %s",
+            (tournament_id,),
+        )
+        row = cursor.fetchone()
+        next_gen = int((row or {}).get("max_gen") or 0) + 1
+
+    occurrences: dict[str, int] = {}
+    active_ids: list[str] = []
+    for entry_order, deck in enumerate(decks, start=1):
+        did = str(deck.get("deck_id") or "")
+        if not did:
+            continue
+        occ = occurrences.get(did, 0) + 1
+        occurrences[did] = occ
+        eid = stable_entry_id(str(tournament_id), did, occ)
+        deck_copy = dict(deck, tournament_id=tournament_id)
+        upsert_tournament_deck_entry(
+            cursor, deck_copy, entry_order, entry_id=eid, snapshot_generation=next_gen
+        )
+        active_ids.append(eid)
+
+    retired = 0
+    if active_ids and has_active:
+        cursor.execute(
+            """
+            UPDATE limitless_tournament_deck_entries
+            SET is_active = FALSE, retired_at = CURRENT_TIMESTAMP
+            WHERE tournament_id = %s
+              AND is_active = TRUE
+              AND NOT (entry_id = ANY(%s::text[]))
+            """,
+            (tournament_id, active_ids),
+        )
+        retired = max(0, cursor.rowcount or 0)
+    return {"active": len(active_ids), "retired": retired, "generation": next_gen}
 
 
 def _preferred_card_type(section: str | None, card_name: str | None = None) -> str | None:
@@ -768,53 +889,109 @@ def rejected(cursor, card):
     return (_review(cursor, card) or {}).get('status') == 'rejected'
 
 
-def resolve_local_tw_card_row(cursor, card: dict | None, use_tcgdex: bool = True) -> dict | None:
-    """Reviewed decisions supersede both the old denormalised ID and automatic matches."""
+def resolve_local_tw_card_row_with_confidence(cursor, card: dict | None, use_tcgdex: bool = True) -> tuple[dict | None, float]:
+    """Reviewed decisions supersede both the old denormalised ID and automatic matches; returns (row, confidence)."""
     card = card or {}
     decision = _review(cursor, card) or {}
     if decision.get('status') == 'rejected':
-        return None
+        return None, 0.0
     if decision.get('status') == 'approved':
-        return _db.one(cursor.connection, """SELECT * FROM cards WHERE card_id=%s AND replaced_by IS NULL
+        row = _db.one(cursor.connection, """SELECT * FROM cards WHERE card_id=%s AND replaced_by IS NULL
                        AND COALESCE(source,'official')='official'""", decision['tw_card_id'])
+        return row, (1.0 if row else 0.0)
     row = _hub_tw_row(cursor, card)
     if row:
-        return row
+        return row, 1.0
     row = find_local_tw_card_row(cursor, card.get('set_code') or card.get('jp_set_code'),
                                  card.get('set_number') or card.get('jp_set_number'))
     if row:
-        return row
+        return row, 0.95
     tw_id = card.get('local_tw_card_id') or card.get('tw_card_id')
-    if tw_id:
+    if tw_id and float(card.get('binding_confidence', 1.0) or 1.0) >= 0.8:
         cursor.execute("SELECT * FROM cards WHERE card_id=%s AND replaced_by IS NULL AND COALESCE(source,'official')<>'replaced'", (tw_id,))
         row = cursor.fetchone()
         if row:
-            return row
-    return find_local_tw_card_row_by_name(
+            return row, float(card.get('binding_confidence', 1.0) or 1.0)
+    row = find_local_tw_card_row_by_name(
         cursor,
         card.get("card_name") or card.get("jp_card_name") or card.get("jp_name"),
         card.get("section"),
         use_tcgdex=use_tcgdex,
     )
+    return row, (0.5 if row else 0.0)
 
 
-def persist_local_tw_binding(cursor, card: dict | None, tw_card_id: str | None) -> None:
+def resolve_local_tw_card_row(cursor, card: dict | None, use_tcgdex: bool = True) -> dict | None:
+    row, _ = resolve_local_tw_card_row_with_confidence(cursor, card, use_tcgdex=use_tcgdex)
+    return row
+
+
+def persist_local_tw_binding(
+    cursor,
+    card: dict | None,
+    tw_card_id: str | None,
+    *,
+    confidence: float = 1.0,
+    allow_replace_broken: bool = True,
+) -> bool:
+    """Persist TW card binding and return True ONLY when a row was actually updated (verified via RETURNING)."""
     card = card or {}
     row_id = card.get("id")
     if not row_id or not tw_card_id or rejected(cursor, card):
-        return
-    if card.get("local_tw_card_id") == tw_card_id:
-        return
-    cursor.execute(
-        """
-        UPDATE limitless_deck_cards
-        SET local_tw_card_id = %s
-        WHERE id = %s
-          AND (local_tw_card_id IS NULL OR local_tw_card_id = '')
-        """,
-        (tw_card_id, row_id),
-    )
-    card["local_tw_card_id"] = tw_card_id
+        return False
+    conn = getattr(cursor, 'connection', None)
+    has_009 = _has_limitless_009(conn)
+    if has_009:
+        if allow_replace_broken:
+            cursor.execute(
+                """
+                UPDATE limitless_deck_cards ldc
+                SET local_tw_card_id = %s,
+                    binding_confidence = %s
+                WHERE ldc.id = %s
+                  AND (
+                      ldc.local_tw_card_id IS NULL
+                      OR BTRIM(ldc.local_tw_card_id) = ''
+                      OR NOT EXISTS (
+                          SELECT 1 FROM cards c
+                          WHERE c.card_id = ldc.local_tw_card_id
+                            AND c.replaced_by IS NULL
+                            AND COALESCE(c.source, 'official') <> 'replaced'
+                      )
+                      OR COALESCE(ldc.binding_confidence, 1.0) < %s
+                  )
+                RETURNING ldc.id
+                """,
+                (tw_card_id, float(confidence), row_id, float(confidence)),
+            )
+        else:
+            cursor.execute(
+                """
+                UPDATE limitless_deck_cards
+                SET local_tw_card_id = %s, binding_confidence = %s
+                WHERE id = %s AND (local_tw_card_id IS NULL OR BTRIM(local_tw_card_id) = '')
+                RETURNING id
+                """,
+                (tw_card_id, float(confidence), row_id),
+            )
+        updated = bool(cursor.fetchone())
+    else:
+        if card.get("local_tw_card_id") == tw_card_id:
+            return False
+        cursor.execute(
+            """
+            UPDATE limitless_deck_cards
+            SET local_tw_card_id = %s
+            WHERE id = %s
+              AND (local_tw_card_id IS NULL OR local_tw_card_id = '')
+            """,
+            (tw_card_id, row_id),
+        )
+        updated = bool(cursor.rowcount and cursor.rowcount > 0)
+    if updated:
+        card["local_tw_card_id"] = tw_card_id
+        card["binding_confidence"] = float(confidence)
+    return updated
 
 
 def find_local_tw_candidates(cursor, set_code: str | None, set_number: str | None, limit: int = 5, card_name: str | None = None, section: str | None = None, use_tcgdex: bool = True) -> list[dict]:
@@ -880,10 +1057,9 @@ def prefetched_match(cursor, card):
                             _preferred_card_type(card.get('section'), card.get('card_name') or ''))
 
 
-def save_decklist(cursor, deck_id: str, parsed: dict) -> None:
+def save_decklist(cursor, deck_id: str, parsed: dict, *, generation: int | None = None, stamp_fetched_at: bool = False) -> None:
     language = parsed["language"]
     mode = parsed["mode"]
-    raw_column = f"raw_{language}_{'bling' if mode == 'bling' else 'text'}"
     if language == "jp" and mode == "normal":
         raw_column = "raw_jp_text"
     elif language == "en" and mode == "normal":
@@ -893,11 +1069,11 @@ def save_decklist(cursor, deck_id: str, parsed: dict) -> None:
     else:
         raw_column = "raw_en_bling_text"
 
+    fetched_clause = ", fetched_at = CURRENT_TIMESTAMP" if stamp_fetched_at else ""
     cursor.execute(
         f"""
         UPDATE limitless_decks
-        SET title = COALESCE(NULLIF(%s, ''), title),
-            fetched_at = CURRENT_TIMESTAMP,
+        SET title = COALESCE(NULLIF(%s, ''), title){fetched_clause},
             {raw_column} = %s
         WHERE deck_id = %s
         """,
@@ -912,63 +1088,298 @@ def save_decklist(cursor, deck_id: str, parsed: dict) -> None:
         (deck_id, language, mode),
     )
 
-    for card in parsed.get("cards", []):
+    has_009 = _has_limitless_009(getattr(cursor, 'connection', None))
+    gen = int(generation or 1)
+    for idx, card in enumerate(parsed.get("cards", []), start=1):
+        line_order = card.get("line_order") if card.get("line_order") is not None else idx
+        card_count = card.get("count") if card.get("count") is not None else 1
         local_jp_card_id = None
         if language == "jp":
             local_jp_card_id = find_local_jp_card(
                 cursor, card.get("set_code"), card.get("set_number"), card.get("card_name"),
             )
-        local_tw_card_id = find_local_tw_card(
-            cursor, card.get("set_code"), card.get("set_number"), card.get("card_name"), card.get("section"),
-            language=language, use_tcgdex=False,
-        ) or (prefetched_match(cursor, dict(card, language=language)) or {}).get('card_id')
+        tw_row, conf = resolve_local_tw_card_row_with_confidence(
+            cursor,
+            {
+                "language": language,
+                "set_code": card.get("set_code"),
+                "set_number": card.get("set_number"),
+                "card_name": card.get("card_name"),
+                "section": card.get("section"),
+            },
+            use_tcgdex=False,
+        )
+        local_tw_card_id = tw_row.get("card_id") if tw_row else None
+        if not local_tw_card_id:
+            prefetched = prefetched_match(cursor, dict(card, language=language))
+            if prefetched:
+                local_tw_card_id = prefetched.get("card_id")
+                conf = 0.75
+        if has_009:
+            cursor.execute(
+                """
+                INSERT INTO limitless_deck_cards (
+                    deck_id, language, mode, section, line_order, count, card_name,
+                    set_code, set_number, local_jp_card_id, local_tw_card_id,
+                    limitless_card_url, limitless_image_url, generation, binding_confidence
+                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                ON CONFLICT (deck_id, language, mode, line_order) DO UPDATE SET
+                    section = EXCLUDED.section,
+                    count = EXCLUDED.count,
+                    card_name = EXCLUDED.card_name,
+                    set_code = EXCLUDED.set_code,
+                    set_number = EXCLUDED.set_number,
+                    local_jp_card_id = EXCLUDED.local_jp_card_id,
+                    local_tw_card_id = EXCLUDED.local_tw_card_id,
+                    limitless_card_url = EXCLUDED.limitless_card_url,
+                    limitless_image_url = EXCLUDED.limitless_image_url,
+                    generation = EXCLUDED.generation,
+                    binding_confidence = EXCLUDED.binding_confidence
+                """,
+                (
+                    deck_id,
+                    language,
+                    mode,
+                    card.get("section", "unknown"),
+                    line_order,
+                    card_count,
+                    card.get("card_name"),
+                    card.get("set_code"),
+                    card.get("set_number"),
+                    local_jp_card_id,
+                    local_tw_card_id,
+                    card.get("limitless_card_url"),
+                    card.get("limitless_image_url"),
+                    gen,
+                    float(conf if local_tw_card_id else 0.0),
+                ),
+            )
+        else:
+            cursor.execute(
+                """
+                INSERT INTO limitless_deck_cards (
+                    deck_id, language, mode, section, line_order, count, card_name,
+                    set_code, set_number, local_jp_card_id, local_tw_card_id,
+                    limitless_card_url, limitless_image_url
+                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                ON CONFLICT (deck_id, language, mode, line_order) DO UPDATE SET
+                    section = EXCLUDED.section,
+                    count = EXCLUDED.count,
+                    card_name = EXCLUDED.card_name,
+                    set_code = EXCLUDED.set_code,
+                    set_number = EXCLUDED.set_number,
+                    local_jp_card_id = EXCLUDED.local_jp_card_id,
+                    local_tw_card_id = EXCLUDED.local_tw_card_id,
+                    limitless_card_url = EXCLUDED.limitless_card_url,
+                    limitless_image_url = EXCLUDED.limitless_image_url
+                """,
+                (
+                    deck_id,
+                    language,
+                    mode,
+                    card.get("section", "unknown"),
+                    line_order,
+                    card_count,
+                    card.get("card_name"),
+                    card.get("set_code"),
+                    card.get("set_number"),
+                    local_jp_card_id,
+                    local_tw_card_id,
+                    card.get("limitless_card_url"),
+                    card.get("limitless_image_url"),
+                ),
+            )
+
+
+def _next_deck_mode_generation(cursor, deck_id: str, mode: str) -> int:
+    if not _has_limitless_009(getattr(cursor, 'connection', None)):
+        return 1
+    cursor.execute(
+        """
+        SELECT GREATEST(
+            COALESCE((SELECT MAX(generation) FROM limitless_deck_cards WHERE deck_id = %s AND mode = %s), 0),
+            COALESCE((SELECT MAX(generation) FROM limitless_deck_snapshots WHERE deck_id = %s AND mode = %s), 0)
+        ) AS max_gen
+        """,
+        (deck_id, mode, deck_id, mode),
+    )
+    row = cursor.fetchone()
+    return int((row or {}).get("max_gen") or 0) + 1
+
+
+def publish_deck_mode(
+    cursor,
+    deck_id: str,
+    mode: str,
+    jp_parsed: dict,
+    en_parsed: dict,
+    *,
+    save_fn=None,
+    map_fn=None,
+) -> tuple[int, list[str]]:
+    """Atomically publish a validated (jp, en) pair for (deck_id, mode) under one shared generation."""
+    gen = _next_deck_mode_generation(cursor, deck_id, mode)
+    saver = save_fn or save_decklist
+    mapper = map_fn or create_mappings_for_deck
+    saver(cursor, deck_id, jp_parsed, generation=gen, stamp_fetched_at=False)
+    saver(cursor, deck_id, en_parsed, generation=gen, stamp_fetched_at=False)
+
+    if _has_limitless_009(getattr(cursor, 'connection', None)):
+        for lang, parsed in (("jp", jp_parsed), ("en", en_parsed)):
+            cards = parsed.get("cards") or []
+            total = sum(int(c.get("count") or 0) for c in cards)
+            cursor.execute(
+                """
+                INSERT INTO limitless_deck_snapshots (
+                    deck_id, mode, language, generation, raw_hash,
+                    card_count, line_count, status, gap_reason, fetched_at
+                ) VALUES (%s, %s, %s, %s, %s, %s, %s, 'published', '', CURRENT_TIMESTAMP)
+                ON CONFLICT (deck_id, mode, language) DO UPDATE SET
+                    generation = EXCLUDED.generation,
+                    raw_hash = EXCLUDED.raw_hash,
+                    card_count = EXCLUDED.card_count,
+                    line_count = EXCLUDED.line_count,
+                    status = 'published',
+                    gap_reason = '',
+                    fetched_at = CURRENT_TIMESTAMP
+                """,
+                (deck_id, mode, lang, gen, parsed.get("raw_hash") or "", total, len(cards)),
+            )
+        cursor.execute(
+            "DELETE FROM limitless_deck_staging WHERE deck_id = %s AND mode = %s",
+            (deck_id, mode),
+        )
+
+    warnings = []
+    try:
+        with _db.savepoint(cursor.connection):
+            mapper(cursor, deck_id, mode, generation=gen)
+    except Exception as exc:
+        warnings.append(str(exc))
+    return gen, warnings
+
+
+def stage_decklist_gap(
+    cursor,
+    deck_id: str,
+    mode: str,
+    jp_parsed: dict | None,
+    en_parsed: dict | None,
+    gap_reason: str,
+) -> None:
+    """Stage partial language output and record gap WITHOUT touching existing published deck cards."""
+    if not _has_limitless_009(getattr(cursor, 'connection', None)):
+        return
+    next_gen = _next_deck_mode_generation(cursor, deck_id, mode)
+    for lang, parsed in (("jp", jp_parsed), ("en", en_parsed)):
+        if parsed and parsed.get("cards"):
+            cursor.execute(
+                """
+                INSERT INTO limitless_deck_staging (
+                    deck_id, mode, language, generation, raw_hash, title, raw_text, cards_json, staged_at
+                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s::jsonb, CURRENT_TIMESTAMP)
+                ON CONFLICT (deck_id, mode, language) DO UPDATE SET
+                    generation = EXCLUDED.generation,
+                    raw_hash = EXCLUDED.raw_hash,
+                    title = EXCLUDED.title,
+                    raw_text = EXCLUDED.raw_text,
+                    cards_json = EXCLUDED.cards_json,
+                    staged_at = CURRENT_TIMESTAMP
+                """,
+                (
+                    deck_id,
+                    mode,
+                    lang,
+                    next_gen,
+                    parsed.get("raw_hash") or "",
+                    parsed.get("title") or "",
+                    parsed.get("raw_text") or "",
+                    json.dumps(parsed.get("cards") or [], ensure_ascii=False),
+                ),
+            )
         cursor.execute(
             """
-            INSERT INTO limitless_deck_cards (
-                deck_id, language, mode, section, line_order, count, card_name,
-                set_code, set_number, local_jp_card_id, local_tw_card_id,
-                limitless_card_url, limitless_image_url
-            ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
-            ON CONFLICT (deck_id, language, mode, line_order) DO UPDATE SET
-                section = EXCLUDED.section,
-                count = EXCLUDED.count,
-                card_name = EXCLUDED.card_name,
-                set_code = EXCLUDED.set_code,
-                set_number = EXCLUDED.set_number,
-                local_jp_card_id = EXCLUDED.local_jp_card_id,
-                local_tw_card_id = EXCLUDED.local_tw_card_id,
-                limitless_card_url = EXCLUDED.limitless_card_url,
-                limitless_image_url = EXCLUDED.limitless_image_url
+            INSERT INTO limitless_deck_snapshots (
+                deck_id, mode, language, generation, raw_hash,
+                card_count, line_count, status, gap_reason, fetched_at
+            ) VALUES (%s, %s, %s, 0, '', 0, 0, 'partial', %s, CURRENT_TIMESTAMP)
+            ON CONFLICT (deck_id, mode, language) DO UPDATE SET
+                status = 'partial',
+                gap_reason = EXCLUDED.gap_reason
             """,
-            (
-                deck_id,
-                language,
-                mode,
-                card.get("section", "unknown"),
-                card.get("line_order"),
-                card.get("count"),
-                card.get("card_name"),
-                card.get("set_code"),
-                card.get("set_number"),
-                local_jp_card_id,
-                local_tw_card_id,
-                card.get("limitless_card_url"),
-                card.get("limitless_image_url"),
-            ),
+            (deck_id, mode, lang, str(gap_reason or "incomplete")[:250]),
         )
 
 
-def create_mappings_for_deck(cursor, deck_id: str, mode: str) -> int:
+def _verify_jp_en_pair_identity(cursor, row: dict) -> tuple[bool, bool]:
+    """Return (verified_match, contradicted). Guards equal-count swapped-order pairs."""
+    jp_set = row.get("jp_set_code")
+    jp_num = row.get("jp_set_number")
+    en_set = row.get("en_set_code")
+    en_num = row.get("en_set_number")
+    jp_name = str(row.get("jp_name") or "").strip()
+    en_name = str(row.get("en_name") or "").strip()
+
+    def hub_check(hub):
+        jp_key = hub.resolve_to_logical(set_code=jp_set, set_number=jp_num)
+        en_pivot = make_jp_pivot_key(en_set, en_num)
+        en_key = hub.resolve_to_logical(source='limitless_en', external_key=en_pivot) if en_pivot else None
+        if not en_key and en_name:
+            en_key = hub.resolve_to_logical(en_name=en_name)
+        return jp_key, en_key
+
+    jp_key, en_key = try_hub(getattr(cursor, 'connection', None), hub_check) or (None, None)
+    if jp_key and en_key:
+        if jp_key == en_key:
+            return True, False
+        return False, True
+
+    jp_energy = ENERGY_NAME_MAP.get(jp_name)
+    en_energy = ENERGY_NAME_MAP.get(en_name)
+    if jp_energy and en_energy:
+        return (jp_energy == en_energy), (jp_energy != en_energy)
+
+    jp_tw = JP_TW_NAME_MAP.get(jp_name)
+    en_tw = JP_TW_NAME_MAP.get(en_name)
+    if jp_tw and en_tw:
+        return (jp_tw == en_tw), (jp_tw != en_tw)
+
+    if jp_set and jp_num and en_set and en_num:
+        cursor.execute(
+            """
+            SELECT en_set_code, en_set_number, confidence
+            FROM limitless_card_mapping
+            WHERE jp_set_code = %s AND jp_set_number = %s AND confidence >= 0.95
+            """,
+            (jp_set, jp_num),
+        )
+        known = cursor.fetchall()
+        if known:
+            if any(k.get("en_set_code") == en_set and k.get("en_set_number") == en_num for k in known):
+                return True, False
+            return False, True
+
+    return False, False
+
+
+def create_mappings_for_deck(cursor, deck_id: str, mode: str, *, generation: int | None = None) -> int:
+    has_009 = _has_limitless_009(getattr(cursor, 'connection', None))
+    gen_join = "AND en.generation = jp.generation" if has_009 else ""
+    gen_filter = "AND jp.generation = %s" if (has_009 and generation is not None) else ""
+    params: list = [deck_id, mode]
+    if has_009 and generation is not None:
+        params.append(int(generation))
     cursor.execute(
-        """
+        f"""
         SELECT
-            jp.section, jp.local_tw_card_id,
+            jp.section, jp.count, jp.line_order, jp.local_tw_card_id,
             jp.set_code AS jp_set_code, jp.set_number AS jp_set_number, jp.card_name AS jp_name,
             en.set_code AS en_set_code, en.set_number AS en_set_number, en.card_name AS en_name
         FROM limitless_deck_cards jp
         JOIN limitless_deck_cards en
           ON en.deck_id = jp.deck_id
          AND en.mode = jp.mode
+         {gen_join}
          AND en.line_order = jp.line_order
          AND en.section = jp.section
          AND en.count = jp.count
@@ -976,17 +1387,37 @@ def create_mappings_for_deck(cursor, deck_id: str, mode: str) -> int:
           AND jp.language = 'jp'
           AND en.language = 'en'
           AND jp.mode = %s
+          {gen_filter}
           AND jp.count > 0
           AND COALESCE(jp.set_code, '') <> ''
           AND COALESCE(jp.set_number, '') <> ''
           AND COALESCE(en.set_code, '') <> ''
           AND COALESCE(en.set_number, '') <> ''
-        ORDER BY jp.set_code, jp.set_number, en.set_code, en.set_number
+        ORDER BY jp.section, jp.line_order
         """,
-        (deck_id, mode),
+        tuple(params),
     )
-    rows = cursor.fetchall()
+    rows = [dict(r) for r in cursor.fetchall()]
+
+    bucket_sizes: dict[tuple[str, int], int] = {}
     for row in rows:
+        bucket = (str(row.get("section") or ""), int(row.get("count") or 0))
+        bucket_sizes[bucket] = bucket_sizes.get(bucket, 0) + 1
+
+    accepted_rows = []
+    for row in rows:
+        bucket = (str(row.get("section") or ""), int(row.get("count") or 0))
+        ambiguous = bucket_sizes[bucket] > 1
+        verified, contradicted = _verify_jp_en_pair_identity(cursor, row)
+        if contradicted:
+            continue
+        if ambiguous and not verified:
+            continue
+        confidence = 1.0 if mode == "normal" else 0.9
+        row["confidence"] = confidence
+        accepted_rows.append(row)
+
+    for row in accepted_rows:
         cursor.execute(
             """
             INSERT INTO limitless_card_mapping (
@@ -996,8 +1427,12 @@ def create_mappings_for_deck(cursor, deck_id: str, mode: str) -> int:
             ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
             ON CONFLICT (jp_set_code, jp_set_number, en_set_code, en_set_number, mode)
             DO UPDATE SET
-                jp_name = COALESCE(EXCLUDED.jp_name, limitless_card_mapping.jp_name),
-                en_name = COALESCE(EXCLUDED.en_name, limitless_card_mapping.en_name),
+                jp_name = COALESCE(NULLIF(EXCLUDED.jp_name, ''), limitless_card_mapping.jp_name),
+                en_name = COALESCE(NULLIF(EXCLUDED.en_name, ''), limitless_card_mapping.en_name),
+                confidence = CASE
+                    WHEN EXCLUDED.confidence > limitless_card_mapping.confidence THEN EXCLUDED.confidence
+                    ELSE limitless_card_mapping.confidence
+                END,
                 source_deck_id = COALESCE(limitless_card_mapping.source_deck_id, EXCLUDED.source_deck_id)
             """,
             (
@@ -1008,24 +1443,51 @@ def create_mappings_for_deck(cursor, deck_id: str, mode: str) -> int:
                 row["en_set_number"],
                 row["en_name"],
                 mode,
-                1.0,
+                row["confidence"],
                 deck_id,
             ),
         )
-    # Share the backfill's linking rules, but never scan or relink other decks.
-    # A bad pair must not roll back either the legacy mapping or another slot.
+
     def harvest(hub, row):
         if row.get('local_tw_card_id'):
             local_identity(hub, row['local_tw_card_id'])
         link_limitless_pair(hub, row)
 
-    for row in rows:
+    for row in accepted_rows:
         try_hub(getattr(cursor, 'connection', None), harvest, row)
-    return len(rows)
+    return len(accepted_rows)
 
 
 def deck_needs_fetch(cursor, deck_id: str, stale_hours: int = 24, *, include_bling=False) -> bool:
-    # A fresh timestamp alone does not prove that the requested details exist.
+    if int(stale_hours or 0) <= 0:
+        return True
+    if _has_limitless_009(getattr(cursor, 'connection', None)):
+        modes = ('normal', 'bling') if include_bling else ('normal',)
+        cursor.execute(
+            """
+            SELECT mode, language, generation, status, gap_reason,
+                   (fetched_at > CURRENT_TIMESTAMP - %s * interval '1 hour') AS fresh
+            FROM limitless_deck_snapshots
+            WHERE deck_id = %s AND mode = ANY(%s::text[])
+            """,
+            (int(stale_hours), deck_id, list(modes)),
+        )
+        snaps = {(r["mode"], r["language"]): r for r in cursor.fetchall()}
+        for mode in modes:
+            jp = snaps.get((mode, "jp"))
+            en = snaps.get((mode, "en"))
+            if not jp or not en:
+                return True
+            if jp["status"] != "published" or en["status"] != "published":
+                return True
+            if jp["gap_reason"] or en["gap_reason"]:
+                return True
+            if int(jp["generation"] or 0) <= 0 or jp["generation"] != en["generation"]:
+                return True
+            if not jp["fresh"] or not en["fresh"]:
+                return True
+        return False
+
     cursor.execute(
         """
         SELECT 1 FROM limitless_decks d
@@ -1115,6 +1577,7 @@ def list_tournaments(q: str = "", page: int = 1, region: str = "", fmt: str = ""
                            MIN(e.placement) AS best_entry_placement
                     FROM limitless_tournament_deck_entries e
                     JOIN ids ON ids.tournament_id = e.tournament_id
+                    WHERE COALESCE(e.is_active, TRUE) = TRUE
                     GROUP BY e.tournament_id
                 ),
                 deck_stats AS (
@@ -1182,11 +1645,15 @@ def list_tournament_decks(tournament_id: str, q: str = "") -> dict:
         tournament = cursor.fetchone()
         if not tournament:
             return {"success": False, "error": "Tournament not found"}
-        cursor.execute("SELECT COUNT(*) AS cnt FROM limitless_tournament_deck_entries WHERE tournament_id = %s", (tournament_id,))
+        active_filter = " AND COALESCE(e.is_active, TRUE) = TRUE" if _has_entry_active_col(conn) else ""
+        cursor.execute(
+            f"SELECT COUNT(*) AS cnt FROM limitless_tournament_deck_entries e WHERE e.tournament_id = %s{active_filter}",
+            (tournament_id,),
+        )
         has_entries = cursor.fetchone()["cnt"] > 0
         if has_entries:
             cursor.execute(
-                """
+                f"""
                 SELECT * FROM (
                     SELECT DISTINCT ON (e.entry_id)
                            e.entry_id, e.deck_id, e.tournament_id, e.player_name, e.placement,
@@ -1194,7 +1661,7 @@ def list_tournament_decks(tournament_id: str, q: str = "") -> dict:
                            e.entry_order, d.fetched_at
                     FROM limitless_tournament_deck_entries e
                     LEFT JOIN limitless_decks d ON d.deck_id = e.deck_id
-                    WHERE e.tournament_id = %s
+                    WHERE e.tournament_id = %s{active_filter}
                     ORDER BY e.entry_id, e.last_seen_at DESC
                 ) sub
                 ORDER BY sub.placement NULLS LAST, sub.entry_order NULLS LAST, sub.player_name ASC NULLS LAST
@@ -1639,6 +2106,12 @@ def import_deck(deck_id: str, language: str = "tw", mode: str = "normal", *, use
                 (deck_id, mode),
             )
             joined_rows = [dict(row) for row in cursor.fetchall()]
+            if not joined_rows:
+                return {
+                    "success": False,
+                    "error": f"此牌組在 {mode} 模式尚無日文牌表，無法匯入",
+                    "code": "empty_source",
+                }
             missing_rows = [row for row in joined_rows if not row.get('tw_card_id')]
             if use_tcgdex and missing_rows:
                 conn.close()
@@ -1850,11 +2323,11 @@ def get_deck_cards(deck_id: str, language: str = "tw", mode: str = "normal", inc
                         card.pop(key, None)
                     tw_card = _tw_detail_card(cursor, card, use_tcgdex=use_tcgdex)
                 else:
-                    # The slim view bypasses the detail resolver. Keep it read-only and offline.
+                    # Unified read-only TW projection shared by slim/debug/full (zero DB writes).
                     if rejected(cursor, card):
                         card['tw_card_id'] = card['local_tw_card_id'] = None
                     elif not card.get('tw_card_id'):
-                        local = _hub_tw_row(cursor, card)
+                        local = resolve_local_tw_card_row(cursor, card, use_tcgdex=False)
                         if local:
                             card.update({'tw_' + key: local.get(key) for key in (
                                 'card_id', 'name', 'card_type', 'sub_type', 'hp', 'element_type',

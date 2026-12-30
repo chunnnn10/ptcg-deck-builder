@@ -399,8 +399,7 @@ def _load_briefs() -> tuple[list[dict[str, Any]], str | None]:
         cursor = conn.cursor()
         cursor.execute(
             """
-            SELECT combo_key, label, label_zh, last_seen_month, last_rank,
-                   last_share, last_n, sample_deck_ids, profile, analysis
+            SELECT *
             FROM format_archetype_briefs
             ORDER BY last_seen_month DESC NULLS LAST, last_rank NULLS LAST
             """
@@ -462,6 +461,11 @@ def _profile_facts(brief: dict[str, Any]) -> dict[str, Any]:
         "label": brief.get("label"),
         "label_zh": brief.get("label_zh"),
         "last_seen_month": brief.get("last_seen_month"),
+        "revision": brief.get("revision"),
+        "analysis_source": brief.get("analysis_source"),
+        "verified": bool(brief.get("verified")),
+        "profile_version": brief.get("profile_version") or "",
+        "sample_version": brief.get("sample_version") or "",
         "sample_deck_count": len(sample_ids or []) if isinstance(sample_ids, list) else 0,
         "families": profile.get("families") or [],
         "hp_table": profile.get("hp_table") or [],

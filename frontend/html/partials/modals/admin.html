@@ -19,10 +19,13 @@
                 </div>
                 <div v-else class="text-sm text-gray-400">未發現需要立即處理嘅牌庫缺漏，或尚未檢查。</div>
                 <div v-if="dataHealthState.report && dataHealthState.report.counts" class="grid grid-cols-2 gap-2 text-xs text-gray-400">
-                    <div>日文牌組本地：[[ dataHealthState.report.counts.jp_deck_local || dataHealthState.report.counts.jp_deck_total || 0 ]]　來源約 [[ dataHealthState.report.counts.jp_source_est || 0 ]]（[[ dataHealthState.report.counts.jp_source_pages || 0 ]] 頁）</div>
-                    <div>Limitless 牌組：[[ dataHealthState.report.counts.limitless_deck_total || 0 ]]　比賽 [[ dataHealthState.report.counts.limitless_tournament_total || 0 ]]</div>
-                    <div>空牌表：日文 [[ dataHealthState.report.counts.empty_imported_decks || 0 ]]　Limitless [[ dataHealthState.report.counts.limitless_empty_decks || 0 ]]</div>
-                    <div>待批准對卡：[[ dataHealthState.report.counts.pending_bindings || 0 ]]</div>
+                    <div>日文牌組本地：[[ dataHealthState.report.counts.jp_deck_local ?? '未知' ]]　來源約 [[ dataHealthState.report.counts.jp_source_est ?? '未知' ]]（[[ dataHealthState.report.counts.jp_source_pages ?? '未知' ]] 頁）</div>
+                    <div>Limitless 牌組：[[ dataHealthState.report.counts.limitless_deck_total ?? '未知' ]]　比賽 [[ dataHealthState.report.counts.limitless_tournament_total ?? '未知' ]]</div>
+                    <div>空牌表：日文 [[ dataHealthState.report.counts.empty_imported_decks ?? '未知' ]]　Limitless [[ dataHealthState.report.counts.limitless_empty_decks ?? '未知' ]]</div>
+                    <div>待批准對卡：[[ dataHealthState.report.counts.pending_bindings ?? '未知' ]]</div>
+                </div>
+                <div v-if="dataHealthState.report && dataHealthState.report.unknown_probes && dataHealthState.report.unknown_probes.length" class="bg-red-950/40 border border-red-800 rounded-lg p-3 text-xs text-red-200">
+                    部分探針失敗（狀態未知，不會誤判為健康）：[[ dataHealthState.report.unknown_probes.join(', ') ]]
                 </div>
                 <div class="flex flex-wrap gap-2">
                     <button @click="scanDataHealth" class="bg-gray-700 hover:bg-gray-600 text-white px-4 py-2 rounded-lg text-sm">立即檢查</button>
@@ -87,7 +90,7 @@
         <div class="modal-panel bg-gray-900 rounded-2xl w-full max-w-2xl border border-gray-700 shadow-2xl overflow-hidden flex flex-col max-h-[90vh]">
             <div class="p-4 border-b border-gray-700 bg-gray-800 flex justify-between items-center">
                 <h2 class="text-xl font-bold text-white"><span class="ms mr-2 text-pink-400" aria-hidden="true">cloud_download</span>數據庫大更新</h2>
-                <button v-if="!updateState.running" @click="showUpdateModal = false" class="text-gray-400 hover:text-white"><span class="ms ms-lg" aria-hidden="true">close</span></button>
+                <button @click="showUpdateModal = false" class="text-gray-400 hover:text-white" title="關閉視窗（背景任務將繼續執行）"><span class="ms ms-lg" aria-hidden="true">close</span></button>
             </div>
 
             <div class="p-6 flex-1 flex flex-col min-h-0 overflow-hidden space-y-6">
@@ -151,13 +154,17 @@
                                 </label>
                             </div>
 
-                            <!-- [新增] 圖片更新控制 -->
-                            <div class="mt-2">
+                            <!-- [新增] 圖片更新與日文補充控制 -->
+                            <div class="mt-2 space-y-1">
                                 <label class="flex items-center text-white cursor-pointer select-none hover:bg-gray-700/50 p-1 rounded -ml-1 transition">
                                     <input type="checkbox" v-model="skipImages" class="w-4 h-4 mr-2 rounded bg-gray-700 border-gray-500 text-blue-500">
                                     <span :class="skipImages ? 'text-blue-400 font-bold' : 'text-gray-400'">不下載圖片（預設）</span>
                                 </label>
                                 <p class="text-xs text-gray-500 mt-1 ml-7">預設只對官方張數同本地缺卡；有落差先拉詳情。取消勾選先會下載缺卡圖片。</p>
+                                <label class="flex items-center text-white cursor-pointer select-none hover:bg-gray-700/50 p-1 rounded -ml-1 transition">
+                                    <input type="checkbox" v-model="updateJapanese" class="w-4 h-4 mr-2 rounded bg-gray-700 border-gray-500 text-pink-500">
+                                    <span :class="updateJapanese ? 'text-pink-400 font-bold' : 'text-gray-400'">同步補充日文名稱（ptcgsp）</span>
+                                </label>
                             </div>
                         </div>
                     </div>
@@ -191,25 +198,29 @@
                         </div>
                         <div class="bg-gray-800 p-4 rounded-lg border border-gray-700 text-center">
                             <div class="text-gray-400 text-xs mb-1">官網最新</div>
-                            <div class="text-2xl font-bold text-pink-400">[[ versionInfo.officialCount ]] 張</div>
-                            <div class="text-xs text-gray-500 mt-1">約 [[ versionInfo.officialPages ]] 頁</div>
+                            <div class="text-2xl font-bold text-pink-400">[[ versionInfo.status === 'ok' ? (versionInfo.officialCount + ' 張') : '狀態未知' ]]</div>
+                            <div class="text-xs text-gray-500 mt-1">[[ versionInfo.status === 'ok' ? ('約 ' + versionInfo.officialPages + ' 頁') : (versionInfo.error || '無法連線確認') ]]</div>
                         </div>
                     </div>
                     
                     <div class="bg-gray-800 p-4 rounded-lg border border-gray-700">
-                        <label class="block text-gray-400 text-xs font-bold mb-2">自定義搜尋網址 (選填)</label>
+                        <label class="block text-gray-400 text-xs font-bold mb-2">自定義搜尋網址 (選填，與擴充包清單互斥)</label>
                         <div class="flex">
                             <input v-model="customUrl" type="text" class="flex-1 bg-gray-900 text-white border border-gray-600 rounded-l px-3 py-2 text-sm focus:outline-none focus:border-blue-500" placeholder="貼上官網搜尋結果的網址以只更新特定卡片...">
                             <button @click="customUrl = ''" class="px-3 bg-gray-700 border border-gray-600 border-l-0 rounded-r hover:bg-gray-600 text-gray-300"><span class="ms" aria-hidden="true">close</span></button>
                         </div>
-                        <p class="text-xs text-gray-500 mt-1">留空將執行全站差異更新。若輸入網址，系統將自動掃描該搜尋結果的所有頁面。</p>
+                        <p class="text-xs text-gray-500 mt-1">若輸入自定義網址，系統僅依該網址掃描（忽略已選擴充包清單）。</p>
                     </div>
                     
-                    <div v-if="versionInfo.diff > 0 && !customUrl" class="bg-green-900/30 border border-green-800 p-3 rounded text-center">
+                    <div v-if="versionInfo.status === 'unknown' && !customUrl" class="bg-red-900/30 border border-red-800 p-3 rounded text-center">
+                        <p class="text-red-400 font-bold"><span class="ms mr-2" aria-hidden="true">warning</span>無法確認官網版本（狀態未知）</p>
+                        <p class="text-sm text-gray-300">[[ versionInfo.error || '官網暫時無法連線或頁面解析失敗，請勿誤判為最新。' ]]</p>
+                    </div>
+                    <div v-else-if="versionInfo.diff > 0 && !customUrl" class="bg-green-900/30 border border-green-800 p-3 rounded text-center">
                         <p class="text-green-400 font-bold"><span class="ms mr-2" aria-hidden="true">notifications</span>發現新卡片！</p>
                         <p class="text-sm text-gray-300">官網比本地多出 <span class="text-white font-bold">[[ versionInfo.diff ]]</span> 張卡片。</p>
                     </div>
-                    <div v-else-if="!customUrl" class="bg-blue-900/30 border border-blue-800 p-3 rounded text-center">
+                    <div v-else-if="versionInfo.status === 'ok' && !customUrl" class="bg-blue-900/30 border border-blue-800 p-3 rounded text-center">
                         <p class="text-blue-400 font-bold"><span class="ms mr-2" aria-hidden="true">check_circle</span>目前已是最新版本</p>
                         <p class="text-sm text-gray-300">但您仍可執行掃描來修復缺失的圖片。</p>
                     </div>
@@ -1002,11 +1013,16 @@
                             </div>
                             <div>
                                 <h3 class="text-lg font-bold text-white">清除全部牌組資料</h3>
-                                <p class="text-xs text-gray-400">刪除 imported_decks、deck_cards、id_mapping 三張表的所有資料，重新開始</p>
+                                <p class="text-xs text-gray-400">預設清除 imported_decks、deck_cards、deck_search_index（保留 id_mapping，不影響 PTCG Live 轉換）</p>
                             </div>
                         </div>
+                        <label class="mt-3 flex items-center gap-2 text-xs text-red-300 cursor-pointer select-none">
+                            <input type="checkbox" v-model="clearIdMapping" class="accent-red-500">
+                            <span>同時清除 id_mapping（危險：將清除所有日/中 variant 對照表）</span>
+                        </label>
                         <button @click="clearAllDecks"
-                                class="mt-4 bg-red-600 hover:bg-red-500 text-white px-6 py-3 rounded-full font-bold text-sm flex items-center">
+                                :disabled="pendingActions.clearDecks"
+                                class="mt-4 bg-red-600 hover:bg-red-500 disabled:opacity-60 text-white px-6 py-3 rounded-full font-bold text-sm flex items-center">
                             <span class="ms mr-2" aria-hidden="true">delete</span> 清除全部資料
                         </button>
                     </div>
@@ -1032,7 +1048,8 @@
                                 <label class="flex items-center gap-2 text-sm text-gray-300"><input type="checkbox" v-model="limitlessRegionJp" class="accent-yellow-500"> City Leagues</label>
                                 <label class="flex items-center gap-2 text-sm text-gray-300"><input type="checkbox" v-model="limitlessIncludeBling" class="accent-yellow-500"> Include MaxRarity</label>
                             </div>
-                            <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
+                            <div class="grid grid-cols-1 md:grid-cols-3 gap-4">
+                                <div><label class="block text-xs text-gray-500 mb-1">Stale hours (0 = force)</label><input v-model.number="limitlessStaleHours" type="number" min="0" class="w-full bg-gray-700 text-white border border-gray-600 rounded px-3 py-2" placeholder="24"></div>
                                 <div><label class="block text-xs text-gray-500 mb-1">Max tournaments</label><input v-model.number="limitlessMaxTournaments" type="number" min="1" class="w-full bg-gray-700 text-white border border-gray-600 rounded px-3 py-2" placeholder="All tournaments"></div>
                                 <div><label class="block text-xs text-gray-500 mb-1">Max decks per tournament</label><input v-model.number="limitlessMaxDecks" type="number" min="1" class="w-full bg-gray-700 text-white border border-gray-600 rounded px-3 py-2" placeholder="All decks"></div>
                             </div>
@@ -1064,8 +1081,10 @@
                         </div>
                         <div v-if="!limitlessRematchState.running" class="flex flex-wrap items-center gap-4">
                             <div><label class="block text-xs text-gray-500 mb-1">Limit（0 = 全部）</label><input v-model.number="limitlessRematchLimit" type="number" min="0" class="w-32 bg-gray-700 text-white border border-gray-600 rounded px-3 py-2" placeholder="全部"></div>
+                            <label class="flex items-center gap-1.5 text-sm text-gray-300 mt-4"><input type="checkbox" value="jp" v-model="limitlessRematchLanguages" @change="loadRematchStats" class="accent-emerald-500"> JP</label>
+                            <label class="flex items-center gap-1.5 text-sm text-gray-300 mt-4"><input type="checkbox" value="en" v-model="limitlessRematchLanguages" @change="loadRematchStats" class="accent-emerald-500"> EN</label>
                             <label class="flex items-center gap-2 text-sm text-gray-300 mt-4"><input type="checkbox" v-model="limitlessRematchTcgdex" class="accent-emerald-500"> 用 tcgdex 對 SQL 匹配不到的殘餘卡（較慢）</label>
-                            <button @click="startLimitlessRematch" class="bg-emerald-600 hover:bg-emerald-500 text-white px-6 py-3 rounded-full font-bold text-sm flex items-center mt-1"><span class="ms mr-2" aria-hidden="true">sync_alt</span>開始重新對卡</button>
+                            <button @click="startLimitlessRematch" :disabled="pendingActions.rematch" class="bg-emerald-600 hover:bg-emerald-500 disabled:opacity-60 text-white px-6 py-3 rounded-full font-bold text-sm flex items-center mt-1"><span class="ms mr-2" aria-hidden="true">sync_alt</span>開始重新對卡</button>
                         </div>
                         <div v-else class="space-y-3">
                             <div class="flex justify-between text-sm"><span class="font-bold text-gray-300"><span class="ms text-emerald-400 mr-2 animate-spin" aria-hidden="true">progress_activity</span>[[ limitlessRematchState.message ]]</span><span class="text-emerald-400 font-mono">[[ limitlessRematchState.progress ]]%</span></div>
@@ -1110,8 +1129,12 @@
                     <div class="bg-gray-800 rounded-xl border border-gray-700 p-6">
                         <h3 class="text-lg font-bold text-white mb-4">Manual update</h3>
                         <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
-                            <div class="space-y-2"><label class="block text-xs text-gray-500">Tournament ID</label><div class="flex gap-2"><input v-model="limitlessManualTournament" class="flex-1 bg-gray-700 text-white border border-gray-600 rounded px-3 py-2" placeholder="567 or jp-4827"><button @click="updateLimitlessTournament" class="bg-yellow-600 hover:bg-yellow-500 text-white px-4 py-2 rounded font-bold text-sm">Update</button></div></div>
-                            <div class="space-y-2"><label class="block text-xs text-gray-500">Deck ID</label><div class="flex gap-2"><input v-model="limitlessManualDeck" class="flex-1 bg-gray-700 text-white border border-gray-600 rounded px-3 py-2" placeholder="27586 or jp-70083"><button @click="updateLimitlessDeck" class="bg-yellow-600 hover:bg-yellow-500 text-white px-4 py-2 rounded font-bold text-sm">Update</button></div></div>
+                            <div class="space-y-2"><label class="block text-xs text-gray-500">Tournament ID</label><div class="flex gap-2"><input v-model="limitlessManualTournament" class="flex-1 bg-gray-700 text-white border border-gray-600 rounded px-3 py-2" placeholder="567 or jp-4827"><button @click="updateLimitlessTournament" :disabled="limitlessManualState.running || pendingActions.llTournament" class="bg-yellow-600 hover:bg-yellow-500 disabled:opacity-60 text-white px-4 py-2 rounded font-bold text-sm">Update</button></div></div>
+                            <div class="space-y-2"><label class="block text-xs text-gray-500">Deck ID</label><div class="flex gap-2"><input v-model="limitlessManualDeck" class="flex-1 bg-gray-700 text-white border border-gray-600 rounded px-3 py-2" placeholder="27586 or jp-70083"><button @click="updateLimitlessDeck" :disabled="limitlessManualState.running || pendingActions.llDeck" class="bg-yellow-600 hover:bg-yellow-500 disabled:opacity-60 text-white px-4 py-2 rounded font-bold text-sm">Update</button></div></div>
+                        </div>
+                        <div v-if="limitlessManualState.running || limitlessManualState.message" class="mt-3 text-xs text-gray-300">
+                            <span v-if="limitlessManualState.running" class="text-yellow-400">執行中（[[ limitlessManualState.run_id ]]）：</span>
+                            <span>[[ limitlessManualState.message ]]</span>
                         </div>
                     </div>
                     <div v-if="limitlessUpdateState.logs && limitlessUpdateState.logs.length" class="bg-gray-900 border border-gray-700 rounded-xl p-4 max-h-48 overflow-y-auto custom-scroll text-xs font-mono">
@@ -1373,7 +1396,7 @@
         <div class="modal-panel bg-gray-900 rounded-2xl w-full max-w-3xl border border-gray-700 shadow-2xl overflow-hidden flex flex-col max-h-[90vh]">
             <div class="p-4 border-b border-gray-700 bg-gray-800 flex justify-between items-center">
                 <h2 class="text-xl font-bold text-white"><span class="ms mr-2 text-red-400" aria-hidden="true">cloud_download</span>日本卡牌數據更新 (Limitless)</h2>
-                <button v-if="!jpUpdateState.running" @click="showJPUpdateModal = false" class="text-gray-400 hover:text-white"><span class="ms ms-lg" aria-hidden="true">close</span></button>
+                <button @click="showJPUpdateModal = false" class="text-gray-400 hover:text-white" title="關閉視窗（背景任務將繼續執行）"><span class="ms ms-lg" aria-hidden="true">close</span></button>
             </div>
 
             <div class="p-6 flex-1 overflow-y-auto space-y-5">

@@ -96,20 +96,44 @@ def backfill_limitless_mappings(conn: _db.Connection, hub: CardIdentityHub) -> i
 
 
 def backfill_limitless_deck_pairs(conn: _db.Connection, hub: CardIdentityHub) -> int:
-    """Harvest only aligned slots, including bling mode. Ignore repeats across decks."""
+    """Harvest only same-generation aligned slots. Never cross-join generations or trust ambiguous equal-count order."""
     cols = _db.columns(conn, 'limitless_deck_cards')
     if not cols:
         return 0
     local = 'jp.local_tw_card_id' if 'local_tw_card_id' in cols else 'NULL'
-    pairs = _db.rows(conn, f'''SELECT DISTINCT jp.set_code AS jp_set_code, jp.set_number AS jp_set_number,
+    has_gen = 'generation' in cols
+    gen_join = 'AND en.generation = jp.generation' if has_gen else ''
+    gen_col = 'jp.generation' if has_gen else '1'
+    raw_pairs = list(_db.rows(conn, f'''SELECT jp.deck_id, jp.mode, {gen_col} AS generation,
+                            jp.section, jp.count, jp.line_order,
+                            jp.set_code AS jp_set_code, jp.set_number AS jp_set_number,
                             jp.card_name AS jp_name, en.set_code AS en_set_code, en.set_number AS en_set_number,
-                            en.card_name AS en_name, jp.section, {local} AS local_tw_card_id
+                            en.card_name AS en_name, {local} AS local_tw_card_id
         FROM limitless_deck_cards jp JOIN limitless_deck_cards en
-          ON en.deck_id=jp.deck_id AND en.mode=jp.mode AND en.section=jp.section
-         AND en.line_order=jp.line_order AND en.count=jp.count
+          ON en.deck_id=jp.deck_id AND en.mode=jp.mode {gen_join}
+         AND en.section=jp.section AND en.line_order=jp.line_order AND en.count=jp.count
         WHERE jp.language='jp' AND en.language='en' AND jp.count>0
-        ORDER BY jp_set_code, jp_set_number, en_set_code, en_set_number''')
-    return sum(link_limitless_pair(hub, pair) for pair in pairs)
+        ORDER BY jp.deck_id, jp.mode, {gen_col}, jp.section, jp.line_order'''))
+    bucket_counts = defaultdict(int)
+    for row in raw_pairs:
+        bucket_counts[(row['deck_id'], row['mode'], row['generation'], row['section'], row['count'])] += 1
+    seen = set()
+    linked = 0
+    for pair in raw_pairs:
+        key = (pair['jp_set_code'], pair['jp_set_number'], pair['en_set_code'], pair['en_set_number'])
+        if key in seen:
+            continue
+        ambiguous = bucket_counts[(pair['deck_id'], pair['mode'], pair['generation'], pair['section'], pair['count'])] > 1
+        jp_logical = hub.resolve_to_logical(set_code=pair['jp_set_code'], set_number=pair['jp_set_number'])
+        en_logical = hub.resolve_to_logical(source='limitless_en',
+                                            external_key=make_jp_pivot_key(pair['en_set_code'], pair['en_set_number']))
+        if jp_logical and en_logical and jp_logical != en_logical:
+            continue
+        if ambiguous and not (jp_logical and en_logical and jp_logical == en_logical):
+            continue
+        seen.add(key)
+        linked += int(link_limitless_pair(hub, pair))
+    return linked
 
 
 def backfill_id_mapping(conn: _db.Connection, hub: CardIdentityHub) -> int:
