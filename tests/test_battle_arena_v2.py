@@ -47,6 +47,16 @@ ZARD = 'pokemon::噴火龍ex::hp330::3798a47c7f91baaf'
 PIKA_TERA = 'pokemon::皮卡丘ex::hp200::703825386275a20a'
 
 
+def setUpModule():
+    # The PG tests import the real database and its service graph lazily. Do
+    # not let them (including attributes cached on the services package) leak
+    # into later offline suites that supply their own Flask/DB boundaries.
+    unittest.enterModuleContext(patch.dict(sys.modules))
+    for key in tuple(sys.modules):
+        if key == 'services' or key.startswith('services.'):
+            del sys.modules[key]
+
+
 def _find_pg_bin() -> Path | None:
     for candidate in (shutil.which('initdb'), '/usr/lib/postgresql/16/bin/initdb'):
         if candidate and Path(candidate).is_file():
@@ -246,6 +256,10 @@ class BattleEngineV2Tests(unittest.TestCase):
         service = api.BattleMatchService()
         res = service.demo_decks()
         self.assertEqual(len(res['decks']), 2)
+        with patch.dict(os.environ, PTCG_BATTLE_REMOTE_ART='0'):
+            offline = service.demo_decks()
+        self.assertEqual(offline['art_sources'], {'local': (ROOT / 'data/images').is_dir(), 'remote': False})
+        self.assertEqual(offline['decks'], res['decks'])
         for d in res['decks']:
             self.assertTrue(d['description'])
             self.assertTrue(d['cover_image_url'])

@@ -216,7 +216,11 @@ class BattleMatchService:
                 'cards': cards,
                 'card_count': sum(card['count'] for card in cards),
             })
-        return {'decks': decks, 'catalog': {'schema_version': VERSION,
+        # Contract-only previews have no local card scans. Let the browser skip
+        # known-missing sources without changing card IDs or replay data.
+        art = {'local': (ROOT / 'data/images').is_dir(),
+               'remote': os.environ.get('PTCG_BATTLE_REMOTE_ART', '1') != '0'}
+        return {'decks': decks, 'art_sources': art, 'catalog': {'schema_version': VERSION,
                 'logical_card_count': len(catalog.core), 'printing_count': len(catalog.printings)}}
 
     def _deck(self, spec: dict, catalog: core.CardCatalog) -> list[core.DeckEntry]:

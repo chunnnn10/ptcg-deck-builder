@@ -1,0 +1,614 @@
+<!-- Inline once. Render with <svg class="pa-art" aria-hidden="true"><use href="#pa-fire"/></svg>. -->
+<svg xmlns="http://www.w3.org/2000/svg" width="0" height="0" aria-hidden="true" focusable="false"
+     style="position:absolute;overflow:hidden;pointer-events:none">
+  <defs>
+    <!-- Shared light, spray and distant silhouettes. Local coordinates are in card units. -->
+    <radialGradient id="pa-light">
+      <stop stop-color="#fff"/><stop offset="1" stop-color="#fff" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="pa-gold">
+      <stop stop-color="#fffed4"/><stop offset=".4" stop-color="#ffcd46" stop-opacity=".8"/>
+      <stop offset="1" stop-color="#ff6c14" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="pa-depth" x2="0" y2="1">
+      <stop stop-color="#0a092c" stop-opacity="0"/><stop offset="1" stop-color="#080826" stop-opacity=".88"/>
+    </linearGradient>
+    <path id="pa-glint" d="M0-8Q.6-.8 6 0 .6.6 0 8-.6.6-6 0-.6-.8 0-8"/>
+    <g id="pa-stars" fill="#fff">
+      <path d="M2 17h1m6 15h.4m6-29h1m1 16h.3m10 15h1m2-26h.5M44 24h1m-6 18h.3M56 1h1m-1 12h.4m7 18h.5M73 19h1m7 19h.3M91 5h.6m3 20h.4m-7 7h.5"
+            fill="none" stroke="white" stroke-linecap="round" stroke-width=".9"/>
+      <use href="#pa-glint" transform="translate(22 24) scale(.4)"/>
+      <use href="#pa-glint" transform="translate(70 6) scale(.55)"/>
+    </g>
+    <path id="pa-birds" d="M0 3q4-1 7 1Q9 .8 14 0q-5 2-6.5 6.5Q5 4 0 3m15 6q3-.5 5 1 1-2 5-2.6-3.3 1.2-4.6 4-2-1.8-5.4-2.4M-8 13q2-.5 3.5.3Q-3 11 0 11q-3 1-4.2 3.8Q-6 13.3-8 13"/>
+    <g id="pa-drops">
+      <circle r="1.6"/><circle cx="-4" cy="5" r="1"/><circle cx="5" cy="-3" r=".8"/>
+      <circle cx="10" cy="2" r="1.2"/><circle cx="13" cy="-4" r=".6"/><circle cx="-10" cy="7" r=".65"/>
+    </g>
+  </defs>
+
+  <!-- Fire · a river of basalt splitting open below the caldera -->
+  <symbol id="pa-fire" viewBox="0 0 160 224" preserveAspectRatio="xMidYMid slice">
+    <linearGradient id="pa-cinder" x2="0" y2="1">
+      <stop stop-color="#260d42"/><stop offset=".29" stop-color="#db1743"/>
+      <stop offset=".53" stop-color="#ff9a20"/><stop offset=".67" stop-color="#ff4316"/><stop offset="1" stop-color="#580837"/>
+    </linearGradient>
+    <linearGradient id="pa-magma" x2=".12" y2="1">
+      <stop stop-color="#ffffae"/><stop offset=".42" stop-color="#ffba0e"/>
+      <stop offset=".7" stop-color="#ff5111"/><stop offset="1" stop-color="#ed1030"/>
+    </linearGradient>
+    <path fill="url(#pa-cinder)" d="M0 0h160v224H0z"/>
+    <circle fill="url(#pa-gold)" cx="76" cy="100" r="75"/>
+    <!-- Ash clouds and ballistic trails -->
+    <path fill="#6b093b" d="M0 0h160v43l-28 5 10-7Q95 62 82 82L53 61l11 1Q37 46 0 50z"/>
+    <path fill="#320f39" d="M0 0h160v26q-10-3-18 3-11-9-26 1-17-1-20 14-21-4-18 16-9-17-23-13 1-12-14-12Q31 16 17 27 9 19 0 25z"/>
+    <path fill="#ff4930" d="M0 60q35-5 64 21L38 71l4 4L0 68zm160-4q-27 1-62 27l32-13-7 6 37-10zM0 80l48 7-26 1 28 7L0 91zm160 0-46 14 29-3-14 6 31-5z"/>
+    <path fill="#ff5509" d="M55 100Q44 68 8 67q31-2 52 17L28 39l26 23-3-13 21 30Q52 32 81 11 67 39 83 46l2-14 6 21 21-17-22 39q27-29 53-22-28 3-49 37l36-13-36 26z"/>
+    <path fill="#ffbe11" d="m61 98-16-23 22 15-12-27 14 13Q62 51 83 22q-11 18-1 34l4-7-4 27 22-26-13 31q16-17 35-19-21 6-36 37z"/>
+    <path fill="#fffbd0" d="M68 99Q55 77 30 59 57 73 72 91l-1-17 4 6 4-23 3 25 10-13-6 20 18-19-15 28z"/>
+    <path fill="none" stroke="#ffba27" stroke-width="1.2" d="M63 80Q21 25-5 46m93 29q43-67 79-47M56 57Q45 34 31 28m61 34q18-39 27-42"/>
+    <path fill="#441331" d="m17 41 6-4 5 4-6 3zm86 17 5-9 4 4-2 4zM47 69l-6-9 5 2 3 6zm76-30 6-6 7 1-3 5zM90 31l-2-5 4 1zM31 81l-7-4 2-3z"/>
+    <path fill="#b31537" d="m0 95 18 15 9-3 22 22 65-3 16-19 5 2 25-20v74H0z"/>
+    <!-- The lip of the crater and branching lava channels -->
+    <path fill="#441031" d="m0 124 30 2 23-16 8-14 9-3 11 2 9-3 16 19 23 12 31-7v55H0z"/>
+    <path fill="#8e1031" d="m0 141 43-21-10 11 28-29-8 19 13-12-8 19-27 12 34-3-15 14zm91-43 13 20 25 11-15-2 35 19-46-13-7-13-6-4z"/>
+    <path fill="#ff3912" d="M25 137l21-13 13-14 7-15 24-2 9 14 9 7-13-6-5-8 8 20 18 13-29-13-6-18-5 18 13 9-17-4-6-9 5-14-8 11-6 2-4 8z"/>
+    <path fill="url(#pa-magma)" d="m42 128 16-15 8-17 8-4 15 2 6 11-9-8 7 20-12-16-3 17 25 13-4 5-20 8 70 17-24 17-68 46H0v-26l110-33-67-13 3-10 42-11-25-12 8-21-9 16z"/>
+    <path fill="#fff991" d="m71 94 10 1-7 21 5 6-8-3 3-18-6 4zm14 30 13 7-5 4-38 12 59 13-62-10-2-6 41-12zm20 41 21-1-85 32z"/>
+    <path fill="#230d2a" d="m0 112 10 8 9 17 32-7-13 7-20 6 19 2 6 11 40 7-55 16L0 202zm160-13-16 17-8 17-23 4-10 7 29 6 11 9-6 9-48 16-51 40h122z"/>
+    <path fill="#ff4825" d="m0 128 15 17 24 3-21 1 10 7-19-9zm23 34 20-4 20 5-19-2zm110-26 21-25-14 25-18 3zm-16 43 31-14-3-10 11 9-4 4z"/>
+    <path fill="#100a23" d="m0 158 19 5 17 9-36 18zm160-19-13 31-34 19-7 17-60 18h114z"/>
+    <path fill="#ffe85d" d="m11 93-5-8 5 4zm23 24-9-12 7 5zm87-4 8-12-2 7zm22-26 6-9-1 6zM17 160l-3-8 4 4zm100-9 2-6 2 3zm-43 42 7-10-2 7z"/>
+    <g fill="#ffed82">
+      <use href="#pa-drops" x="37" y="54"/><use href="#pa-drops" x="112" y="80"/>
+      <use href="#pa-drops" x="93" y="42"/><use href="#pa-drops" x="21" y="136"/>
+      <use href="#pa-glint" x="64" y="96"/><use href="#pa-glint" x="103" y="133"/>
+    </g>
+    <path fill="url(#pa-depth)" d="M0 161h160v63H0z"/>
+  </symbol>
+
+  <!-- Water · last sail through the sunlit barrel -->
+  <symbol id="pa-water" viewBox="0 0 160 224" preserveAspectRatio="xMidYMid slice">
+    <linearGradient id="pa-sunset" x2="0" y2="1">
+      <stop stop-color="#262582"/><stop offset=".27" stop-color="#fd7299"/>
+      <stop offset=".5" stop-color="#ffda72"/><stop offset=".64" stop-color="#ff7180"/><stop offset="1" stop-color="#3942a0"/>
+    </linearGradient>
+    <radialGradient id="pa-swell" cx=".57" cy=".49" r=".61">
+      <stop offset=".29" stop-color="#70fff7"/><stop offset=".46" stop-color="#00d5ef"/>
+      <stop offset=".67" stop-color="#0960cb"/><stop offset="1" stop-color="#141357"/>
+    </radialGradient>
+    <linearGradient id="pa-current" x2=".25" y2="1">
+      <stop stop-color="#40fdfb"/><stop offset=".36" stop-color="#0079d9"/>
+      <stop offset=".7" stop-color="#142ea7"/><stop offset="1" stop-color="#0c1038"/>
+    </linearGradient>
+    <path fill="url(#pa-sunset)" d="M0 0h160v224H0z"/>
+    <path fill="#ffe096" d="m160 57-40 13 28-4-21 9 33-9zM0 40l50-6-37-1 65-14L0 28z"/>
+    <circle fill="url(#pa-gold)" cx="109" cy="103" r="42"/>
+    <circle fill="#fffddc" cx="109" cy="103" r="15"/>
+    <use href="#pa-birds" transform="translate(133 47) scale(.72)" fill="#541e60"/>
+    <path fill="#944079" d="m160 28-28 6 5-4-43 6 35-10 31-5zm0 60-10 8-5 11-8 1-7 7-8 2h38zm-105 9 13 3 11 12 16 5H55z"/>
+    <path fill="#3174bb" d="M57 117h103v42H57z"/>
+    <path fill="#ffb780" d="M76 117h73l-34 2 19 1-34 3 22 2-5 5-22 3-9-5 15-3-12-2 13-3z"/>
+    <path fill="#421c55" d="M110 97v18h-9q7-9 9-18m1 5 6 11h-6zm-12 14 20-1-4 4h-12z"/>
+    <!-- Long tapered lines follow the undertow -->
+    <path fill="url(#pa-swell)" d="M0 99C28 82 32 42 77 47q35 4 31 34C92 63 59 82 66 110s55 34 94 2v112H0z"/>
+    <path fill="#1340ad" d="M0 112C42 97 29 47 88 56 25 58 53 111 0 141zm0 34q31-9 42-46-5 45 38 56-40-2-52-19Q20 154 0 158z"/>
+    <path fill="#0774bc" d="M90 66C34 81 59 142 105 140 37 147 26 75 90 66m70 56q-28 25-61 25 36 3 61-8z"/>
+    <path fill="#96ffff" d="M0 108C46 80 37 43 88 54 35 52 46 96 0 108m31-10q11-42 53-38-30 2-43 28l13-13q-11 13-15 30l1-12-16 20zm35-19q-29 47 33 60-48-14-33-60"/>
+    <!-- Breaking lip -->
+    <path fill="#a3ffff" d="M0 96q9-14 22-18l-9 1 23-22-7 1q25-25 55-16l-7-6q28 3 33 22l4-5q8 16-2 30l-4-8q-6 1-9 12-6-7-1-14-13 1-14 15-4-7-1-13-12 3-15 18l-1-8-6 12q-2-13 8-22-10 3-14 13 1-17 26-25-30 5-36 21l2-8Q30 101 0 106z"/>
+    <path fill="#fffeef" d="M0 98q14-19 29-24l-9-1q18-14 26-15l-10-1q11-14 37-12-8-3-18 0 11-11 33-3l-4-4q17 2 21 14 15 5 8 22l-3-9-3 7q-1-13-15-13 12 4 8 16l-4-7Q85 64 70 75q6-10 16-11-6-5-23 2l5-7q-16 4-26 20l2-10-15 15 1-6q-16 7-30 20"/>
+    <path fill="#defdff" d="M0 125q23-7 34-25-7 20-34 28zm54-13q15 34 60 27 20-3 46-29v20q-25 7-33 15l8-10q-34 20-62-1l9 9q-24-10-28-31"/>
+    <path fill="url(#pa-current)" d="M0 134c33 10 53 32 103 16 20-6 29-22 57-29v103H0z"/>
+    <path fill="#0f3a98" d="M0 144q91 46 145-4-43 51-100 41l28 10-73-4z"/>
+    <path fill="#25dcf2" d="M0 154q79 44 160-15-49 55-114 38l15 8L0 173zm0 38q70 27 160-23-32 38-95 35l13 8-78-13z"/>
+    <path fill="#fffeef" d="M0 127q22 4 41 18l-5-8q15 17 62 12-18 10-40 6l9 5q-21-2-43-15l5 7-19-12 4 6-14-5zm160-22q-8 1-19 15l3-1q-4 11-32 27 21-3 27-13l-1 6q8-9 22-12zm-63 65q37-8 63-27v6q-28 18-63 21"/>
+    <g fill="#fff">
+      <use href="#pa-drops" x="29" y="54"/><use href="#pa-drops" x="87" y="33"/>
+      <use href="#pa-drops" x="119" y="75"/><use href="#pa-drops" x="97" y="84"/>
+      <use href="#pa-drops" x="18" y="121"/><use href="#pa-drops" x="58" y="132"/>
+      <use href="#pa-drops" x="146" y="105"/><use href="#pa-glint" x="38" y="80"/>
+      <use href="#pa-glint" x="95" y="58"/><use href="#pa-glint" x="132" y="143"/>
+    </g>
+    <path fill="url(#pa-depth)" d="M0 164h160v60H0z"/>
+  </symbol>
+
+  <!-- Ice · a cathedral of tourmaline refracted in the frozen sound -->
+  <symbol id="pa-ice" viewBox="0 0 160 224" preserveAspectRatio="xMidYMid slice">
+    <linearGradient id="pa-polar" x2="0" y2="1">
+      <stop stop-color="#131259"/><stop offset=".28" stop-color="#196bc1"/>
+      <stop offset=".5" stop-color="#7cffe7"/><stop offset=".64" stop-color="#ffe0f8"/><stop offset="1" stop-color="#072877"/>
+    </linearGradient>
+    <linearGradient id="pa-curtain" x2="0" y2="1">
+      <stop stop-color="#00fff5" stop-opacity="0"/><stop offset=".57" stop-color="#00ffd2" stop-opacity=".4"/>
+      <stop offset="1" stop-color="#deff76"/>
+    </linearGradient>
+    <linearGradient id="pa-prism" x2=".35" y2="1">
+      <stop stop-color="#fff2fb"/><stop offset=".39" stop-color="#63faff"/>
+      <stop offset=".68" stop-color="#007bef"/><stop offset="1" stop-color="#4428ac"/>
+    </linearGradient>
+    <linearGradient id="pa-facet" x2="0" y2="1">
+      <stop stop-color="#8e5dff"/><stop offset=".64" stop-color="#2748c5"/><stop offset="1" stop-color="#11d7fc"/>
+    </linearGradient>
+    <g id="pa-spire">
+      <path fill="url(#pa-prism)" d="M0-95 17-58 12 0h-25l-4-64z"/>
+      <path fill="url(#pa-facet)" d="M0-95 17-58 12 0H1l4-59z"/>
+      <path fill="#fff" d="m0-95 5 36-22-5zM-17-64l7 2 1 46z"/>
+      <path fill="#a1faff" d="m0-95 17 37-12-1zm4 41L-7-9l-4-19z"/>
+      <path fill="#edb9ff" d="m5-59 12 1L3-32z"/>
+      <path fill="#228bee" d="M17-58 9-15 3-32z"/>
+      <path fill="#f4ffff" d="m0-95 7 37-5 36 2-36z"/>
+    </g>
+    <path fill="url(#pa-polar)" d="M0 0h160v224H0z"/>
+    <path fill="url(#pa-curtain)" d="M0 2h160v32C121 16 92 19 60 68 44 92 28 99 0 98z"/>
+    <path fill="url(#pa-curtain)" d="M14 0h146v67C123 1 81 35 53 62 13 101 88 18 0 75V22z"/>
+    <path fill="#a0ffe4" opacity=".32" d="M4 78 22 16 11 74l8-9 8-36-2 24L40 0l-9 62-9 11 6-35L18 76zm30-9L54 9l-9 50 19-44-8 31 23-31-26 48-5-7zM145 6l-6 39-4-21-10 15 18-37z"/>
+    <path fill="#c0ffb0" d="M0 98C80 97 54-2 160 34 63 0 78 103 0 98M0 75q46-30 39-9 10-24-39 9"/>
+    <use href="#pa-stars" x="3" y="7"/><use href="#pa-stars" x="71" y="26"/>
+    <circle fill="url(#pa-light)" cx="80" cy="107" r="63"/>
+    <path fill="#6a81de" d="m0 88 25 23 9-8 21 21 56-15 12-19 8 7 29-29v84H0z"/>
+    <path fill="#dfffff" d="m0 88 21 20-12-5 5 13L0 109zm34 15 21 21-19-12-12 6zm89-13 8 7-7-2-4 17-7-6zm37-22-8 20-7 3-14 17 9-12-11 3z"/>
+    <use href="#pa-spire" transform="translate(62 139) rotate(-22) scale(.63 .76)"/>
+    <use href="#pa-spire" transform="translate(105 138) rotate(23) scale(.9 .7)"/>
+    <use href="#pa-spire" transform="translate(76 136) rotate(6) scale(1.08 1.05)"/>
+    <use href="#pa-spire" transform="translate(53 145) rotate(-42) scale(.57 .51)"/>
+    <use href="#pa-spire" transform="translate(87 145) rotate(12) scale(.6 .69)"/>
+    <use href="#pa-spire" transform="translate(69 144) rotate(-12) scale(.5 .42)"/>
+    <use href="#pa-spire" transform="translate(113 144) rotate(48) scale(.4 .43)"/>
+    <!-- Shattered reflections and floes -->
+    <path fill="#edffff" d="m0 108 28 17 20 4 14 10 24-5 20 3 37-17 17-21v125H0z"/>
+    <path fill="url(#pa-facet)" d="M0 148h160v76H0z"/>
+    <path fill="url(#pa-prism)" d="m25 148 17 17 9-9 18 41 8-17 9 36 8-55 9 16 32-29z"/>
+    <path fill="#67c5ff" d="m0 112 40 23-20-1 62 9-36 1-13 5H0zm160 0-29 22 17-3-53 14 30 4 35-3z"/>
+    <path fill="#fff" d="m0 142 69 5-47 3 12 5-34 1zm23 19 50-4-13 3 50 2zm137-30-49 18 33 2-55 5 71 3zM52 172l50-5-19 4 28 2zm40 12 52-7-26 6z"/>
+    <path fill="#142878" d="m0 132 12 17 17 5 20 13-17 4 30 15-12 4 13 1-33 21 47-11 30-14-17-4 36-12-10-8 44-18v79H0z"/>
+    <path fill="#39b4fe" d="m0 132 13 15 18 6 18 14-30-9-19 9zm0 47 32-8 30 15-29-5-33 12zm160-34-44 18 10 8-19 8 31-5-11-9 33-3zm0 41-49 3-81 23 69-13 19 16 3-20z"/>
+    <g fill="#fff">
+      <use href="#pa-glint" x="49" y="108"/><use href="#pa-glint" x="89" y="72"/>
+      <use href="#pa-glint" x="125" y="92"/><use href="#pa-glint" x="106" y="143"/>
+      <use href="#pa-stars" transform="translate(20 121) scale(.72)"/>
+    </g>
+    <path fill="url(#pa-depth)" d="M0 163h160v61H0z"/>
+  </symbol>
+
+  <!-- Storm · the fulgurite needle at the eye of a thunderstorm -->
+  <symbol id="pa-storm" viewBox="0 0 160 224" preserveAspectRatio="xMidYMid slice">
+    <linearGradient id="pa-thunder" x2="0" y2="1">
+      <stop stop-color="#0f1044"/><stop offset=".34" stop-color="#5636ae"/>
+      <stop offset=".49" stop-color="#e36a5f"/><stop offset=".67" stop-color="#ffcd37"/><stop offset="1" stop-color="#581845"/>
+    </linearGradient>
+    <linearGradient id="pa-shelf" x2=".2" y2="1">
+      <stop stop-color="#0e0d42"/><stop offset=".71" stop-color="#222074"/><stop offset="1" stop-color="#8d4fba"/>
+    </linearGradient>
+    <path id="pa-fork" d="M112 23 88 48l7 3-10 3-26 27 27-6-13 22 8 1-18 32 27-34-7-2 24-30-29 7 12-13 12-7-6-4z"/>
+    <path id="pa-fissure" d="M83 56 52 60l-2 10-20 8-8 14L0 104l24-10 9-14 21-8 1-10zm-32 9-19-8-5-11 3 13zm49 4 28 9-2 12 9 4 5 18 20 10-17-12-5-19-9-3 2-11-17-6 22-16-26 15zm-24 38-22-8-5 9-27 1 28 1 5-8z"/>
+    <path fill="url(#pa-thunder)" d="M0 0h160v224H0z"/>
+    <path fill="#ac5a94" d="M0 43h160v57l-40-7 13 7-39-13 29-18-73 3 17 9q-25 4-48 23l7-11-26 17z"/>
+    <path fill="url(#pa-shelf)" d="M0 0h160v90l-23-6q-1-16-19-16 0-17-21-13-3-13-22-6-4 12-15 11-9 13-24 11-6 16-20 12L0 99z"/>
+    <path fill="#100e42" d="M0 0h160v55q-16-3-26-13-15 5-23-11-17 13-41 7-8 14-35 14Q25 69 0 69z"/>
+    <path fill="#32257c" d="M0 54q21-3 30-17l-15 2q45-10 58-24-9 18-29 21 12 1 20-2-17 10-34 9Q17 54 0 54m160-12q-29-4-36-24 14 12 36 12z"/>
+    <circle fill="url(#pa-gold)" cx="83" cy="74" r="46"/>
+    <circle fill="url(#pa-gold)" cx="66" cy="129" r="53"/>
+    <path fill="#ffe896" d="M0 113q14-5 43-1l-23 3 29 1-49 4zm160 2-38-6 11 5-31-2 58 9z"/>
+    <g fill="#ffe33e" stroke="#ffae06" stroke-width="3" stroke-linejoin="round" opacity=".75">
+      <use href="#pa-fork"/><use href="#pa-fissure"/>
+    </g>
+    <use href="#pa-fissure" fill="#ffffd2"/>
+    <use href="#pa-fork" fill="#fff" stroke="#fffb94" stroke-width="1"/>
+    <path fill="#fff8c1" d="m16 41-19 14 18-17zm55-26L39 41l27-26zM152 38l-28 22 26-24zm-52 75 25-22-20 20zm57-13-31 29 26-28zM52 82 8 119l38-35zm50 6 20-15-12 12z" opacity=".58"/>
+    <!-- The instant of impact -->
+    <path fill="#b84952" d="m0 117 28 20 12-8 21 19 30-9 15 3 13-15 6 3 22-8 13-11v97H0z"/>
+    <path fill="#fffddd" d="m21 127 35-3-20-13 23 9-1-13 6 11 20-10-13 13 38-5-37 11 18 6-28-3-21 9 12-10z"/>
+    <path fill="#36165a" d="m0 146 23 3 17-6 6-9 9-2 9-12 12 13 9 2 19 21 38 11 18-5v62H0z"/>
+    <path fill="#8c3572" d="m64 120-5 22-10 5 3-11-20 20-22 3 22-12 12-6 5-9 8-2zm7 11 15 19-3-9 15 15-22-9z"/>
+    <path fill="#ffc330" d="m23 154 23-20 9-2 9-12 12 13 9 2 16 18-18-15-6 1-12-14-5 18-15 13 11-14-1-5-11 9zm48-11 6 11 21 10-25-7z"/>
+    <path fill="#1a114a" d="m19 111 3-5 5 2-2 5zm72 13 4-5 2 8zm14 13 4-11 6 4-6 6zM41 117l-5-5-4 6zm6 9-2-5 4 2zm32-10 2-5 3 2z"/>
+    <path fill="#1a1547" d="M0 169q36 6 74-8l-28 1q26-11 74 0l40-6v68H0z"/>
+    <path fill="#4b2c84" d="M0 151q25 19 76 1-25 15-50 16l42 3-68 9zm160 17-46 7 9-8-73 14 71 3 39-8z"/>
+    <path fill="#090c2d" d="m0 145 23 9 23 19 19 6 17 13 20-25 15-6 6-13 20-8 17-10v94H0z"/>
+    <path fill="#ff9a31" d="m96 178 5-12 14-6 8-13 24-12-20 15-9 11zM0 144l24 9 14 14-16-11z"/>
+    <path fill="#090c2d" d="m126 151 7-14-6 1 9-11-4 1 8-16-2 13 5-1-4 9 6-1-7 12zm16-10 7-17-4 1 9-12h-4l8-23 2 48zM0 131l4-16 3 12 6 6-5 1 11 11-5-1 9 12-23-8z"/>
+  </symbol>
+
+  <!-- Dark · the causeway opens for the eclipse -->
+  <symbol id="pa-dark" viewBox="0 0 160 224" preserveAspectRatio="xMidYMid slice">
+    <defs>
+      <linearGradient id="pa-gloaming" x2="0" y2="1">
+        <stop stop-color="#0b092c"/><stop offset=".31" stop-color="#7f0c53"/>
+        <stop offset=".53" stop-color="#f61b52"/><stop offset=".69" stop-color="#ff765a"/><stop offset="1" stop-color="#210b39"/>
+      </linearGradient>
+      <radialGradient id="pa-corona">
+        <stop offset=".45" stop-color="#fffbc2"/><stop offset=".51" stop-color="#ffbb79"/>
+        <stop offset=".57" stop-color="#ff4230"/><stop offset=".78" stop-color="#eb0041" stop-opacity=".58"/>
+        <stop offset="1" stop-color="#fc0051" stop-opacity="0"/>
+      </radialGradient>
+      <linearGradient id="pa-umbra" x2=".3" y2="1">
+        <stop stop-color="#06071e"/><stop offset=".73" stop-color="#160836"/><stop offset="1" stop-color="#6b0d47"/>
+      </linearGradient>
+      <g id="pa-turret">
+        <path fill="#130925" d="M-6 0v-26l-2-4 4-4 4-22 5 23 3 3-2 4V0z"/>
+        <path fill="#b82a5b" d="m0-56-2 23-6 3 4-4zm-6 30h2v22h-2z"/>
+        <path fill="#ffba71" d="M-2-18v-5l1-2 1 2v5zm4 0v-4l1-2 1 2v4zm-4 10v-3l1-2 1 2v3z"/>
+      </g>
+      <path id="pa-bat" d="M-13-5q9 0 12 4l1-2 1 2q3-4 12-4-6 2-5 6-5-2-5 2L0 2l-3 2q0-4-5-3 1-4-5-6"/>
+    </defs>
+    <path fill="url(#pa-gloaming)" d="M0 0h160v224H0z"/>
+    <use href="#pa-stars" x="28" y="6" opacity=".55"/>
+    <circle fill="url(#pa-corona)" cx="65" cy="75" r="67"/>
+    <path fill="#ff5342" d="M31 70Q19 58 37 35q-8 13-1 19 2-24 36-27-20 5-19 16 20-12 28-1l9-10-2 13q14 1 13 29l-8-10-21-18-31 26zm62 20q3 12 15 6-13 13-27 8l4 5-22 9 6-13-38-9q-15-1-16-26 6 16 19 10z"/>
+    <circle fill="url(#pa-umbra)" stroke="#fff3b2" stroke-width="1.4" cx="65" cy="75" r="33"/>
+    <path fill="#f62b58" d="M0 91q16 6 39 4l-9 4 49-2q-33 4-48 13l9-6-40 7zm160-42-52 11 10-1-35 9 77-9z"/>
+    <path fill="#650b43" d="M0 80q9-5 20 2l12 4-17-2 44 8q-24-2-59 4zm160-26-49 5 18-4-53 16q43-6 84-2z"/>
+    <circle fill="url(#pa-gold)" cx="46" cy="48" r="15"/>
+    <use href="#pa-glint" transform="translate(46 48) scale(1.9)" fill="#fffbe5"/>
+    <g fill="#170825">
+      <use href="#pa-bat" transform="translate(31 72) rotate(22) scale(.86)"/>
+      <use href="#pa-bat" transform="translate(21 62) rotate(-14) scale(.48)"/>
+      <use href="#pa-bat" transform="translate(88 105) rotate(-18) scale(.48)"/>
+      <use href="#pa-bat" transform="translate(69 113) rotate(13) scale(.3)"/>
+    </g>
+    <!-- Distant crags, spires and a high viaduct -->
+    <path fill="#9f174e" d="m0 101 18 7 8 27 9-8 3-14 8 10 3 22 11 4 9-22 5 7 13-16 20 37 53-37v81H0z"/>
+    <path fill="#e83e56" d="m0 136 46 11-10 3 63 3-75 7L0 157zm160 21-103 9 26 2-41 10 118-9z"/>
+    <use href="#pa-turret" transform="translate(135 121) scale(.76 .92)"/>
+    <use href="#pa-turret" transform="translate(102 123) scale(.65 .74)"/>
+    <use href="#pa-turret" transform="translate(117 120) scale(1.13 1.23)"/>
+    <path fill="#100823" d="m94 124 2-15 3 3 9-6 6 4 10-13 5 8 11 2 2-10 4 20 14-14v121H87l15-26-8-48-14-16z"/>
+    <path fill="#e82353" d="M116.5 52V38l6 4 15-2-12 7-7-2v7z"/>
+    <path fill="#731044" d="m87 133 10-14 27-1-24 6-2 10 18-9-12 22 2 24-7-9-7-20z"/>
+    <path fill="#ffbd6d" d="M108 119v-5l2-3 2 3v4zm15-6v-5l1-2 1 2v5zm5 0v-4h2v4z"/>
+    <path fill="#1b0a30" d="M0 136q57-2 100-18l-2 54-6 1q1-38-5-44-11 5-7 52l-6 6q0-46-12-50-13 7-10 47l-6-3q3-32-7-40-10 3-7 32L0 182z"/>
+    <path fill="#ff9264" d="M0 136q52-2 100-18-48 19-100 20"/>
+    <path fill="#ff875d" d="M51 165q0-24 11-28-15 2-11 28m28-5q0-23 8-31-12 4-8 31"/>
+    <path fill="#0a071d" d="M0 109l13 8 9 13 19 7-4 10 14 31 34 13 35-34 14-32 26-21v120H0z"/>
+    <path fill="#441044" d="m0 115 21 15 20 7-20-3 17 22-14-5 22 23 32 15-51-15L0 139zm160-2-19 21-12 4-20 40 4-29-5 11 11-28z"/>
+    <path fill="#0a071d" d="M0 49q3 41 15 51L8 74l5 1 6 23 14 13-19-10 17 23 1 28L0 142zm160 2-12 34-12 3 9 1-12 21 17-18 10-6z"/>
+    <path fill="#340d39" d="m0 152 39 21-16-2 57 23-45-11 10 10-45-19zm160-9-21 26 6-14-19 25-27 21 34-15-6 10 33-29z"/>
+    <g fill="#ff9670">
+      <use href="#pa-drops" x="22" y="137"/><use href="#pa-drops" x="132" y="158"/>
+      <use href="#pa-glint" transform="translate(94 87) scale(.63)"/>
+    </g>
+  </symbol>
+
+  <!-- Sky · a mill on the drifting headwaters -->
+  <symbol id="pa-sky" viewBox="0 0 160 224" preserveAspectRatio="xMidYMid slice">
+    <defs>
+      <linearGradient id="pa-azure" x2="0" y2="1">
+        <stop stop-color="#1c419f"/><stop offset=".31" stop-color="#00b8fa"/>
+        <stop offset=".54" stop-color="#77f9fb"/><stop offset=".72" stop-color="#ffcd88"/><stop offset="1" stop-color="#ff7390"/>
+      </linearGradient>
+      <linearGradient id="pa-falls" x2="0" y2="1">
+        <stop stop-color="#efffff"/><stop offset=".24" stop-color="#27d9fe"/>
+        <stop offset=".85" stop-color="#ecffff" stop-opacity=".87"/><stop offset="1" stop-color="#ecffff" stop-opacity="0"/>
+      </linearGradient>
+      <linearGradient id="pa-nimbus" x2=".16" y2="1">
+        <stop stop-color="#fff5c3"/><stop offset=".32" stop-color="#ffb39e"/>
+        <stop offset=".62" stop-color="#a994d9"/><stop offset="1" stop-color="#3847a5"/>
+      </linearGradient>
+      <g id="pa-isle">
+        <path fill="#303378" d="m-43 0 8 15 8-1 12 13 3-5 7 12 12 5 8-16 13-5L42 0 19-4h-43z"/>
+        <path fill="#6053a1" d="m-39 6 14 2 10 18 2-17 9 23 3-20 8 7 12-9 12 2-4 5-13 6 4-9-10 11-2 12-11-3-7-11-6 4-10-13z"/>
+        <path fill="#ca768b" d="m-43 0 18 5 2 10-9-7 2 6-5 1zm26 9 3 2-2 10-4-10zm20 2h7L4 22z"/>
+        <path fill="#087d82" d="M-44 1q8-11 19-9 7-10 21-4L32-6l12 6-9 7-6-2-2 9-5-7-21 6-15-6-12 2-6-5-5 6z"/>
+        <path fill="#88dc41" d="M-44 1q8-11 19-9 7-10 21-4l33 4 15 8-14 3-7-2-15 6-17-1-10-3-4 3-8-4z"/>
+        <path fill="#ffff83" d="M-44 1q8-11 19-9 7-10 21-4L22-9 0-7l10 4-23 2-1 3-11-3-4 4-1-4z"/>
+      </g>
+      <g id="pa-vane">
+        <path fill="#592955" d="M-1 0v-33h10L4-6H1v6z"/>
+        <path fill="#fffadc" d="M1-32h7L3-8H1z"/>
+        <path fill="#ff6241" d="M1-32h7l-1 5H1z"/>
+        <path fill="#e5a56e" d="M1-24h6v1H1zm0 6h5v1H1zm0 6h3v1H1z"/>
+      </g>
+    </defs>
+    <path fill="url(#pa-azure)" d="M0 0h160v224H0z"/>
+    <circle fill="url(#pa-light)" cx="23" cy="79" r="58"/>
+    <circle fill="#fffad5" cx="23" cy="79" r="13"/>
+    <path fill="#99ecff" d="M0 41q33 2 89-23-44 24-89 27zm0 17 58-19-28 12 16-2-46 14zm160-34-47 20 47-15zm0 8-37 18 23-5-11 7 25-8z"/>
+    <path fill="#fffdf2" d="M0 76q8-4 11 2 12-2 13 7l27 2L0 92zm160-16q-12-5-17 11-12-3-12 9-11-4-17 8l-11 4 57-3z"/>
+    <path fill="#92dcff" d="M160 73q-8 9-17 3 6 12-25 13l8-5-22 8 56 10zM0 92l36-5-14 5 9 1-31 6z"/>
+    <path fill="#e3ffff" d="M0 64Q66 33 125 23 59 38 0 68zm97 51q41 0 63-7v2q-31 7-63 5zM0 109q36 2 55-4-10 7-55 6z"/>
+    <use href="#pa-birds" transform="translate(119 59) rotate(-8) scale(.8)" fill="#233c7a"/>
+    <use href="#pa-isle" transform="translate(149 99) scale(.36)"/>
+    <use href="#pa-isle" transform="translate(12 121) scale(.44)"/>
+    <path fill="url(#pa-falls)" d="M13 122h4l-2 26h-4zm129-23h3l4 38h-3z"/>
+    <!-- Hilltop windmill, junipers and the headrace -->
+    <use href="#pa-isle" x="79" y="110"/>
+    <path fill="#046679" d="m43 105 3-17 4 15 6-23 5 21 3-7 3 8 13-1 16-8 5-18 6 25 4-11 6 16-16-3-12 5-21-5z"/>
+    <path fill="#50c857" d="m46 88-3 15 3-4zm10-8-6 23 6-7zm45-5-6 22 6-9zm10 14-4 12 4-2z"/>
+    <path fill="#fff0c1" d="m61 103 7-30 17-2 8 32-16 2z"/>
+    <path fill="#cd7273" d="m76 104 3-31 6-2 8 32zm-11-21 1-7h17z"/>
+    <path fill="#f12e47" d="M60 77q11-9 15-24 5 14 18 23z"/>
+    <path fill="#ff9838" d="m60 77 9-11 6-13-3 15 3 4z"/>
+    <path fill="#541f54" d="M60 76h33l-8 3H66zm8 27v-6a3 3 0 0 1 6 0v7zm14-12v-6l2-2 2 2v6zm-12-5v-4h3v4z"/>
+    <g transform="translate(74 73) rotate(31)">
+      <use href="#pa-vane"/><use href="#pa-vane" transform="rotate(90)"/>
+      <use href="#pa-vane" transform="rotate(180)"/><use href="#pa-vane" transform="rotate(270)"/>
+      <circle r="3" fill="#ffc946" stroke="#562850" stroke-width="1.7"/>
+    </g>
+    <path fill="url(#pa-falls)" d="M91 103q-13 1-6 4-27 4-22 9 4 8-7 57l18 1 7-53q0-9 11-11 2-2-4-4zm12 8 6-1q-2 23 4 43h-6z"/>
+    <path fill="#f2ffff" d="M85 107q-25 3-22 10 2 8-4 41l8-33 2 14 1-25 5 7q-4-9 10-14zm18 4q0 18 6 32l-4-32z"/>
+    <path fill="#443178" d="m30 115 5 3-2 6-5-3zm77 21 5-4 2 4-3 5zm-17 12 3 6-4 4-4-6zm-43-15 5 1-2 4z"/>
+    <path fill="#f2ffff" d="M5 108C-20 142 122 149 175 97 142 145-24 150 5 108m14 23q18 16 81 7-53 11-81-7"/>
+    <use href="#pa-glint" transform="translate(48 128) scale(.75)" fill="#fff"/>
+    <use href="#pa-glint" x="118" y="125" fill="#fff"/>
+    <use href="#pa-drops" x="75" y="147" fill="#fff"/>
+    <!-- Updraft curling into the foreground -->
+    <path fill="#fffcd6" d="M0 126q11 0 17 14 17-10 26 9 11-3 16 6 21-10 26 10 13-15 24-9-2-15 14-16 4-18 19-13 1-14 18-13v110H0z"/>
+    <path fill="url(#pa-nimbus)" d="M0 133q27 21 37 15-3 11 13 9 16-1 15 9 15 1 16 11 2-14 17-12 19 3 17-14 12 4 13-9 23 8 32-20v102H0z"/>
+    <path fill="#fff5db" d="M0 157q33 28 62 12-24 17-50 7l14 10-26-6zm160-2q-21 25-54 21 12 9 32 4l-24 13 46-11z"/>
+    <path fill="#6b66bc" d="M0 187q16-10 24 3 22-6 37 15 20-10 33-2 14-14 29-8 19-17 37-14v43H0z"/>
+    <path fill="url(#pa-depth)" d="M0 159h160v65H0z"/>
+  </symbol>
+
+  <!-- Grass · a lantern flower wakes in a spring of fireflies -->
+  <symbol id="pa-grass" viewBox="0 0 160 224" preserveAspectRatio="xMidYMid slice">
+    <defs>
+      <radialGradient id="pa-grove" cx=".48" cy=".36" r=".68">
+        <stop stop-color="#fff798"/><stop offset=".24" stop-color="#abe938"/>
+        <stop offset=".52" stop-color="#00af67"/><stop offset=".78" stop-color="#006461"/><stop offset="1" stop-color="#042139"/>
+      </radialGradient>
+      <linearGradient id="pa-petal" x2=".18" y2="1">
+        <stop stop-color="#fffde3"/><stop offset=".24" stop-color="#ffb677"/>
+        <stop offset=".6" stop-color="#ff4261"/><stop offset="1" stop-color="#af065e"/>
+      </linearGradient>
+      <linearGradient id="pa-leaf" x2=".15" y2="1">
+        <stop stop-color="#f2ff58"/><stop offset=".52" stop-color="#52d530"/><stop offset="1" stop-color="#008958"/>
+      </linearGradient>
+      <g id="pa-blade">
+        <path fill="url(#pa-leaf)" d="M0 0Q-25-24 0-58 26-31 0 0"/>
+        <path fill="#008458" d="M0-53Q19-30 0 0q4-32 0-53"/>
+        <path fill="#d5ff54" d="M0-55q7 24 0 55l1-20-10-13 10 9z"/>
+      </g>
+      <g id="pa-bloom">
+        <path fill="url(#pa-petal)" d="M0 0C-27-11-8-43 0-54 5-36 27-16 0 0"/>
+        <path fill="#ffedac" d="M0-54Q-20-19 0-1q-25-9 0-53"/>
+        <path fill="#e82050" d="M0-45Q19-12 0-1q10-14 0-44"/>
+      </g>
+      <g id="pa-spark">
+        <circle fill="url(#pa-gold)" r="8"/><circle fill="#ffffb4" r="1.7"/>
+      </g>
+    </defs>
+    <path fill="url(#pa-grove)" d="M0 0h160v224H0z"/>
+    <path fill="#31b33b" d="M0 36q24 2 38 43l-9-53 20 7-2 24 19-17-20 29 10 62h-9L34 88 0 66zm160-5-26 35q-7 54-22 66l12-64-17-46 17-11 3 39 33-37z"/>
+    <path fill="#e7ff80" opacity=".61" d="M91 7 12 141l20-13L106 8zM106 13 54 129l20-7 46-90zm22 28-23 74 9-5z"/>
+    <path fill="#036355" d="M0 0h160v69q-12-11-21-26-12 7-21-8-24 7-29-12-21 17-33 10-13 22-25 16L0 73z"/>
+    <path fill="#063b47" d="M0 0h160v150l-32-14q21-20 18-68l-20 24 4-24 7-9-3 15 13-21q-5-23-15-30-13 12-33-4-29 12-35 3-7 18-42 12l1 28q25 29 37 29L28 81q3 48 30 55L0 157z"/>
+    <path fill="#0e8060" d="M0 120q30-21 10-74 6 20 11 19 14 42 13 54l-14-17 1 11-7 14zm160-70-11 42-1 35-10 5 5-32-12 14zm-35-32q0 26-22 35 15-11 13-31zm-59 8Q53 58 22 60q24-9 39-35z"/>
+    <path fill="#0c6356" d="M0 16q17 4 24 23l-13-6 6 12-17-4zm160-6q-18 9-21 23l12-9-5 17 14-7zm-99 4q13 1 19 9-13 3-19-9"/>
+    <!-- Young foliage frames the clearing -->
+    <use href="#pa-blade" transform="translate(44 62) rotate(45) scale(.43 .31)"/>
+    <use href="#pa-blade" transform="translate(113 46) rotate(140) scale(.44 .4)"/>
+    <use href="#pa-blade" transform="translate(39 125) rotate(-33) scale(.8 1.24)"/>
+    <use href="#pa-blade" transform="translate(113 127) rotate(32) scale(.95 1.24)"/>
+    <use href="#pa-blade" transform="translate(34 137) rotate(-52) scale(1.3 .99)"/>
+    <use href="#pa-blade" transform="translate(119 133) rotate(57) scale(1.4 1)"/>
+    <path fill="#007657" d="M0 131q42-13 85-6t75 2v97H0z"/>
+    <path fill="#08c58e" d="M0 137q82-20 160 1l-68 5 38 8-89 16 24-9-43-6 69-8z"/>
+    <ellipse cx="80" cy="131" rx="68" ry="15" fill="#004645"/>
+    <path fill="url(#pa-leaf)" d="M76 134c-25-24-70-17-67-2 2 9 44 14 79 4 26 12 74 4 61-8-9-7-42-9-73 6"/>
+    <path fill="#166d3b" d="M10 132q50-9 76 1-41-5-76-1m82 2q20-9 55-4-31 0-55 4"/>
+    <g transform="translate(80 128)">
+      <use href="#pa-bloom" transform="scale(1.3 1.27)"/>
+      <use href="#pa-bloom" transform="rotate(-36) scale(1.17 1.24)"/>
+      <use href="#pa-bloom" transform="rotate(36) scale(1.17 1.24)"/>
+      <use href="#pa-bloom" transform="rotate(-64) scale(1 1.12)"/>
+      <use href="#pa-bloom" transform="rotate(64) scale(1 1.12)"/>
+      <circle cy="-25" r="35" fill="url(#pa-gold)"/>
+      <path fill="#fffbb6" d="M-15-33-3-21l-5-18 7 9 1-17 3 17 6-10-4 19 13-13L9-13H-7z"/>
+      <use href="#pa-bloom" transform="rotate(-76) scale(.8 .74)"/>
+      <use href="#pa-bloom" transform="rotate(76) scale(.8 .74)"/>
+      <use href="#pa-bloom" transform="scale(1.3 .47)"/>
+    </g>
+    <path fill="#fcfc87" d="M29 145q51 5 98-2l-55 6 22 1-12 3 26 1-68 2 28-4-8-3zm16 21 45-6-10 4 17 1z"/>
+    <path fill="#052c3a" d="M0 134q24 14 41 41l-2-12q16 4 34 29 8-17 35-21l-8 9q28-7 60-50v94H0z"/>
+    <use href="#pa-blade" transform="translate(7 189) rotate(36) scale(.82 .8)"/>
+    <use href="#pa-blade" transform="translate(153 197) rotate(-44) scale(1.25 .98)"/>
+    <path fill="#05554e" d="M0 154q15 5 8 36 17-20 48-15-11 18-39 17l-17 12zm160-4q-12 20-8 42-24-15-55-3 35 18 63 13z"/>
+    <use href="#pa-spark" x="31" y="78"/><use href="#pa-spark" x="134" y="91"/>
+    <use href="#pa-spark" x="55" y="142"/><use href="#pa-spark" x="92" y="55"/>
+    <g fill="#fffdd0">
+      <use href="#pa-glint" x="65" y="64"/><use href="#pa-glint" x="89" y="93"/>
+      <use href="#pa-drops" x="110" y="64"/><use href="#pa-drops" x="19" y="107"/>
+      <use href="#pa-stars" x="10" y="24"/><use href="#pa-stars" x="66" y="105"/>
+    </g>
+    <path fill="url(#pa-depth)" d="M0 155h160v69H0z"/>
+  </symbol>
+
+  <!-- Psychic · the stair to a ringed world -->
+  <symbol id="pa-psychic" viewBox="0 0 160 224" preserveAspectRatio="xMidYMid slice">
+    <defs>
+      <linearGradient id="pa-dream" x2=".18" y2="1">
+        <stop stop-color="#100a42"/><stop offset=".27" stop-color="#4112af"/>
+        <stop offset=".49" stop-color="#ab30fa"/><stop offset=".66" stop-color="#ff58b9"/>
+        <stop offset=".77" stop-color="#882cd8"/><stop offset="1" stop-color="#090d50"/>
+      </linearGradient>
+      <radialGradient id="pa-planet" cx=".73" cy=".24" r=".78">
+        <stop stop-color="#fff5b4"/><stop offset=".26" stop-color="#ff96d7"/>
+        <stop offset=".48" stop-color="#ff3cbe"/><stop offset=".77" stop-color="#8021dc"/>
+        <stop offset=".93" stop-color="#3614a8"/><stop offset="1" stop-color="#9075ff"/>
+      </radialGradient>
+      <linearGradient id="pa-dust" x2="1" y2=".06">
+        <stop stop-color="#79faff"/><stop offset=".3" stop-color="#fff"/>
+        <stop offset=".62" stop-color="#fff092"/><stop offset="1" stop-color="#ff70cd"/>
+      </linearGradient>
+      <g id="pa-shard">
+        <path fill="#3e198e" d="M0-15 8-2 0 14-8-2z"/>
+        <path fill="#6cd6ff" d="M0-15 8-2H0z"/><path fill="#fc80ee" d="M0-15V-2h-8z"/>
+        <path fill="#883fff" d="M0-2h8L0 14z"/>
+      </g>
+      <g id="pa-step">
+        <path fill="#351175" d="M-17 0h34v5l-34 2z"/>
+        <path fill="#8651fa" d="M-5 0h22v5H5z"/>
+        <path fill="#ffe3ff" d="M-13-3h26l4 4h-34z"/>
+      </g>
+    </defs>
+    <path fill="url(#pa-dream)" d="M0 0h160v224H0z"/>
+    <path fill="#7240ff" d="M0 89Q81 80 160 0v34q-45 45-160 65zm0 29q39 0 76-16l84-42v19q-4 17-70 28L0 127z"/>
+    <path fill="#ee76ff" d="M0 88q48-8 69-26L49 77q56-30 111-72v6Q104 67 0 93zm0 42q37-15 73-16L0 143zm160-49-32 25 32-16z"/>
+    <use href="#pa-stars" x="8" y="7"/><use href="#pa-stars" x="95" y="20"/>
+    <use href="#pa-stars" x="-16" y="70"/><use href="#pa-stars" x="91" y="91"/>
+    <path fill="#e582ff" d="m0 105 74 41 37 3 49-33v27l-60 11 22 5-80-2L0 137z"/>
+    <circle cx="83" cy="82" r="65" fill="url(#pa-light)"/>
+    <g transform="translate(83 82) rotate(-23)">
+      <g fill="none" stroke="url(#pa-dust)">
+        <ellipse rx="66" ry="14" stroke-width="6"/>
+        <ellipse rx="74" ry="18" stroke-width="1.3"/>
+        <ellipse rx="56" ry="11" stroke-width="1.6"/>
+      </g>
+      <circle r="36" fill="url(#pa-planet)" stroke="#ffccf8" stroke-width="1.2"/>
+      <path fill="#ffddbb" d="M-30-20Q2-3 35-10q-24 13-65-10m13-11q18 9 44 8l5 8q-28-1-49-16" opacity=".55"/>
+      <path fill="#ad1acb" d="M-36 0q25 16 71 8-12 11-65 6l12 6q19 8 48-1-25 16-57 4z"/>
+      <path fill="#5116b0" d="M-34-10q22 13 53 13-12 2-23 0 11 4 25 4-28 3-57-10z" opacity=".6"/>
+      <g fill="none" stroke="url(#pa-dust)">
+        <path stroke-width="6" d="M-66 0a66 14 0 0 0 132 0"/>
+        <path stroke-width="1.3" d="M-74 0a74 18 0 0 0 148 0M-56 0a56 11 0 0 0 112 0"/>
+      </g>
+      <path fill="#fff" d="M-66 1Q-57 18 46 10-53 23-66 1"/>
+    </g>
+    <circle cx="28" cy="58" r="9.5" fill="url(#pa-planet)"/>
+    <circle cx="125" cy="112" r="6" fill="url(#pa-planet)"/>
+    <circle cx="113" cy="36" r="3" fill="#ffda9d"/>
+    <g fill="#fff">
+      <use href="#pa-glint" transform="translate(103 52) scale(2.1)"/>
+      <use href="#pa-glint" transform="translate(38 114) scale(1.3)"/>
+      <use href="#pa-glint" x="39" y="42"/><use href="#pa-glint" x="142" y="91"/>
+    </g>
+    <!-- Floating obelisks and the broken stairway -->
+    <ellipse cx="82" cy="143" rx="41" ry="9" fill="url(#pa-light)"/>
+    <ellipse cx="82" cy="143" rx="32" ry="3.5" fill="none" stroke="#ffebe1"/>
+    <path fill="#ffe4ee" d="m78 148 4-30 3 30z"/>
+    <use href="#pa-shard" transform="translate(15 125) rotate(-19) scale(1.6 2)"/>
+    <use href="#pa-shard" transform="translate(46 140) rotate(23) scale(.7)"/>
+    <use href="#pa-shard" transform="translate(134 151) rotate(14) scale(1.5 2)"/>
+    <use href="#pa-shard" transform="translate(153 114) rotate(32) scale(.56)"/>
+    <path fill="#491697" d="m0 125 24 29-3-15 39 35 51 9 49-46v87H0z"/>
+    <path fill="#161150" d="m0 147 17 10 5 15 34 8 3 9 31 16 19-30 24-12 27-16v77H0z"/>
+    <use href="#pa-step" transform="translate(82 144) scale(.45)"/>
+    <use href="#pa-step" transform="translate(76 149) scale(.59)"/>
+    <use href="#pa-step" transform="translate(72 155) scale(.73)"/>
+    <use href="#pa-step" transform="translate(73 163) scale(.95)"/>
+    <use href="#pa-step" transform="translate(81 173) scale(1.32)"/>
+    <use href="#pa-step" transform="translate(93 187) scale(1.89)"/>
+    <use href="#pa-step" transform="translate(96 207) scale(2.56)"/>
+    <path fill="url(#pa-depth)" d="M0 157h160v67H0z"/>
+  </symbol>
+
+  <!-- Trainer · enamel and machined brass around an interchangeable lens -->
+  <symbol id="pa-trainer" viewBox="0 0 160 224" preserveAspectRatio="xMidYMid slice">
+    <defs>
+      <linearGradient id="pa-brass" x1=".2" x2=".72" y2="1">
+        <stop stop-color="#ff8441"/><stop offset=".17" stop-color="#ffea7a"/>
+        <stop offset=".29" stop-color="#fffbe7"/><stop offset=".46" stop-color="#ffac24"/>
+        <stop offset=".58" stop-color="#ac4129"/><stop offset=".7" stop-color="#ffbf35"/>
+        <stop offset=".87" stop-color="#fff7ad"/><stop offset="1" stop-color="#cb5525"/>
+      </linearGradient>
+      <linearGradient id="pa-titanium" x2=".38" y2="1">
+        <stop stop-color="#17174e"/><stop offset=".25" stop-color="#6c7dce"/>
+        <stop offset=".47" stop-color="#cbfbff"/><stop offset=".51" stop-color="#82b8fd"/>
+        <stop offset=".52" stop-color="#5353a5"/><stop offset=".77" stop-color="#202464"/><stop offset="1" stop-color="#7465ad"/>
+      </linearGradient>
+      <radialGradient id="pa-enamel" cx=".36" cy=".24" r=".77">
+        <stop stop-color="#fff" stop-opacity=".32"/><stop offset=".45" stop-color="#fff" stop-opacity="0"/>
+        <stop offset=".88" stop-color="#0a0a40" stop-opacity=".58"/><stop offset="1" stop-color="#180947" stop-opacity=".94"/>
+      </radialGradient>
+      <g id="pa-guide">
+        <path fill="url(#pa-titanium)" d="M0 0h61L0 86zM0 173l69-55L0 223z"/>
+        <path fill="#10163c" d="m0 12 16-12h25L0 53zm0 58 22-25L0 62zm0 96 53-36-53 57z"/>
+        <path fill="currentColor" d="M0 34 29 0h6L0 45zm0 51 24-28L0 99zm0 84 54-41-54 47z"/>
+        <path fill="#cfffff" d="m0 45 39-45-39 49zm0 55 42-69-42 73zm0 64 36-25-36 29z"/>
+        <path fill="#070e2a" d="m0 77 19 14v20L0 127z"/>
+        <path fill="url(#pa-brass)" d="M0 84 20 94v13L0 119v-8l14-10L0 92z"/>
+      </g>
+      <g id="pa-dial-arm">
+        <path fill="#0c1134" d="M-24-54-7-68 0-84 7-68 24-54 7-44H-7z"/>
+        <path fill="url(#pa-brass)" d="M-21-54-6-64 0-78 6-64 21-54 0-44z"/>
+        <path fill="#91412b" d="M0-78v34l21-10-15-10z"/>
+        <path fill="#fff9b8" d="M-21-54 0-60l21 6L0-44z"/>
+        <path fill="#161541" d="M0-68 8-54 0-42-8-54z"/>
+        <path fill="currentColor" d="M0-63 5-54 0-47-5-54z"/>
+        <path fill="#fff" d="M0-63v9h-5z"/>
+      </g>
+    </defs>
+    <path fill="currentColor" d="M0 0h160v224H0z"/>
+    <path fill="#100c41" opacity=".8" d="M0 0h160v224H0z"/>
+    <path fill="currentColor" opacity=".48" d="m24 0 52 68L61 0h46l-7 54 48-54h12v38L30 224H0v-30L65 86 0 65V0zm136 123-63 75 63-35zm-89 84 17-70-34 87z"/>
+    <use href="#pa-guide"/><use href="#pa-guide" transform="translate(160) scale(-1 1)"/>
+    <g transform="translate(80 100)">
+      <circle r="65" fill="#080e2e" stroke="currentColor" stroke-width="2"/>
+      <circle r="61" stroke="url(#pa-titanium)" stroke-width="3" fill="none"/>
+      <circle r="55" stroke="currentColor" stroke-width="6" stroke-dasharray="1.5 3.3" fill="none"/>
+      <circle r="49" fill="url(#pa-titanium)" stroke="#25133f" stroke-width="4"/>
+      <circle r="48" fill="none" stroke="url(#pa-brass)" stroke-width="8" stroke-dasharray="61 14.4" transform="rotate(8.5)"/>
+      <use href="#pa-dial-arm"/><use href="#pa-dial-arm" transform="rotate(90)"/>
+      <use href="#pa-dial-arm" transform="rotate(180)"/><use href="#pa-dial-arm" transform="rotate(270)"/>
+      <!-- The open centre accepts an independently rendered item mark. -->
+      <circle r="42" fill="#0c1039" stroke="url(#pa-brass)" stroke-width="3"/>
+      <circle r="37" fill="currentColor" stroke="#cefcff" stroke-width="1.5"/>
+      <circle r="37" fill="url(#pa-enamel)"/>
+      <path fill="#fff" opacity=".28" d="M-35-4a35 35 0 0 1 61-19Q-7-20-35 5z"/>
+      <path fill="#fff" d="M-31-13q10-21 34-20-23 3-34 20"/>
+      <path fill="currentColor" d="M-27 19Q3 45 31 11q-5 25-32 24-18 0-26-16"/>
+      <path fill="#fffeb0" d="m-43-20-2 6 1-13 9-7zm80 7-8 22-16 8 15-12z"/>
+    </g>
+    <g fill="#fff">
+      <use href="#pa-glint" transform="translate(44 68) scale(1.7)"/>
+      <use href="#pa-glint" x="124" y="119"/><use href="#pa-glint" x="80" y="154"/>
+    </g>
+    <path fill="url(#pa-depth)" d="M0 152h160v72H0z"/>
+  </symbol>
+
+  <!-- Energy · currents of plasma pulled into a glass sun -->
+  <symbol id="pa-energy" viewBox="0 0 160 224" preserveAspectRatio="xMidYMid slice">
+    <defs>
+      <radialGradient id="pa-space" cx=".5" cy=".45" r=".59">
+        <stop stop-color="#fff"/><stop offset=".31" stop-color="#fff" stop-opacity=".9"/>
+        <stop offset=".51" stop-color="#26073c" stop-opacity=".1"/>
+        <stop offset=".75" stop-color="#110d43" stop-opacity=".78"/><stop offset="1" stop-color="#060824" stop-opacity=".95"/>
+      </radialGradient>
+      <radialGradient id="pa-glass" cx=".38" cy=".28" r=".76">
+        <stop stop-color="#fff" stop-opacity=".95"/><stop offset=".25" stop-color="#fff" stop-opacity=".45"/>
+        <stop offset=".5" stop-color="#fff" stop-opacity="0"/><stop offset=".82" stop-color="#240040" stop-opacity=".76"/>
+        <stop offset=".94" stop-color="#241b61" stop-opacity=".2"/><stop offset="1" stop-color="#fff" stop-opacity=".9"/>
+      </radialGradient>
+      <linearGradient id="pa-flux" x2="1" y2=".16">
+        <stop stop-color="#9dfbff" stop-opacity="0"/><stop offset=".43" stop-color="#9dfbff"/>
+        <stop offset=".69" stop-color="#fff"/><stop offset="1" stop-color="#ffb36b" stop-opacity=".42"/>
+      </linearGradient>
+      <g id="pa-jet">
+        <path fill="currentColor" d="M-34-43Q-1-58 28-80L17-64Q47-73 56-100 49-64 14-50l6-9z"/>
+        <path fill="url(#pa-flux)" d="M-68-8Q-45-49 14-59L3-54q40-4 60-47-10 42-46 51-61 8-85 42"/>
+        <path fill="#fff" d="m-15-51 26-9-9 5q41-3 61-46-10 36-47 46l10-4z"/>
+        <path fill="url(#pa-flux)" d="M-55-39Q-2-63-4-114-2-65-43-40l7-1-35 25z"/>
+      </g>
+    </defs>
+    <path fill="currentColor" d="M0 0h160v224H0z"/>
+    <path fill="url(#pa-space)" d="M0 0h160v224H0z"/>
+    <use href="#pa-stars" x="-9" y="17"/><use href="#pa-stars" x="85" y="21"/>
+    <g transform="translate(80 101)">
+      <use href="#pa-jet"/><use href="#pa-jet" transform="rotate(90)"/>
+      <use href="#pa-jet" transform="rotate(180)"/><use href="#pa-jet" transform="rotate(270)"/>
+      <circle r="54" fill="none" stroke="#fff" stroke-width=".8" opacity=".8"/>
+      <circle r="49" fill="currentColor" stroke="#fffdf5" stroke-width="2.5"/>
+      <circle r="49" fill="url(#pa-glass)"/>
+      <path fill="#fff" opacity=".28" d="M-43-15A46 46 0 0 1 43-16Q-1-38-44 4z"/>
+      <path fill="#fff" d="M-40-18q9-22 34-26-20 8-26 20zM1-44q12-1 20 5l-16-3z"/>
+      <ellipse cx="-31" cy="-22" rx="8" ry="3" fill="#fff" transform="rotate(-44 -31 -22)"/>
+      <path fill="currentColor" d="M-30 30Q17 50 42 3 28 57-21 39z"/>
+      <path fill="#fff7c0" d="M-13 43Q24 47 43 9q-8 39-56 34"/>
+      <!-- Keep the centre clear for a type mark. -->
+      <g transform="rotate(-36)">
+        <path fill="url(#pa-flux)" d="M-98-6C-100 82 128 46 93-17 127 63-103 91-98-6"/>
+        <path fill="#fff" d="M-87 28Q-37 75 72 22-4 74-87 28"/>
+      </g>
+    </g>
+    <use href="#pa-stars" transform="translate(2 145) rotate(9)"/>
+    <use href="#pa-stars" x="95" y="132"/>
+    <g fill="#fff">
+      <use href="#pa-glint" transform="translate(50 64) scale(1.7)"/>
+      <use href="#pa-glint" transform="translate(128 118) scale(1.4)"/>
+      <use href="#pa-glint" x="30" y="151"/><use href="#pa-glint" x="126" y="41"/>
+      <use href="#pa-drops" x="19" y="102"/><use href="#pa-drops" x="109" y="159"/>
+    </g>
+    <path fill="url(#pa-depth)" d="M0 161h160v63H0z"/>
+  </symbol>
+</svg>

@@ -1,0 +1,42 @@
+{
+  "show7_29": [
+    {"type": "RESPOND_PROMPT", "prompt_id": "q1", "selection": ["c094"]},
+    {"type": "RESPOND_PROMPT", "prompt_id": "q3", "selection": ["c046", "c032"]},
+    {"type": "RESPOND_PROMPT", "prompt_id": "q5", "selection": ["2"]},
+    {"type": "PLAY_BASIC", "card_id": "c037"},
+    {"type": "PLAY_TRAINER", "card_id": "c047"},
+    {"type": "RESPOND_PROMPT", "prompt_id": "q6", "selection": ["c061"]},
+    {"type": "ATTACH_ENERGY", "card_id": "c031", "target_id": "c094"},
+    {"type": "USE_ABILITY", "pokemon_id": "c094", "ability_index": 0},
+    {"type": "USE_ABILITY", "pokemon_id": "c046", "ability_index": 0},
+    {"type": "RESPOND_PROMPT", "prompt_id": "q7", "selection": ["c025"]},
+    {"type": "PLAY_TRAINER", "card_id": "c065"},
+    {"type": "PLAY_TRAINER", "card_id": "c078"},
+    {"type": "RESPOND_PROMPT", "prompt_id": "q8", "selection": ["c019", "c113"]},
+    {"type": "RESPOND_PROMPT", "prompt_id": "q9", "selection": ["c014"]},
+    {"type": "PLAY_TRAINER", "card_id": "c004"},
+    {"type": "RESPOND_PROMPT", "prompt_id": "q10", "selection": ["c025"]},
+    {"type": "PASS_TURN"},
+    {"type": "EVOLVE", "card_id": "c002", "target_id": "c037"},
+    {"type": "EVOLVE", "card_id": "c014", "target_id": "c061"},
+    {"type": "PLAY_BASIC", "card_id": "c030"},
+    {"type": "USE_ABILITY", "pokemon_id": "c094", "ability_index": 0},
+    {"type": "USE_ABILITY", "pokemon_id": "c046", "ability_index": 0},
+    {"type": "RESPOND_PROMPT", "prompt_id": "q14", "selection": ["c025"]},
+    {"type": "PLAY_TRAINER", "card_id": "c033"},
+    {"type": "RESPOND_PROMPT", "prompt_id": "q15", "selection": ["c011"]},
+    {"type": "ATTACH_ENERGY", "card_id": "c011", "target_id": "c094"},
+    {"type": "PLAY_TRAINER", "card_id": "c013"},
+    {"type": "RESPOND_PROMPT", "prompt_id": "q16", "selection": ["c025"]},
+    {"type": "DECLARE_ATTACK", "attack_index": 0}
+  ],
+  "beforeAttack": [
+    {"type": "USE_ABILITY", "pokemon_id": "c094", "ability_index": 0},
+    {"type": "USE_ABILITY", "pokemon_id": "c046", "ability_index": 0},
+    {"type": "RESPOND_PROMPT", "prompt_id": "q29", "selection": ["c050"]},
+    {"type": "ATTACH_ENERGY", "card_id": "c096", "target_id": "c046"},
+    {"type": "PLAY_TRAINER", "card_id": "c116"},
+    {"type": "RESPOND_PROMPT", "prompt_id": "q30", "selection": ["c018", "c042"]},
+    {"type": "RESPOND_PROMPT", "prompt_id": "q31", "selection": ["c092"]}
+  ]
+}

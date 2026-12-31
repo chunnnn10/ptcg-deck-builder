@@ -1,4 +1,4 @@
-/* Battle Arena v2 Client — Server-authoritative transitions, rich tabletop UX, strict DOM APIs, zero external URLs. */
+/* Battle Arena Client — Server-authoritative transitions, rich tabletop UX, strict DOM APIs, zero external URLs. */
 (() => {
     'use strict';
 
@@ -129,9 +129,7 @@
     let pveLoopToken = 0;
 
     let selectedHandCardId = null;
-    let pinnedInspect = null; // { card, mon, actions }
-    let currentInspect = null;
-    let activeSideTab = 'inspector';
+    let artSources = {};
     let lastRenderedTurnKey = '';
     const seenCardsByName = new Map();
 
@@ -205,12 +203,17 @@
     }
 
     async function request(url, body) {
-        const response = await fetch(url, body === undefined ? { cache: 'no-store' } : {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify(body),
-        });
-        const data = await response.json();
+        let response, data;
+        try {
+            response = await fetch(url, body === undefined ? { cache: 'no-store' } : {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(body),
+            });
+            data = await response.json();
+        } catch {
+            throw new Error('未能讀取伺服器回應，請檢查連線並重新整理。');
+        }
         if (!response.ok) {
             if (url.startsWith('/api/deck/')) {
                 throw new Error('未能載入組牌器牌組，請檢查分享碼及存取權限。');
@@ -232,9 +235,10 @@
         } catch (error) {
             stopAllAi();
             const box = $($('modal').open ? 'modal-error' : 'notice');
-            box.textContent = error instanceof TypeError || error instanceof SyntaxError
-                ? '未能讀取伺服器回應，請檢查連線並重新整理。'
-                : error.message;
+            if (error instanceof TypeError || error instanceof SyntaxError) {
+                console.error(error);
+                box.textContent = '未能更新畫面，請重新整理牌桌。';
+            } else box.textContent = error.message;
             box.hidden = false;
             box.scrollIntoView({ block: 'nearest' });
             return null;
@@ -269,23 +273,44 @@
     $('close').onclick = closeModal;
     $('modal').addEventListener('cancel', closeModal);
 
-    function openDrawer(tab = null) {
-        if (tab) setSideTab(tab);
-        $('side-dock').classList.add('drawer-open');
-        $('drawer-backdrop').hidden = false;
+    const dock = $('side-dock');
+    function openDrawer(tab) {
+        hidePeek();
+        if (!dock.open) dock.showModal();
+        setSideTab(tab);
     }
 
     function closeDrawer() {
-        $('side-dock').classList.remove('drawer-open');
-        $('drawer-backdrop').hidden = true;
+        if (dock.open) dock.close();
     }
 
-    $('mobile-inspector-btn').onclick = () => openDrawer();
+    $('mobile-inspector-btn').onclick = () => openDrawer('log');
     $('close-drawer').onclick = closeDrawer;
-    $('drawer-backdrop').onclick = closeDrawer;
+    dock.addEventListener('click', event => {
+        if (event.target !== dock) return;
+        const rect = dock.getBoundingClientRect();
+        if (event.clientX < rect.left || event.clientX > rect.right ||
+            event.clientY < rect.top || event.clientY > rect.bottom) closeDrawer();
+    });
+
+    const full = $('fullscreen');
+    if (document.fullscreenEnabled) {
+        full.hidden = false;
+        full.onclick = async () => {
+            try {
+                if (document.fullscreenElement) await document.exitFullscreen();
+                else await document.documentElement.requestFullscreen();
+            } catch { full.hidden = true; }
+        };
+        document.addEventListener('fullscreenchange', () => {
+            const on = Boolean(document.fullscreenElement);
+            full.title = on ? '離開全螢幕' : '全螢幕';
+            full.setAttribute('aria-label', full.title);
+            full.replaceChildren(icon(on ? 'fullscreen_exit' : 'fullscreen'));
+        });
+    }
 
     function setSideTab(tab) {
-        activeSideTab = tab;
         const isInspector = tab === 'inspector';
         $('tab-inspector').classList.toggle('active', isInspector);
         $('tab-inspector').setAttribute('aria-selected', String(isInspector));
@@ -294,8 +319,7 @@
         $('inspector-pane').hidden = !isInspector;
         $('log-pane').hidden = isInspector;
         if (!isInspector) {
-            const log = $('log');
-            log.scrollTop = log.scrollHeight;
+            $('log-pane').scrollTop = $('log-pane').scrollHeight;
         }
     }
 
@@ -326,13 +350,14 @@
         return '#8ca3bd';
     }
 
-    function cardFallbackCrest(card) {
-        const st = String(card.supertype || card.card_type || '').toLowerCase();
-        const sub = String(card.trainer_type || card.subtype_label || card.sub_type || '');
-        if (sub.includes('Stadium') || sub.includes('競技')) return 'crest-stadium';
-        if (sub.includes('Tool') || sub.includes('道具')) return 'crest-tool';
-        if (st.includes('trainer') || sub.includes('支援') || sub.includes('物品')) return 'crest-trainer';
-        return 'crest-pokemon';
+    // Visual identity only: the API and rules engine own the actual attributes.
+    function landscape(card, type, isBasicEnergy) {
+        if (isBasicEnergy || card.supertype === 'energy') return 'energy';
+        if (card.supertype === 'trainer' || card.trainer_type) return 'trainer';
+        if (type === 'Water' && /冰|雪|霜|酋雷姆|帕路奇亞/.test(card.name)) return 'ice';
+        return ({ Fire: 'fire', Grass: 'grass', Water: 'water', Lightning: 'storm',
+            Darkness: 'dark', Psychic: 'psychic', Fighting: 'fire', Metal: 'ice',
+            Fairy: 'psychic', Dragon: 'storm' })[type] || 'sky';
     }
 
     function cardLabel(card) {
@@ -353,6 +378,9 @@
 
         const fb = el('div', isBasicEnergy ? 'ptcg-card-fallback energy-face' : 'ptcg-card-fallback');
         fb.style.setProperty('--el-color', color);
+        const art = svgUse(`pa-${landscape(card, firstType, isBasicEnergy)}`);
+        art.classList.add('pa-art');
+        fb.append(art);
 
         if (isBasicEnergy) {
             const [sym] = ELEMENTS[firstType] || ELEMENTS.Special;
@@ -367,9 +395,6 @@
         head.append(el('span', 'fb-name', card.name || '未知卡牌'));
         if (card.hp) head.append(el('span', 'fb-hp', `${card.hp}`));
 
-        const art = el('div', 'fb-art');
-        art.append(svgUse(cardFallbackCrest(card), '0 0 80 80'));
-
         const foot = el('div', 'fb-foot');
         foot.append(el('span', 'fb-kind', card.subtype_label || card.sub_type || '卡牌'));
         const summary = card.attacks?.[0]
@@ -377,7 +402,7 @@
             : (card.abilities?.[0]?.name || card.effect_text || '');
         if (summary) foot.append(el('div', '', summary));
 
-        fb.append(head, art, foot);
+        fb.append(head, foot);
         return fb;
     }
 
@@ -386,8 +411,9 @@
         const fallback = buildCardFallback(card);
         wrap.append(fallback);
 
-        const localUrl = card.image_url || '';
-        const remoteUrl = card.remote_image_url || '';
+        wrap.classList.toggle('foil', Boolean(card.rule_boxes?.length || card.ace_spec));
+        const localUrl = artSources.local === false ? '' : card.image_url || '';
+        const remoteUrl = artSources.remote === false ? '' : card.remote_image_url || '';
         const firstSrc = localUrl || remoteUrl;
 
         if (firstSrc && !card.is_synthetic) {
@@ -395,9 +421,10 @@
             img.alt = card.name || '寶可夢卡牌';
             img.decoding = 'async';
             if (!eager) img.loading = 'lazy';
-            img.src = firstSrc;
+            img.hidden = true;
             img.addEventListener('load', () => {
                 fallback.hidden = true;
+                img.hidden = false;
             });
             img.addEventListener('error', () => {
                 if (remoteUrl && img.src !== remoteUrl && !img.dataset.remoteTried) {
@@ -408,6 +435,7 @@
                     fallback.hidden = false;
                 }
             });
+            img.src = firstSrc;
             wrap.append(img);
         }
         return wrap;
@@ -828,7 +856,6 @@
         }
         const result = await request(`${API}/matches`, data);
         selectedHandCardId = null;
-        pinnedInspect = null;
         lastRenderedTurnKey = '';
         render(result, { animateEvents: result.events });
         window.scrollTo(0, 0);
@@ -840,8 +867,10 @@
 
     $('settings').onclick = () => {
         if (busy) return;
+        cancelDrag?.();
         stopAllAi();
         closeDrawer();
+        hidePeek();
         $('table').hidden = true;
         $('lobby').hidden = false;
         $('resume').hidden = !match;
@@ -866,28 +895,15 @@
     }
 
     // Card Inspector Panel ------------------------------------------------------
-    function renderInspector(card, { mon = null, actions = [], pinned = false } = {}) {
+    function renderInspector(card, { mon = null, actions = [] } = {}) {
+        const pane = $('inspector-content');
+        pane.replaceChildren();
+        $('inspector-pane').scrollTop = 0;
         if (!card) {
-            $('inspector-content').replaceChildren(el('p', 'hint', '將滑鼠移至任意卡牌上，即可查看高清大圖與完整效果。'));
+            pane.append(el('p', 'hint', '點選場上卡牌即可檢視詳情。'));
             return;
         }
-        currentInspect = { card, mon, actions };
         const box = el('div', 'inspector-content');
-
-        if (pinned) {
-            const pinBar = el('div', 'inspector-pin-bar');
-            const pinLbl = el('span', 'row');
-            pinLbl.append(icon('push_pin'), '已鎖定檢視');
-            pinBar.append(
-                pinLbl,
-                button('解除鎖定', () => {
-                    pinnedInspect = null;
-                    renderDefaultInspector();
-                }, 'btn sm quiet')
-            );
-            box.append(pinBar);
-        }
-
         const artWrap = el('div', 'inspector-art-wrap');
         artWrap.append(renderCardFace(card, { eager: true }));
         box.append(artWrap);
@@ -1040,33 +1056,47 @@
         $('inspector-content').replaceChildren(box);
     }
 
-    function hoverInspect(card, mon = null, actions = []) {
-        if (pinnedInspect) return;
-        renderInspector(card, { mon, actions, pinned: false });
+    // A hover preview is visual only, never a second set of stale action buttons.
+    let peekTimer;
+    function hidePeek() {
+        clearTimeout(peekTimer);
+        $('peek').hidden = true;
+        $('peek').replaceChildren();
     }
 
-    function pinInspect(card, mon = null, actions = []) {
-        pinnedInspect = { card, mon, actions };
-        renderInspector(card, { mon, actions, pinned: true });
+    function bindPeek(node, card) {
+        node.addEventListener('pointerenter', event => {
+            if (event.pointerType !== 'mouse' || !matchMedia('(min-width: 961px)').matches) return;
+            hidePeek();
+            peekTimer = setTimeout(() => {
+                if (!node.isConnected || dock.open || $('modal').open || selectedHandCardId) return;
+                const preview = $('peek');
+                preview.classList.toggle('peek-left', event.clientX > window.innerWidth / 2);
+                preview.replaceChildren(renderCardFace(card, { eager: true }), el('strong', '', card.name));
+                const text = card.effect_text || card.abilities?.[0]?.effect || card.attacks?.[0]?.effect;
+                if (text) preview.append(el('p', '', text));
+                preview.hidden = false;
+            }, 320);
+        });
+        node.addEventListener('pointerleave', hidePeek);
+        node.addEventListener('pointerdown', hidePeek);
+    }
+    window.addEventListener('blur', hidePeek);
+
+    function inspect(card, mon = null, actions = []) {
+        renderInspector(card, { mon, actions });
+        openDrawer('inspector');
     }
 
+    // Bind details and legal commands to this response only. An outgoing active
+    // can be null after a KO, or replaced by an entirely different attacker.
     function renderDefaultInspector() {
-        if (pinnedInspect) {
-            renderInspector(pinnedInspect.card, { ...pinnedInspect, pinned: true });
-            return;
-        }
-        if (!match) return;
-        const bottomId = match.viewer_player_id || 'P1';
-        const topId = bottomId === 'P1' ? 'P2' : 'P1';
-        const ownActive = match.view.players[bottomId]?.active;
-        const oppActive = match.view.players[topId]?.active;
-        const target = ownActive || oppActive;
-        if (target) {
-            const actions = ownActive ? pokemonActions(ownActive, bottomId, true) : [];
-            renderInspector(target.card, { mon: target, actions, pinned: false });
-        } else {
-            renderInspector(null);
-        }
+        const own = match.view.players[match.viewer_player_id];
+        const target = own?.active || Object.values(match.view.players).find(p => p.active)?.active;
+        renderInspector(target?.card, {
+            mon: target,
+            actions: own?.active ? pokemonActions(own.active, own.player_id, true) : [],
+        });
     }
 
     // Target Lookup & Direct Manipulation Helpers ------------------------------
@@ -1099,6 +1129,63 @@
         return match.legal_actions.filter((a) => a.card_id === selectedHandCardId);
     }
 
+    // A drag is only a shortcut for clicking a highlighted button. Never infer
+    // legality from card type, resolve an action by coordinates, or submit twice.
+    let cancelDrag = null;
+    function beginDrag(event, card) {
+        if (busy || cancelDrag || !event.isPrimary || event.button !== 0) return;
+        const { pointerId, clientX, clientY } = event;
+        const origin = event.currentTarget;
+        const hand = $('hand');
+        const handlers = new AbortController();
+        const opts = { signal: handlers.signal };
+        let ghost, over;
+        const hit = e => document.elementFromPoint(e.clientX, e.clientY)?.closest('#player button.target-eligible');
+        function finish(e) {
+            if (e && pointerId !== e.pointerId) return;
+            handlers.abort();
+            cancelDrag = null;
+            if (!ghost) return; // Normal tap: the original button handles it.
+            if (hand.hasPointerCapture(pointerId)) hand.releasePointerCapture(pointerId);
+            document.body.classList.remove('is-dragging');
+            over?.classList.remove('drop-hover');
+            ghost.remove();
+            const target = e?.type === 'pointerup' && hit(e);
+            if (target && selectedHandCardId === card.instance_id) target.click();
+            else clearSelection();
+        }
+        function move(e) {
+            if (pointerId !== e.pointerId) return;
+            if (!ghost) {
+                if (Math.hypot(e.clientX - clientX, e.clientY - clientY) < 9) return;
+                if (!origin.isConnected || busy || !e.buttons) return finish();
+                // Capture on the persistent tray before renderBoard replaces the hand.
+                hand.setPointerCapture(pointerId);
+                ghost = el('div', 'lifted-card');
+                ghost.setAttribute('aria-hidden', 'true');
+                ghost.append(renderCardFace(card, { eager: true }));
+                document.body.append(ghost);
+                document.body.classList.add('is-dragging');
+                selectedHandCardId = card.instance_id;
+                renderBoard();
+            }
+            ghost.style.translate = `${e.clientX}px ${e.clientY}px`;
+            const next = hit(e);
+            if (over !== next) {
+                over?.classList.remove('drop-hover');
+                next?.classList.add('drop-hover');
+                over = next;
+            }
+        }
+        cancelDrag = () => finish();
+        document.addEventListener('pointermove', move, opts);
+        document.addEventListener('pointerup', finish, opts);
+        document.addEventListener('pointercancel', finish, opts);
+        document.addEventListener('keydown', e => { if (e.key === 'Escape') finish(); }, opts);
+        hand.addEventListener('lostpointercapture', e => { if (e.target === hand) finish(e); }, opts);
+        window.addEventListener('blur', cancelDrag, opts);
+    }
+
     function clearSelection() {
         if (!selectedHandCardId) return;
         selectedHandCardId = null;
@@ -1106,7 +1193,7 @@
     }
 
     document.addEventListener('keydown', (e) => {
-        if (e.key === 'Escape' && selectedHandCardId && !$('modal').open) {
+        if (e.key === 'Escape' && !cancelDrag && selectedHandCardId && !$('modal').open && !dock.open) {
             clearSelection();
         }
     });
@@ -1127,6 +1214,10 @@
                 return slot;
             }
             const empty = el('div', `${slotCls} empty-slot`);
+            if (isActive) {
+                empty.dataset.playerId = player.player_id;
+                empty.dataset.zone = 'active';
+            }
             empty.append(el('span', '', posLabel));
             return empty;
         }
@@ -1141,14 +1232,14 @@
                 sendCommand(targetAction);
                 return;
             }
-            pinInspect(card, mon, ownActions);
-            if (window.innerWidth <= 960) openDrawer('inspector');
+            inspect(card, mon, ownActions);
         }, cls);
+        slot.title = `${card.name} · HP ${mon.remaining_hp}/${card.hp}`;
         slot.dataset.instanceId = mon.instance_id;
         slot.dataset.playerId = player.player_id;
         slot.dataset.zone = isActive ? 'active' : 'bench';
 
-        slot.addEventListener('mouseenter', () => hoverInspect(card, mon, ownActions));
+        bindPeek(slot, card);
 
         const frame = el('div', 'poke-card-frame');
         frame.append(renderCardFace(card));
@@ -1158,6 +1249,7 @@
         const maxHp = card.hp || 1;
         const pct = Math.max(0, Math.min(100, Math.round((mon.remaining_hp / maxHp) * 100)));
         const hpRow = el('div', 'hp-row');
+        hpOverlay.title = `HP ${mon.remaining_hp}/${card.hp}`;
         hpRow.append(el('span', '', `HP ${mon.remaining_hp}`), el('span', '', `/${card.hp}`));
         const track = el('div', 'hp-bar-track');
         const fill = el('div', `hp-bar-fill${pct <= 28 ? ' low' : pct <= 55 ? ' mid' : ''}`);
@@ -1189,9 +1281,13 @@
         // Attached Energy Orbs
         if (mon.attached_energy?.length) {
             const strip = el('div', 'energy-strip');
-            for (const energy of mon.attached_energy) {
+            const energyCards = mon.attached_energy;
+            const limit = isActive ? 5 : 3;
+            for (const energy of energyCards.slice(0, limit)) {
                 strip.append(pip(energy.types?.[0], energy.name));
             }
+            if (energyCards.length > limit) strip.append(el('span', 'extra-energy', `+${energyCards.length - limit}`));
+            strip.title = energyCards.map(c => c.name).join('、');
             frame.append(strip);
         }
 
@@ -1200,7 +1296,7 @@
                 ? '點此貼能'
                 : targetAction.type === 'EVOLVE'
                     ? '點此進化'
-                    : '點此裝備';
+                    : targetAction.type === 'RESPOND_PROMPT' ? '換上場' : '點此裝備';
             frame.append(el('span', 'target-hint-pill', label));
         }
 
@@ -1214,14 +1310,12 @@
         for (const card of cards) {
             const opt = button('', () => {
                 closeModal();
-                pinInspect(card, null, []);
-                if (window.innerWidth <= 960) openDrawer('inspector');
+                inspect(card);
             }, 'grid-card-opt');
             opt.append(renderCardFace(card), el('span', 'grid-card-label', card.name));
             opt.addEventListener('mouseenter', () => {
                 $('modal-preview').textContent = `${card.name} · ${cardLabel(card)}${card.effect_text ? ` — ${card.effect_text}` : ''}`;
                 $('modal-preview').hidden = false;
-                hoverInspect(card, null, []);
             });
             list.append(opt);
         }
@@ -1229,8 +1323,20 @@
         openModal(`${player.name} · 棄牌區（${cards.length} 張）`, list);
     }
 
+    // Only bypass the prompt dialog when every legal choice is a visible own
+    // bench slot. Optional switches, multi-choice and hidden prompts keep it.
+    function boardPromotion() {
+        const action = match.legal_actions.find(a => a.type === 'RESPOND_PROMPT');
+        const player = match.view.players[match.viewer_player_id];
+        if (action?.prompt_type !== 'CHOOSE_PROMOTION' || !player || player.active ||
+            action.player_id !== player.player_id || action.allow_pass || action.min_select !== 1 ||
+            action.max_select !== 1 || !action.options.length ||
+            !action.options.every(o => player.bench.some(m => m.instance_id === o.id))) return null;
+        return action;
+    }
+
     function renderField(container, player, isOwnSide) {
-        const isCurrentTurn = match.view.active_player === player.player_id && match.view.phase !== 'GAME_OVER';
+        const isCurrentTurn = (match.status.waiting_for || match.view.active_player) === player.player_id && match.view.phase !== 'GAME_OVER';
 
         // Player HUD strip
         const hud = el('div', 'player-hud');
@@ -1256,10 +1362,12 @@
             fan.append(cardsWrap);
             hud.append(fan);
         } else {
-            hud.append(el('small', '', `手牌 ${player.hand_count} 張 · 已拿獎賞 ${player.prizes_taken} 張`));
+            const counters = el('small', '', `手牌 ${player.hand_count} 張`);
+            counters.append(el('span', 'prizes-taken', ` · 已拿獎賞 ${player.prizes_taken} 張`));
+            hud.append(counters);
         }
 
-        // Prize 2x3 grid
+        // Prize rail
         const prizeZone = el('div', 'prize-zone');
         prizeZone.dataset.prizeOwner = player.player_id;
         prizeZone.append(el('span', 'zone-caption', `獎賞 ${player.prize_count}/6`));
@@ -1283,12 +1391,20 @@
             }
         }
 
+        const promotion = isOwnSide && boardPromotion();
+        if (promotion) {
+            for (const { id } of promotion.options) {
+                eligibleByTarget.set(id, { type: 'RESPOND_PROMPT', prompt_id: promotion.prompt_id, selection: [id] });
+            }
+        }
+
         // Active + Bench
         const coreLanes = el('div', 'core-lanes');
         const activeRow = el('div', 'active-row');
         activeRow.append(renderPokemonSlot(player.active, player, 0, eligibleByTarget, false));
 
         const benchRow = el('div', 'bench-row');
+        benchRow.style.setProperty('--slots', player.max_bench_size);
         for (let i = 0; i < player.max_bench_size; i++) {
             const mon = player.bench[i] || null;
             const allowBasicSlot = canPlaceBasic && !mon && i === player.bench.length;
@@ -1317,7 +1433,7 @@
         if (topDiscard) {
             discardBtn.append(renderCardFace(topDiscard, { compact: true }));
             discardBtn.append(el('span', 'pile-count-badge', String(player.discard.length)));
-            discardBtn.addEventListener('mouseenter', () => hoverInspect(topDiscard, null, []));
+            bindPeek(discardBtn, topDiscard);
         } else {
             discardBtn.textContent = '棄牌 0';
         }
@@ -1355,27 +1471,30 @@
         const hasTargets = actions.some((a) => a.target_id);
         const isBasic = actions[0].type === 'PLAY_BASIC';
         const hintText = hasTargets
-            ? `已選擇「${card.name}」— 請直接點選牌桌上高亮發光的目標寶可夢`
+            ? `「${card.name}」· 點選發光目標`
             : isBasic
-                ? `已選擇基礎寶可夢「${card.name}」— 點選高亮備戰格或按右側按鈕上場`
-                : `已選擇「${card.name}」— 可在右側檢視完整效果，確認後立即使用`;
+                ? `「${card.name}」· 選擇備戰格`
+                : `使用「${card.name}」？`;
 
         const hintWrap = el('span', 'row');
         hintWrap.append(icon(hasTargets || isBasic ? 'target' : 'auto_awesome'), hintText);
         const controls = el('div', 'target-banner-actions');
         if (!hasTargets) {
             controls.append(button(
-                isBasic ? `放上備戰區 · ${card.name}` : `立即使用 · ${card.name}`,
+                isBasic ? '上場' : '使用',
                 () => sendCommand(actions[0]),
                 'btn sm emerald'
             ));
         }
-        controls.append(button('取消', clearSelection, 'btn sm quiet'));
+        controls.append(button('詳情', () => inspect(card, null, actions), 'btn sm quiet'),
+            button('取消', clearSelection, 'btn sm quiet'));
         banner.replaceChildren(hintWrap, controls);
     }
 
-    function renderHand(player) {
+    function renderHand(player, drawn) {
         const container = $('hand');
+        const oldTray = container.querySelector('.hand-tray');
+        const oldScroll = { x: oldTray?.scrollLeft || 0, y: oldTray?.scrollTop || 0 };
         container.replaceChildren();
         if (!player?.hand) {
             container.hidden = true;
@@ -1384,13 +1503,10 @@
         container.hidden = false;
 
         const header = el('div', 'hand-header');
-        header.append(
-            el('h2', '', `我的手牌 · ${player.hand.length} 張`),
-            el('small', '', '懸停看大圖 · 點擊發光手牌可直接操作或指定場上目標')
-        );
-
+        header.append(icon('style'), el('h2', '', `手牌 ${player.hand.length}`));
         const tray = el('div', 'hand-tray');
-        for (const card of player.hand) {
+        const middle = (player.hand.length - 1) / 2;
+        for (const [index, card] of player.hand.entries()) {
             const actions = match.legal_actions.filter((a) => a.card_id === card.instance_id);
             const playable = actions.length > 0;
             const selected = selectedHandCardId === card.instance_id;
@@ -1398,8 +1514,7 @@
 
             const btn = button('', () => {
                 if (!playable) {
-                    pinInspect(card, null, []);
-                    if (window.innerWidth <= 960) openDrawer('inspector');
+                    inspect(card);
                     return;
                 }
                 const hasTargets = actions.some((a) => a.target_id);
@@ -1412,11 +1527,21 @@
                     return;
                 }
                 selectedHandCardId = card.instance_id;
-                pinInspect(card, null, actions);
                 renderBoard();
             }, cls);
 
-            btn.addEventListener('mouseenter', () => hoverInspect(card, null, actions));
+            if (actions.some(a => a.target_id || a.type === 'PLAY_BASIC')) {
+                btn.classList.add('movable');
+                btn.addEventListener('pointerdown', e => beginDrag(e, card));
+                btn.addEventListener('dragstart', e => e.preventDefault());
+            }
+            btn.dataset.instanceId = card.instance_id;
+            btn.setAttribute('aria-pressed', String(selected));
+            btn.classList.toggle('just-drawn', Boolean(drawn?.has(card.instance_id)));
+            const offset = (index - middle) / Math.max(3, middle);
+            btn.style.setProperty('--fan', offset);
+            btn.style.setProperty('--arc', offset ** 2);
+            bindPeek(btn, card);
             if (playable) {
                 btn.append(el('span', 'hand-action-pill', SHORT_HAND_ACTION[actions[0].type] || '可用'));
             }
@@ -1425,6 +1550,8 @@
         }
 
         container.append(header, tray);
+        tray.scrollLeft = oldScroll.x;
+        tray.scrollTop = oldScroll.y;
     }
 
     function buildActionButton(action) {
@@ -1461,9 +1588,7 @@
                 if (preview.will_ko) btn.append(el('span', 'ko-tag', '一擊擊倒'));
                 btn.title = `${atk.name}：${preview.modifier_text || `預估傷害 ${preview.estimated_damage}`}`;
             }
-            btn.addEventListener('mouseenter', () => {
-                if (player.active) hoverInspect(player.active.card, player.active, pokemonActions(player.active, player.player_id, true));
-            });
+            bindPeek(btn, player.active.card);
             return btn;
         }
 
@@ -1489,6 +1614,7 @@
         } else if (kind === 'CONCEDE') {
             btn.append(icon('flag'), '認輸');
             btn.classList.add('danger');
+            btn.setAttribute('aria-label', '認輸');
         } else {
             btn.textContent = COMMANDS[kind] || kind;
         }
@@ -1502,6 +1628,13 @@
         const right = el('div', 'action-dock-right');
 
         const promptAction = match.legal_actions.find((a) => a.type === 'RESPOND_PROMPT');
+        if (boardPromotion()) {
+            const hint = el('strong', 'promote-hint');
+            hint.append(icon('swap_vert'), '請點選發光的備戰寶可夢上場');
+            left.append(hint, button('查看清單', () => promptModal(promptAction), 'btn sm quiet'));
+            dock.append(left);
+            return;
+        }
         if (promptAction) {
             const pBtn = button(`繼續回應提示：${promptAction.title_zh || PROMPTS[promptAction.prompt_type]}`, () => promptModal(promptAction), 'btn primary');
             pBtn.prepend(icon('fact_check'));
@@ -1550,7 +1683,7 @@
         if (!left.children.length && !right.children.length) {
             const actor = match.status.waiting_for;
             if (!actor) {
-                left.append(el('span', 'hint', '對局已結束，可在右側匯出或驗證決定性重播。'));
+                left.append(el('span', 'hint', '對局結束。可在「對戰紀錄」匯出或驗證重播。'));
             } else if (match.mode === 'hotseat') {
                 left.append(button(`切換至 ${actor} 視角操作`, () => switchView(actor), 'btn primary'));
             } else if (match.mode === 'pve' || match.mode === 'solo_practice') {
@@ -1565,7 +1698,8 @@
         if (right.children.length) dock.append(right);
     }
 
-    function renderBoard() {
+    function renderBoard(drawn) {
+        hidePeek();
         const view = match.view;
         const bottomId = match.viewer_player_id || 'P1';
         const topId = bottomId === 'P1' ? 'P2' : 'P1';
@@ -1587,13 +1721,12 @@
         if (stadium) {
             const useAction = match.legal_actions.filter((a) => a.type === 'USE_STADIUM');
             const chip = button('', () => {
-                pinInspect(stadium, null, useAction);
-                if (window.innerWidth <= 960) openDrawer('inspector');
+                inspect(stadium, null, useAction);
             }, 'stadium-chip');
             const thumb = el('span', 'stadium-thumb');
             thumb.append(renderCardFace(stadium, { compact: true }));
             chip.append(thumb, el('span', '', `競技場 · ${stadium.name}`));
-            chip.addEventListener('mouseenter', () => hoverInspect(stadium, null, useAction));
+            bindPeek(chip, stadium);
             stadiumZone.replaceChildren(chip);
         } else {
             const empty = el('span', 'stadium-empty');
@@ -1603,12 +1736,13 @@
 
         const { waiting_for: actor, bot_pending: bot } = match.status;
         const actorName = actor ? (view.players[actor]?.name || actor) : '';
-        const task = view.pending_prompt ? (PROMPTS[view.pending_prompt.prompt_type] || '等待選擇') : '行動中';
+        $('table').classList.toggle('awaiting-promotion', Boolean(boardPromotion()));
+        const task = boardPromotion() ? '選擇上場' : view.pending_prompt ? (PROMPTS[view.pending_prompt.prompt_type] || '等待選擇') : '行動中';
         $('status').textContent = actor ? `${bot ? '[AI] ' : ''}${actorName} · ${task}` : '對局結束';
 
         renderTargetBanner(bottomPlayer);
         renderActionDock(bottomPlayer);
-        renderHand(bottomPlayer);
+        renderHand(bottomPlayer, drawn);
     }
 
     // Prompt Modal (Card-Art Grid) ---------------------------------------------
@@ -1679,7 +1813,6 @@
                     const effect = cardObj.effect_text || cardObj.abilities?.[0]?.effect || cardObj.attacks?.[0]?.effect || '';
                     $('modal-preview').textContent = `${cardObj.name}（${cardLabel(cardObj)}）${effect ? `：${effect}` : ''}`;
                     $('modal-preview').hidden = false;
-                    hoverInspect(cardObj, target?.mon || null, []);
                 });
             } else {
                 const label = opt.label || (kind === 'CHOOSE_OPTION' ? `${opt.id} 個` : `選項 ${list.children.length + 1}`);
@@ -1696,7 +1829,8 @@
     // Rich Structured Battle Log -----------------------------------------------
     function renderLog(events) {
         const log = $('log');
-        const wasAtBottom = log.scrollHeight - log.scrollTop - log.clientHeight < 40;
+        const scroller = $('log-pane');
+        const wasAtBottom = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 40;
         log.replaceChildren();
         $('log-count').textContent = String(events.length);
 
@@ -1728,8 +1862,7 @@
                         image_url: ev.image_url || '',
                         remote_image_url: ev.remote_image_url || '',
                     };
-                    pinInspect(found, null, []);
-                    setSideTab('inspector');
+                    inspect(found);
                 }, 'log-card-chip');
                 meta.append(chip);
             }
@@ -1748,7 +1881,7 @@
             log.append(li);
         }
 
-        if (wasAtBottom) log.scrollTop = log.scrollHeight;
+        if (wasAtBottom) scroller.scrollTop = scroller.scrollHeight;
     }
 
     // Animations & Visual Feedback ---------------------------------------------
@@ -1783,6 +1916,33 @@
         window.setTimeout(() => fx.remove(), 1050);
     }
 
+    // Take geometry only from the public board; never animate out of an
+    // opponent's concealed hand. The engine already committed the swap.
+    function promotedCards(data) {
+        if (matchMedia('(prefers-reduced-motion: reduce)').matches) return [];
+        const moves = [];
+        for (const player of Object.values(data.view.players)) {
+            const id = player.active?.instance_id;
+            if (!id) continue;
+            const from = document.querySelector(`.bench-slot[data-instance-id="${CSS.escape(id)}"]`);
+            if (from) moves.push({ id, rect: from.getBoundingClientRect() });
+        }
+        return moves;
+    }
+
+    function animatePromotion({ id, rect }) {
+        const card = document.querySelector(`.active-slot[data-instance-id="${CSS.escape(id)}"]`);
+        if (!card || !rect.width) return;
+        const to = card.getBoundingClientRect();
+        const dx = rect.x - to.x + (rect.width - to.width) / 2;
+        const dy = rect.y - to.y + (rect.height - to.height) / 2;
+        card.animate([
+            { transform: `translate(${dx}px, ${dy}px) scale(${rect.width / to.width})` },
+            { transform: `translate(${dx * .33}px, ${dy * .33}px) scale(1.09) rotateZ(-4deg)` },
+            { transform: 'none' },
+        ], { duration: 360, easing: 'cubic-bezier(.16,.62,.34,1)' });
+    }
+
     function triggerAnimations(events) {
         if (!Array.isArray(events) || !events.length || !match) return;
         const bottomId = match.viewer_player_id || 'P1';
@@ -1799,6 +1959,7 @@
                 const slot = findSlotForEvent(ev);
                 if (slot) {
                     slot.classList.add('anim-hit-shake');
+                    if (!slot.classList.contains('empty-slot')) spawnFloatingFx(slot, '', 'fx-impact');
                     window.setTimeout(() => slot.classList.remove('anim-hit-shake'), 520);
                     if (ev.amount) spawnFloatingFx(slot, `-${ev.amount}`, 'fx-float');
                 }
@@ -1807,7 +1968,7 @@
                 if (slot && ev.amount) spawnFloatingFx(slot, `+${ev.amount}`, 'fx-float heal');
             } else if (ev.type === 'KNOCK_OUT') {
                 const slot = document.querySelector(`.poke-slot[data-player-id="${CSS.escape(ev.player_id || '')}"][data-zone="${CSS.escape(ev.target_zone || 'active')}"]`);
-                spawnFloatingFx(slot || $('player'), '氣絕 KO！', 'fx-ko');
+                spawnFloatingFx(slot || $(ev.player_id === bottomId ? 'player' : 'opponent'), '氣絕 KO！', 'fx-ko');
             } else if (ev.type === 'EVOLVE') {
                 const slot = findSlotForEvent(ev);
                 if (slot) {
@@ -1836,8 +1997,24 @@
 
     // Core Render & Server Command Flow ----------------------------------------
     function render(data, { animateEvents = null, skipAutoPrompt = false } = {}) {
+        cancelDrag?.();
         closeModal();
         const isNewMatch = data.match_id !== match?.match_id;
+        const viewer = data.viewer_player_id;
+        const changedSide = viewer !== match?.viewer_player_id;
+        if (isNewMatch || changedSide) {
+            seenCardsByName.clear();
+            $('hand').replaceChildren();
+        }
+        const moves = !isNewMatch && !changedSide && animateEvents ? promotedCards(data) : [];
+        const drawn = new Set();
+        if (viewer && !isNewMatch && !changedSide && animateEvents?.length) {
+            const previous = new Set(match.view.players[viewer].hand?.map(c => c.instance_id));
+            for (const c of data.view.players[viewer].hand || []) {
+                if (!previous.has(c.instance_id)) drawn.add(c.instance_id);
+            }
+        }
+        if (isNewMatch || changedSide || data.view.pending_prompt?.player_id === viewer) closeDrawer();
         match = data;
         const { view, mode } = match;
         const over = view.phase === 'GAME_OVER';
@@ -1880,17 +2057,18 @@
 
         // Turn switch banner
         const turnKey = `${match.match_id}:${view.turn_number}:${view.active_player}:${view.phase}`;
-        if (view.phase === 'MAIN' && turnKey !== lastRenderedTurnKey) {
+        if (view.phase === 'MAIN' && turnKey !== lastRenderedTurnKey && !boardPromotion()) {
             lastRenderedTurnKey = turnKey;
             const bottomId = match.viewer_player_id || 'P1';
             const isMine = view.active_player === bottomId;
-            const label = isMine
+            const label = !match.viewer_player_id ? $('toolbar-turn').textContent : isMine
                 ? `輪到你的回合！第 ${view.turn_number} 回合`
                 : `${view.players[view.active_player]?.name || view.active_player} 的回合 · 第 ${view.turn_number} 回合`;
             showTurnBanner(label, !isMine);
         }
 
-        renderBoard();
+        renderBoard(drawn);
+        moves.forEach(animatePromotion);
         renderLog(view.event_log || []);
         renderDefaultInspector();
 
@@ -1899,7 +2077,7 @@
         }
 
         const promptAction = match.legal_actions.find((a) => a.type === 'RESPOND_PROMPT');
-        if (promptAction && !skipAutoPrompt) {
+        if (promptAction && !skipAutoPrompt && !boardPromotion()) {
             promptModal(promptAction);
         }
 
@@ -1909,7 +2087,8 @@
     }
 
     function sendCommand(command) {
-        selectedHandCardId = null;
+        if (busy) return;
+        closeDrawer();
         return run(async () => {
             const autoStep = (match.mode === 'pve' || match.mode === 'solo_practice') && aiSpeed === 'instant';
             const data = await request(`${matchUrl()}/actions`, {
@@ -1918,6 +2097,7 @@
                 command,
                 auto_step_bot: autoStep,
             });
+            selectedHandCardId = null;
             render(data, { animateEvents: data.events });
             maybeStartPveAiLoop();
         });
@@ -1984,10 +2164,10 @@
     function switchView(viewer) {
         stopAllAi();
         selectedHandCardId = null;
-        pinnedInspect = null;
         return run(async () => {
             const data = await request(`${matchUrl()}?viewer=${encodeURIComponent(viewer)}`);
             render(data);
+            maybeStartPveAiLoop();
         });
     }
 
@@ -2080,6 +2260,7 @@
             request(`${API}/public-decks`).catch(() => ({ decks: [] })),
         ]);
 
+        artSources = demoRes.art_sources || {};
         demoDecks = demoRes.decks || [];
         workspaceInfo = wsRes || { authenticated: false, username: null, decks: [] };
         publicDecks = pubRes?.decks || [];
