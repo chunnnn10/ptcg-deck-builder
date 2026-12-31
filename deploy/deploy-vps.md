@@ -41,7 +41,7 @@ rsync -avz --delete \
   ./ user@YOUR_VPS:/opt/ptcg/
 ```
 
-For automated deployments, `.github/workflows/deploy.yml` is the canonical deployment workflow (configured via GitHub Actions Secrets: `VPS_HOST`, `VPS_PORT`, `VPS_USER`, `VPS_PATH`, `VPS_SSH_KEY`).
+For automated deployments each host runs a pull-deploy systemd timer: every minute it checks `origin/main`, and when the SHA changes it dumps the database, resets the checkout, rebuilds the production compose stack and waits for `/api/ready`. See `deploy/auto-deploy.md` (script: `deploy/auto-deploy.sh`, units: `deploy/ptcg-autodeploy.{service,timer}`). No inbound SSH or GitHub Actions secrets are required; the host only needs outbound access to GitHub.
 
 For legacy manual Windows syncs (deprecated), `deploy/sync-code-to-vps.bat` / `deploy/sync-code-to-vps.ps1` requires setting `VPS_HOST` and `VPS_USER` (and optionally `VPS_PORT`, `VPS_PATH`) in your environment first; it syncs code only, excludes `data/` and local secrets, then rebuilds `ptcg-web` on the VPS.
 

@@ -3,9 +3,9 @@
 DEPRECATED manual VPS deployment helper.
 
 .DESCRIPTION
-DEPRECATED: `.github/workflows/deploy.yml` is the canonical deployment workflow
-and deploys automatically from GitHub Actions using encrypted Secrets
-(`VPS_HOST`, `VPS_PORT`, `VPS_USER`, `VPS_PATH`, `VPS_SSH_KEY`).
+DEPRECATED: hosts now auto-deploy with the pull-deploy timer (deploy/auto-deploy.md)
+The old GitHub Actions SSH workflow was removed with the dead Singapore VPS.
+See deploy/auto-deploy.md instead.
 
 If a manual Windows/WSL sync is still required, set the following environment
 variables before running this script:

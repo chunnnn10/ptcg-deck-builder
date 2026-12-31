@@ -1,0 +1,11 @@
+[Unit]
+Description=PTCG deck builder pull-deploy (check origin/main)
+After=network-online.target docker.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+EnvironmentFile=/etc/ptcg-autodeploy.env
+ExecStart=/usr/local/bin/ptcg-autodeploy
+TimeoutStartSec=900
+Nice=10
