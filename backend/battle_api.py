@@ -28,7 +28,11 @@ else:  # gunicorn --chdir backend app:app
 
 
 ROOT = Path(__file__).resolve().parents[1]
-CONTRACT_DIRS = tuple(base / 'outputs' / VERSION for base in (ROOT, ROOT.parent, ROOT.parent.parent))
+DEFAULT_CONTRACT_DIR = ROOT / 'data' / 'battle-contract' / VERSION
+CONTRACT_DIRS = (
+    DEFAULT_CONTRACT_DIR,
+    *(base / 'outputs' / VERSION for base in (ROOT, ROOT.parent, ROOT.parent.parent)),
+)
 FIXTURE = ROOT / 'backend/eval/fixtures/real_cards.json'
 DEMO_IDS = ('fire', 'water')
 DEMO_DESCRIPTIONS = {
@@ -54,22 +58,67 @@ class BattleError(ValueError):
         self.errors = errors or [{'code': code, 'message': message}]
 
 
-def _load_cards() -> tuple[core.CardCatalog, tuple[list[core.DeckEntry], ...]]:
-    configured = os.environ.get('PTCG_BATTLE_CONTRACT_DIR')
+def _manifest_signature(path: Path) -> tuple[int, int, int] | None:
+    try:
+        st = (path / 'cards-manifest.json').stat()
+        return (st.st_ino, st.st_mtime_ns, st.st_size)
+    except OSError:
+        return None
+
+
+def _contract_search_paths() -> list[Path]:
+    configured = (os.environ.get('PTCG_BATTLE_CONTRACT_DIR') or '').strip()
     paths = ([Path(configured)] if configured else []) + list(CONTRACT_DIRS)
-    for path in dict.fromkeys(paths):
+    return list(dict.fromkeys(paths))
+
+
+def _load_contract_dir(path: Path) -> tuple[core.CardCatalog, tuple[list[core.DeckEntry], ...], dict]:
+    sig = _manifest_signature(path)
+    catalog = core.CardCatalog.from_contract_dir(path)
+    decks = core.build_demo_decks(catalog)
+    meta = {
+        'source': 'contract',
+        'is_fallback_fixture': False,
+        'contract_path': path,
+        'contract_sig': sig,
+    }
+    return catalog, decks, meta
+
+
+def _load_cards() -> tuple[core.CardCatalog, tuple[list[core.DeckEntry], ...], dict, dict[Path, tuple[int, int, int]]]:
+    logger = logging.getLogger(__name__)
+    paths = _contract_search_paths()
+    failed_sigs: dict[Path, tuple[int, int, int]] = {}
+    for path in paths:
         if not path.is_dir():
             continue
+        sig = _manifest_signature(path)
         try:
-            catalog = core.CardCatalog.from_contract_dir(path)
-            return catalog, core.build_demo_decks(catalog)
+            catalog, decks, meta = _load_contract_dir(path)
+            return catalog, decks, meta, failed_sigs
         except (OSError, ValueError, KeyError, TypeError, AttributeError):
-            logging.getLogger(__name__).warning('Invalid battle contract: %s', path, exc_info=True)
+            if sig is not None:
+                failed_sigs[path] = sig
+            logger.warning('Invalid battle contract: %s', path, exc_info=True)
     try:
         catalog = core.CardCatalog.from_real_cards_json(FIXTURE)
-        return catalog, core.build_demo_decks(catalog)
+        decks = core.build_demo_decks(catalog)
     except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
         raise BattleError('catalog_unavailable', '無法載入離線卡牌資料。') from exc
+    checked = ', '.join(str(p) for p in paths) or '(none)'
+    logger.warning(
+        'No valid battle contract found (checked: %s); falling back to dev fixture %s '
+        '(%d logical cards, %d printings). Decks with cards outside the fixture will fail '
+        'with unknown_card. Run scripts/export_battle_contract.py or set PTCG_BATTLE_CONTRACT_DIR.',
+        checked, FIXTURE, len(catalog.core), len(catalog.printings),
+    )
+    meta = {
+        'source': 'dev_fixture',
+        'is_fallback_fixture': True,
+        'contract_path': None,
+        'contract_sig': None,
+    }
+    return catalog, decks, meta, failed_sigs
 
 
 # Phase 3A raises a fail-fast DeckValidationError. Report a localized error for
@@ -115,6 +164,7 @@ class _Match:
     mode: str
     state: core.MatchState
     auto_step_bot: bool
+    engine: core.BattleEngine
     lock: threading.Lock = field(default_factory=threading.Lock)
     users: int = 0  # includes queued requests; don't evict a table in use
 
@@ -128,8 +178,11 @@ class BattleMatchService:
         self.max_matches = max_matches
         self._matches: OrderedDict[str, _Match] = OrderedDict()
         self._lock = threading.Lock()
+        self._catalog_lock = threading.Lock()
         self._engine: core.BattleEngine | None = None
         self._demos: dict[str, list[core.DeckEntry]] = {}
+        self._catalog_meta: dict = {}
+        self._failed_reload_sigs: dict[Path, tuple[int, int, int]] = {}
         self.art_files: dict[str, Path] = {}
 
     def _mount_scans(self, catalog: core.CardCatalog) -> None:
@@ -186,15 +239,90 @@ class BattleMatchService:
                     entries.append(core.DeckEntry(c.logical_card_key, pid, c.count))
             self._demos[deck_id] = core.validate_deck(entries, catalog)
 
+    def _apply_loaded(self, catalog: core.CardCatalog, decks: tuple[list[core.DeckEntry], ...], meta: dict) -> None:
+        self._demos = dict(zip(DEMO_IDS, decks))
+        self.art_files = {}
+        self._mount_scans(catalog)
+        self._catalog_meta = meta
+        self._engine = core.BattleEngine(catalog)
+
+    def _maybe_reload_catalog_locked(self) -> None:
+        logger = logging.getLogger(__name__)
+        meta = self._catalog_meta
+        if meta.get('source') == 'contract':
+            path = meta.get('contract_path')
+            if path is None:
+                return
+            current_sig = _manifest_signature(path)
+            if current_sig is None or current_sig == meta.get('contract_sig'):
+                return
+            if self._failed_reload_sigs.get(path) == current_sig:
+                return
+            try:
+                catalog, decks, new_meta = _load_contract_dir(path)
+            except (OSError, ValueError, KeyError, TypeError, AttributeError):
+                self._failed_reload_sigs[path] = current_sig
+                logger.warning('Failed to reload updated battle contract at %s; keeping previous catalog',
+                               path, exc_info=True)
+                return
+            self._failed_reload_sigs.pop(path, None)
+            self._apply_loaded(catalog, decks, new_meta)
+            logger.info('Reloaded battle contract from %s (%d logical cards, %d printings)',
+                        path, len(catalog.core), len(catalog.printings))
+            return
+
+        # Currently on dev_fixture: upgrade automatically if a valid contract appears on disk.
+        for path in _contract_search_paths():
+            if not path.is_dir():
+                continue
+            current_sig = _manifest_signature(path)
+            if current_sig is None or self._failed_reload_sigs.get(path) == current_sig:
+                continue
+            try:
+                catalog, decks, new_meta = _load_contract_dir(path)
+            except (OSError, ValueError, KeyError, TypeError, AttributeError):
+                self._failed_reload_sigs[path] = current_sig
+                logger.warning('Invalid battle contract at %s; remaining on dev fixture',
+                               path, exc_info=True)
+                continue
+            self._failed_reload_sigs.pop(path, None)
+            self._apply_loaded(catalog, decks, new_meta)
+            logger.info('Upgraded battle catalog from dev fixture to contract %s (%d logical cards, %d printings)',
+                        path, len(catalog.core), len(catalog.printings))
+            return
+
+    def _ensure_engine_locked(self) -> core.BattleEngine:
+        if self._engine is None:
+            catalog, decks, meta, failed_sigs = _load_cards()
+            self._failed_reload_sigs = failed_sigs
+            self._apply_loaded(catalog, decks, meta)
+        else:
+            self._maybe_reload_catalog_locked()
+        return self._engine
+
+    def _snapshot_catalog(self) -> tuple[core.BattleEngine, dict[str, list[core.DeckEntry]], dict]:
+        with self._catalog_lock:
+            engine = self._ensure_engine_locked()
+            return engine, dict(self._demos), dict(self._catalog_meta)
+
     @property
     def engine(self) -> core.BattleEngine:
-        with self._lock:
-            if self._engine is None:
-                catalog, decks = _load_cards()
-                self._demos = dict(zip(DEMO_IDS, decks))
-                self._mount_scans(catalog)
-                self._engine = core.BattleEngine(catalog)
-            return self._engine
+        with self._catalog_lock:
+            return self._ensure_engine_locked()
+
+    @property
+    def catalog_meta(self) -> dict:
+        with self._catalog_lock:
+            self._ensure_engine_locked()
+            return dict(self._catalog_meta)
+
+    def reload_catalog(self) -> dict:
+        """Force reload of the battle catalog from disk (contract or dev fixture)."""
+        with self._catalog_lock:
+            catalog, decks, meta, failed_sigs = _load_cards()
+            self._failed_reload_sigs = failed_sigs
+            self._apply_loaded(catalog, decks, meta)
+            return dict(self._catalog_meta)
 
     def _store(self, match: _Match) -> None:
         with self._lock:
@@ -224,11 +352,12 @@ class BattleMatchService:
                 match.users -= 1
 
     def demo_decks(self) -> dict:
-        catalog = self.engine.catalog
+        engine, demos, meta = self._snapshot_catalog()
+        catalog = engine.catalog
         decks = []
         for key, name in zip(DEMO_IDS, core.DEMO_DECK_NAMES):
             cards = []
-            for entry in self._demos[key]:
+            for entry in demos[key]:
                 row = catalog.get_core(entry.logical_card_key)
                 loc = catalog.get_locale(entry.logical_card_key)
                 printing = catalog.get_printing(entry.printing_id)
@@ -276,16 +405,23 @@ class BattleMatchService:
         # known-missing sources without changing card IDs or replay data.
         art = {'local': (ROOT / 'data/images').is_dir(),
                'remote': os.environ.get('PTCG_BATTLE_REMOTE_ART', '1') != '0'}
-        return {'decks': decks, 'art_sources': art, 'catalog': {'schema_version': VERSION,
-                'logical_card_count': len(catalog.core), 'printing_count': len(catalog.printings)}}
+        return {'decks': decks, 'art_sources': art, 'catalog': {
+            'schema_version': VERSION,
+            'logical_card_count': len(catalog.core),
+            'printing_count': len(catalog.printings),
+            'source': meta.get('source', 'dev_fixture'),
+            'is_fallback_fixture': bool(meta.get('is_fallback_fixture', False)),
+        }}
 
-    def _deck(self, spec: dict, catalog: core.CardCatalog) -> list[core.DeckEntry]:
+    def _deck(self, spec: dict, catalog: core.CardCatalog, *,
+              demos: dict[str, list[core.DeckEntry]] | None = None) -> list[core.DeckEntry]:
         if not isinstance(spec, dict) or len(spec.keys() & {'demo_id', 'cards', 'deck_text'}) != 1:
             raise core.DeckValidationError('Invalid deck')
         if 'demo_id' in spec:
             if spec['demo_id'] not in DEMO_IDS:
                 raise core.DeckValidationError('Unknown demo')
-            return self._demos[spec['demo_id']]
+            source_demos = self._demos if demos is None else demos
+            return source_demos[spec['demo_id']]
         if 'deck_text' in spec:
             text = spec['deck_text']
             if not isinstance(text, str) or len(text) > 32768 or any(len(s) > 512 for s in text.splitlines()):
@@ -312,16 +448,22 @@ class BattleMatchService:
             return core.adapt_deck_builder_payload({'cards': cleaned}, catalog)
         return core.adapt_deck_builder_payload(spec, catalog)
 
-    def _decks(self, data: dict, catalog: core.CardCatalog) -> list[list[core.DeckEntry]]:
+    def _decks(self, data: dict, catalog: core.CardCatalog, *,
+               demos: dict[str, list[core.DeckEntry]] | None = None,
+               is_fallback_fixture: bool = False) -> list[list[core.DeckEntry]]:
         decks, errors = [], []
         for i, default in enumerate(DEMO_IDS, 1):
             field_name = f'deck{i}'
             try:
-                decks.append(self._deck(data.get(field_name, {'demo_id': default}), catalog))
+                decks.append(self._deck(data.get(field_name, {'demo_id': default}), catalog, demos=demos))
             except ValueError as exc:
+                unknown_msg = (
+                    '找不到卡牌，請檢查卡名、編號及離線卡池（目前僅載入開發測試卡池，尚未匯出完整資料庫卡池）。'
+                    if is_fallback_fixture else '找不到卡牌，請檢查卡名、編號及離線卡池。'
+                )
                 code, message = next((detail for prefix, detail in _DECK_ERRORS.items()
                                       if str(exc).startswith(prefix)),
-                                     ('unknown_card', '找不到卡牌，請檢查卡名、編號及離線卡池。'))
+                                     ('unknown_card', unknown_msg))
                 if code == 'copy_limit':
                     message = f'「{str(exc).partition(": ")[2]}」超過同名卡 4 張上限。'
                 errors.append({'field': field_name, 'code': code, 'message': message})
@@ -338,7 +480,7 @@ class BattleMatchService:
         if mode in ('pve', 'solo_practice') and viewer == 'P2':
             raise BattleError('forbidden', '對戰 AI 時不可查看對手視角。')
         player_id = None if viewer == 'spectator' else viewer
-        view = self.engine.project_view(state, player_id)
+        view = match.engine.project_view(state, player_id)
         actions = view.pop('legal_actions')
         actor = _actor(state)
         result = {'match_id': state.match_id, 'mode': mode, 'viewer_player_id': player_id,
@@ -354,7 +496,7 @@ class BattleMatchService:
     def _advance(self, match: _Match, state: core.MatchState, limit: int, viewer=None) -> dict:
         start = len(match.state.event_log)
         steps = 0
-        engine = self.engine
+        engine = match.engine
         while steps < limit and (pid := _actor(state)) in BOTS[match.mode]:
             if match.mode == 'solo_practice' and not state.pending_prompt and state.phase == core.Phase.MAIN:
                 command = {'type': 'PASS_TURN'}
@@ -381,15 +523,18 @@ class BattleMatchService:
         if type(seed) is not int or abs(seed) >= 2**53:
             raise BattleError('invalid_seed', '隨機種子必須是 JavaScript 可準確表示的整數。')
         limit = _auto_steps(data, True)
-        engine = self.engine
-        decks = self._decks(data, engine.catalog)
+        engine, demos, meta = self._snapshot_catalog()
+        decks = self._decks(
+            data, engine.catalog, demos=demos,
+            is_fallback_fixture=bool(meta.get('is_fallback_fixture', False)),
+        )
         if mode == 'solo_practice':
             names = ('玩家 1', '訓練假人')
         else:
             names = tuple(f'電腦 {i}' if f'P{i}' in BOTS[mode] else f'玩家 {i}' for i in (1, 2))
         state = engine.create_match(*decks, seed=seed, match_id=secrets.token_urlsafe(18),
                                     first_player=first, player_names=names)
-        match = _Match(mode, state, bool(limit))
+        match = _Match(mode, state, bool(limit), engine)
         result = self._advance(match, state, limit if mode in ('pve', 'solo_practice') else 0)
         self._store(match)
         return result
@@ -411,7 +556,7 @@ class BattleMatchService:
             if len(match.state.command_log) >= MAX_COMMANDS:
                 raise BattleError('command_limit', '對局已達操作上限，請開始新對局。')
             try:
-                state = self.engine.apply_command(match.state, player, data.get('command'))
+                state = match.engine.apply_command(match.state, player, data.get('command'))
             except core.RuleError as exc:
                 raise BattleError('illegal_action', '不合法的操作，請檢查行動、選項或所需能量。') from exc
             return self._advance(match, state, limit if match.mode in ('pve', 'solo_practice') else 0, player)
@@ -531,8 +676,11 @@ def _normalize_builder_deck(row: dict, source: str, service: BattleMatchService)
         raw_cards = []
 
     catalog = None
+    is_fallback_fixture = False
     try:
-        catalog = service.engine.catalog
+        engine, _, meta = service._snapshot_catalog()
+        catalog = engine.catalog
+        is_fallback_fixture = bool(meta.get('is_fallback_fixture', False))
     except Exception:
         catalog = None
 
@@ -612,9 +760,13 @@ def _normalize_builder_deck(row: dict, source: str, service: BattleMatchService)
             service._deck({'cards': cards}, catalog)
             playable = True
         except ValueError as exc:
+            unknown_note = (
+                '目前僅載入開發測試卡池，部分卡牌尚未收錄（需匯出完整對戰卡池）'
+                if is_fallback_fixture else '部分卡牌尚未收錄於離線對戰卡池'
+            )
             _, validation_note = next(
                 (detail for prefix, detail in _DECK_ERRORS.items() if str(exc).startswith(prefix)),
-                ('unknown_card', '部分卡牌尚未收錄於離線對戰卡池'),
+                ('unknown_card', unknown_note),
             )
     elif not cards:
         validation_note = '空牌組'
@@ -746,7 +898,8 @@ def create_battle_blueprint(service: BattleMatchService):
         # Never treat a request parameter as a filesystem path.
         if os.environ.get('PTCG_BATTLE_ART_FILES'):
             _ = service.engine  # Lazy load on a cold worker, even before the lobby request.
-        path = service.art_files.get(filename)
+        with service._catalog_lock:
+            path = service.art_files.get(filename)
         if not path or not path.is_file():
             abort(404)
         return send_file(path, download_name=filename)

@@ -467,6 +467,238 @@ class WorkspaceDecksPostgres16Tests(unittest.TestCase):
             self.assertEqual(match_resp.status_code, 200, match_resp.get_json())
             self.assertEqual(match_resp.get_json()['view']['phase'], 'SETUP_ACTIVE')
 
+    def test_exported_db_contract_resolves_non_fixture_workspace_deck_and_auto_reloads(self):
+        from flask import Flask
+        from flask_login import LoginManager, login_user
+        from export_battle_contract import export_battle_contract
+        from models import User
+        from services.card_identity import run_full_backfill
+
+        fixture_rows = json.loads(FIXTURE.read_text(encoding='utf-8'))
+        extra_backfilled = [
+            {
+                'card_id': '99001', 'image_file': 'tw00099001.png', 'card_type': 'Pokémon',
+                'name': '測試極光龍ex', 'sub_type': '基礎', 'hp': 260, 'element_type': 'Water',
+                'weakness_type': 'Lightning', 'weakness_value': '×2', 'resistance_type': '',
+                'resistance_value': '', 'retreat_cost': 2,
+                'skills_json': [{'type': 'attack', 'name': '極光波', 'cost': ['Water', 'Water'], 'damage': '120', 'effect': ''}],
+                'rarity': 'RR', 'japanese_name': 'テストオーロラex', 'evolution_stage': '基礎',
+                'evolves_from': None, 'set_code': 'SV99', 'set_number': '001/100', 'set_name': '測試擴充包',
+                'jp_id': '', 'regulation_flags': 'Standard', 'regulation_mark': 'I', 'description': '',
+                'source': 'official', 'replaced_by': None,
+            },
+            {
+                'card_id': '99002', 'image_file': 'tw00099002.png', 'card_type': 'Trainer',
+                'name': '測試補給箱', 'sub_type': 'Item', 'hp': 0, 'element_type': 'Colorless',
+                'weakness_type': '', 'weakness_value': '', 'resistance_type': '',
+                'resistance_value': '', 'retreat_cost': 0, 'skills_json': [],
+                'rarity': 'U', 'japanese_name': 'テストボックス', 'evolution_stage': 'Basic',
+                'evolves_from': None, 'set_code': 'SV99', 'set_number': '050/100', 'set_name': '測試擴充包',
+                'jp_id': '', 'regulation_flags': 'Standard', 'regulation_mark': 'I',
+                'description': '從牌庫抽1張卡。', 'source': 'official', 'replaced_by': None,
+            },
+        ]
+        extra_unbackfilled = {
+            'card_id': '99003', 'image_file': 'tw00099003.png', 'card_type': 'Pokémon',
+            'name': '測試未回填鳥', 'sub_type': '基礎', 'hp': 70, 'element_type': 'Colorless',
+            'weakness_type': 'Lightning', 'weakness_value': '×2', 'resistance_type': '',
+            'resistance_value': '', 'retreat_cost': 1,
+            'skills_json': [{'type': 'attack', 'name': '輕啄', 'cost': ['Colorless'], 'damage': '20', 'effect': ''}],
+            'rarity': 'C', 'japanese_name': 'テストトリ', 'evolution_stage': '基礎',
+            'evolves_from': None, 'set_code': 'SV99', 'set_number': '002/100', 'set_name': '測試擴充包',
+            'jp_id': '', 'regulation_flags': 'Standard', 'regulation_mark': 'I', 'description': '',
+            'source': 'official', 'replaced_by': None,
+        }
+        extra_after_update = {
+            'card_id': '99004', 'image_file': 'tw00099004.png', 'card_type': 'Pokémon',
+            'name': '測試更新龍ex', 'sub_type': '基礎', 'hp': 290, 'element_type': 'Fire',
+            'weakness_type': 'Water', 'weakness_value': '×2', 'resistance_type': '',
+            'resistance_value': '', 'retreat_cost': 2,
+            'skills_json': [{'type': 'attack', 'name': '新火炎', 'cost': ['Fire', 'Fire'], 'damage': '150', 'effect': ''}],
+            'rarity': 'RR', 'japanese_name': 'テストアップデートex', 'evolution_stage': '基礎',
+            'evolves_from': None, 'set_code': 'SV99', 'set_number': '003/100', 'set_name': '測試擴充包',
+            'jp_id': '', 'regulation_flags': 'Standard', 'regulation_mark': 'I', 'description': '',
+            'source': 'official', 'replaced_by': None,
+        }
+
+        def insert_cards(cur, rows):
+            for r in rows:
+                cur.execute(
+                    """
+                    INSERT INTO cards (
+                        card_id, image_file, card_type, name, sub_type, hp, element_type,
+                        weakness_type, weakness_value, resistance_type, resistance_value,
+                        retreat_cost, skills_json, rarity, japanese_name, evolution_stage,
+                        evolves_from, set_code, set_number, set_name, jp_id,
+                        regulation_flags, regulation_mark, description, source, replaced_by
+                    ) VALUES (
+                        %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb, %s, %s,
+                        %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s
+                    ) ON CONFLICT (card_id) DO NOTHING
+                    """,
+                    (
+                        str(r['card_id']), r.get('image_file') or '', r['card_type'], r['name'],
+                        r.get('sub_type') or '', int(r.get('hp') or 0), r.get('element_type') or '',
+                        r.get('weakness_type') or '', r.get('weakness_value') or '',
+                        r.get('resistance_type') or '', r.get('resistance_value') or '',
+                        int(r.get('retreat_cost') or 0),
+                        json.dumps(r.get('skills_json') or r.get('skills') or [], ensure_ascii=False),
+                        r.get('rarity') or '', r.get('japanese_name') or '',
+                        r.get('evolution_stage') or '', r.get('evolves_from'),
+                        r.get('set_code') or '', r.get('set_number') or '', r.get('set_name') or '',
+                        r.get('jp_id') or '', r.get('regulation_flags') or '',
+                        r.get('regulation_mark') or '', r.get('description') or '',
+                        r.get('source') or 'official', r.get('replaced_by'),
+                    ),
+                )
+
+        # Verify empty-DB protection before seeding any cards.
+        with tempfile.TemporaryDirectory() as tmp:
+            contract_dir = Path(tmp) / 'ptcg-hub-v1'
+            empty_res = export_battle_contract(output_dir=contract_dir, skip_if_empty=True)
+            self.assertEqual(empty_res['reason'], 'empty_db')
+            self.assertFalse(contract_dir.exists())
+
+            with closing(self.database.get_db_connection()) as conn:
+                cur = conn.cursor()
+                insert_cards(cur, fixture_rows + extra_backfilled)
+                conn.commit()
+                run_full_backfill(conn)
+                # Also test an unbackfilled TW row present only in cards.
+                insert_cards(cur, [extra_unbackfilled])
+                conn.commit()
+
+            user = User.create('contract_trainer', 'StrongPass123!', 'contract_trainer@example.com')
+            self.assertIsNotNone(user)
+
+            legacy_deck = (
+                [{'card_id': '99001', 'name': '測試極光龍ex', 'image_file': 'tw00099001.png', 'card_type': 'Pokémon'}] * 4
+                + [{'card_id': '99002', 'name': '測試補給箱', 'image_file': 'tw00099002.png', 'card_type': 'Trainer'}] * 4
+                + [{'card_id': '99003', 'name': '測試未回填鳥', 'image_file': 'tw00099003.png', 'card_type': 'Pokémon'}] * 2
+                + [{'card_id': '10064', 'name': '高級球', 'image_file': 'tw00010064.png', 'card_type': 'Trainer'}] * 4
+                + [{'name': '基本水能量', 'card_type': 'Energy'}] * 46
+            )
+            v2_deck = {
+                'schemaVersion': 2,
+                'entries': [
+                    {'printingId': 'tw:99001', 'qty': 4, 'card': {'card_id': '99001', 'name': '測試極光龍ex', 'image_file': 'tw00099001.png', 'card_type': 'Pokémon'}},
+                    {'printingId': 'tw:99002', 'qty': 4, 'card': {'card_id': '99002', 'name': '測試補給箱', 'image_file': 'tw00099002.png', 'card_type': 'Trainer'}},
+                    {'printingId': 'tw:99003', 'qty': 2, 'card': {'card_id': '99003', 'name': '測試未回填鳥', 'image_file': 'tw00099003.png', 'card_type': 'Pokémon'}},
+                    {'printingId': 'tw:10064', 'qty': 4, 'card': {'card_id': '10064', 'name': '高級球', 'image_file': 'tw00010064.png', 'card_type': 'Trainer'}},
+                    {'qty': 46, 'card': {'name': '基本水能量', 'card_type': 'Energy'}},
+                ],
+            }
+            with closing(self.database.get_db_connection()) as conn:
+                cur = conn.cursor()
+                cur.execute(
+                    """
+                    INSERT INTO user_workspace (id, user_id, name, item_type, content, revision, card_count, deleted_at)
+                    VALUES
+                        ('ws-contract-legacy', %s, '極光龍舊格式組', 'deck', %s, 1, 60, NULL),
+                        ('ws-contract-v2', %s, '極光龍 DeckV2 組', 'deck', %s, 1, 60, NULL)
+                    """,
+                    (
+                        user.id, json.dumps(legacy_deck, ensure_ascii=False),
+                        user.id, json.dumps(v2_deck, ensure_ascii=False),
+                    ),
+                )
+                conn.commit()
+
+            app = Flask(__name__)
+            app.secret_key = 'test_v2_secret_key_0123456789_ABCDEF'
+            app.testing = True
+            lm = LoginManager()
+            lm.init_app(app)
+
+            @lm.user_loader
+            def load_user(uid):
+                return User.get(uid)
+
+            @app.route('/_test_login_contract')
+            def _test_login_contract():
+                login_user(user)
+                return {'ok': True}
+
+            service = api.BattleMatchService()
+            app.register_blueprint(api.create_battle_blueprint(service))
+            http = app.test_client()
+            self.assertEqual(http.get('/_test_login_contract').status_code, 200)
+
+            with patch.dict(os.environ, PTCG_BATTLE_CONTRACT_DIR=str(contract_dir)), \
+                    patch.object(api, 'CONTRACT_DIRS', ()):
+                # 1. Before export: fixture fallback logs warning & rejects non-fixture DB cards
+                with self.assertLogs(api.__name__, level='WARNING'):
+                    fb_demo = http.get('/api/battle/demo-decks').get_json()
+                self.assertEqual(fb_demo['catalog']['source'], 'dev_fixture')
+                self.assertTrue(fb_demo['catalog']['is_fallback_fixture'])
+
+                ws_before = {d['id']: d for d in http.get('/api/battle/workspace-decks').get_json()['decks']}
+                self.assertFalse(ws_before['ws-contract-legacy']['playable'])
+                self.assertIn('開發測試卡池', ws_before['ws-contract-legacy']['validation_note'])
+                self.assertFalse(ws_before['ws-contract-v2']['playable'])
+
+                fail_resp = http.post('/api/battle/matches', json={
+                    'mode': 'pve', 'deck1': {'cards': ws_before['ws-contract-v2']['cards']},
+                    'deck2': {'demo_id': 'water'}, 'seed': 21,
+                })
+                self.assertEqual(fail_resp.status_code, 400)
+                self.assertEqual(fail_resp.get_json()['errors'][0]['code'], 'unknown_card')
+
+                # 2. Export contract from real PG16 (idempotent on second run)
+                fixture_logical_count = len(CardCatalog.from_real_cards_json(FIXTURE).core)
+                exp1 = export_battle_contract(output_dir=contract_dir)
+                self.assertTrue(exp1['exported'] and exp1['changed'])
+                self.assertEqual(exp1['counts']['logical_cards'], fixture_logical_count + 3)
+                exp2 = export_battle_contract(output_dir=contract_dir)
+                self.assertEqual(exp2['reason'], 'up_to_date')
+                self.assertFalse(exp2['changed'])
+
+                # 3. Same service auto-upgrades from dev_fixture -> contract and resolves every card
+                ok_demo = http.get('/api/battle/demo-decks').get_json()
+                self.assertEqual(ok_demo['catalog']['source'], 'contract')
+                self.assertFalse(ok_demo['catalog']['is_fallback_fixture'])
+                self.assertEqual(ok_demo['catalog']['logical_card_count'], fb_demo['catalog']['logical_card_count'] + 3)
+
+                ws_after = {d['id']: d for d in http.get('/api/battle/workspace-decks').get_json()['decks']}
+                for deck_id in ('ws-contract-legacy', 'ws-contract-v2'):
+                    chosen = ws_after[deck_id]
+                    self.assertTrue(chosen['playable'], f'{deck_id}: {chosen["validation_note"]}')
+                    self.assertEqual(chosen['validation_note'], '')
+                    resp = http.post('/api/battle/matches', json={
+                        'mode': 'pve', 'deck1': {'cards': chosen['cards']},
+                        'deck2': {'demo_id': 'water'}, 'seed': 22,
+                    })
+                    self.assertEqual(resp.status_code, 200, resp.get_json())
+                    self.assertEqual(resp.get_json()['view']['phase'], 'SETUP_ACTIVE')
+
+                # 4. Card DB update + CLI scripts/export_battle_contract.py -> auto-reloads live worker
+                with closing(self.database.get_db_connection()) as conn:
+                    cur = conn.cursor()
+                    insert_cards(cur, [extra_after_update])
+                    conn.commit()
+
+                env = os.environ.copy()
+                env['DATABASE_URL'] = self.dsn
+                env['SECRET_KEY'] = 'test_v2_secret_key_0123456789_ABCDEFGHIJ'
+                env['SECURITY_PASSWORD_SALT'] = 'test_v2_salt_0123456789_ABCDEFGHIJKLMNO'
+                cli = subprocess.run(
+                    [sys.executable, 'scripts/export_battle_contract.py', '--output-dir', str(contract_dir)],
+                    cwd=ROOT, env=env, capture_output=True, text=True, check=True,
+                )
+                self.assertIn('Exported battle contract', cli.stdout)
+
+                reloaded_resp = http.post('/api/battle/matches', json={
+                    'mode': 'hotseat',
+                    'deck1': {'cards': [
+                        {'card_id': '99004', 'name': '測試更新龍ex', 'count': 4},
+                        {'name': '基本火能量', 'count': 56},
+                    ]},
+                    'deck2': {'demo_id': 'water'},
+                    'seed': 23,
+                })
+                self.assertEqual(reloaded_resp.status_code, 200, reloaded_resp.get_json())
+                self.assertEqual(reloaded_resp.get_json()['view']['phase'], 'SETUP_ACTIVE')
+
 
 class HygieneAndBridgeTests(unittest.TestCase):
     def test_pure_stdlib_python_S_and_py_compile(self):

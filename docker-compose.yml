@@ -38,4 +38,5 @@ services:
       - .env
     environment:
       - DATABASE_URL=postgresql://ptcg:ptcg_secret@db:5432/ptcg_db
+      - PTCG_BATTLE_CONTRACT_DIR=${PTCG_BATTLE_CONTRACT_DIR:-/app/data/battle-contract/ptcg-hub-v1}
       - PYTHONUNBUFFERED=1

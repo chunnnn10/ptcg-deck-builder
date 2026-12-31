@@ -76,6 +76,12 @@ def daily_stages(max_new_tw=None, max_new_jp=None, update_japanese=True, skip_im
         post = info['stages']['postprocess'] = hooks.reconcile()
         for index, key in enumerate(jobs.COUNTERS):
             totals[index] += post[key]
+        if totals[0] or totals[1]:
+            if __package__ and __package__.startswith('backend.'):
+                from ..export_battle_contract import refresh_contract_best_effort
+            else:
+                from export_battle_contract import refresh_contract_best_effort
+            info['stages']['battle_contract'] = refresh_contract_best_effort()
         if update_japanese:
             # Optional enrichment: unmatched candidates must not block official card publication.
             info['stages']['ptcgsp'] = crawler.supplement_japanese()

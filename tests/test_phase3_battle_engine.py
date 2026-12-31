@@ -94,12 +94,88 @@ class ServiceTests(unittest.TestCase):
                 patch.object(CardCatalog, 'from_real_cards_json', wraps=CardCatalog.from_real_cards_json) as load:
             service = api.BattleMatchService()
             load.assert_not_called()
-            with ThreadPoolExecutor(max_workers=4) as pool:
+            with self.assertLogs(api.__name__, level='WARNING') as logs, ThreadPoolExecutor(max_workers=4) as pool:
                 decks = list(pool.map(lambda _: service.demo_decks(), range(8)))
             load.assert_called_once_with(api.FIXTURE)
+            self.assertTrue(any('dev fixture' in line for line in logs.output))
+            self.assertEqual(decks[0]['catalog']['source'], 'dev_fixture')
+            self.assertTrue(decks[0]['catalog']['is_fallback_fixture'])
             decks[0]['decks'][0]['cards'].clear()
             self.assertTrue(decks[1]['decks'][0]['cards'])
             self.assertEqual(service.create_match({'seed': 5})['view']['phase'], 'SETUP_ACTIVE')
+
+    def test_fixture_fallback_status_and_manifest_hot_reload(self):
+        from backend.services.card_identity.battle_export import export_contract_from_cards, save_contract
+
+        fixture_rows = json.loads(api.FIXTURE.read_text(encoding='utf-8'))
+        extra_v1 = {
+            'card_id': '98001', 'name': '測試幻龍ex', 'card_type': 'Pokémon', 'sub_type': '基礎',
+            'evolution_stage': '基礎', 'hp': 250, 'element_type': 'Water', 'retreat_cost': 1,
+            'set_code': 'TST', 'set_number': '001/010', 'regulation_mark': 'I',
+            'skills_json': [{'type': 'attack', 'name': '冰晶衝擊', 'cost': ['Water'], 'damage': '110', 'effect': ''}],
+            'source': 'official',
+        }
+        extra_v2 = {
+            'card_id': '98002', 'name': '測試烈炎ex', 'card_type': 'Pokémon', 'sub_type': '基礎',
+            'evolution_stage': '基礎', 'hp': 270, 'element_type': 'Fire', 'retreat_cost': 2,
+            'set_code': 'TST', 'set_number': '002/010', 'regulation_mark': 'I',
+            'skills_json': [{'type': 'attack', 'name': '烈焰爆破', 'cost': ['Fire'], 'damage': '130', 'effect': ''}],
+            'source': 'official',
+        }
+
+        with tempfile.TemporaryDirectory() as tmp:
+            contract_dir = Path(tmp) / 'ptcg-hub-v1'
+            with patch.dict(os.environ, PTCG_BATTLE_CONTRACT_DIR=str(contract_dir)), \
+                    patch.object(api, 'CONTRACT_DIRS', ()):
+                service = api.BattleMatchService()
+                with self.assertLogs(api.__name__, level='WARNING') as logs:
+                    fb = service.demo_decks()
+                self.assertTrue(any('dev fixture' in line for line in logs.output))
+                self.assertEqual(fb['catalog']['source'], 'dev_fixture')
+                self.assertTrue(fb['catalog']['is_fallback_fixture'])
+                with self.assertRaises(api.BattleError) as err:
+                    service.create_match({'mode': 'hotseat', 'deck1': {'cards': [
+                        {'card_id': '98001', 'name': '測試幻龍ex', 'count': 4},
+                        {'name': '基本水能量', 'count': 56},
+                    ]}, 'seed': 1})
+                self.assertEqual(err.exception.errors[0]['code'], 'unknown_card')
+                self.assertIn('開發測試卡池', err.exception.errors[0]['message'])
+
+                # Write contract v1 -> existing service upgrades automatically from dev_fixture
+                save_contract(export_contract_from_cards(fixture_rows + [extra_v1]), contract_dir)
+                v1_demo = service.demo_decks()
+                self.assertEqual(v1_demo['catalog']['source'], 'contract')
+                self.assertFalse(v1_demo['catalog']['is_fallback_fixture'])
+                self.assertEqual(v1_demo['catalog']['logical_card_count'], fb['catalog']['logical_card_count'] + 1)
+
+                # Start an active match on v1 before reloading v2
+                m1 = service.create_match({'mode': 'hotseat', 'deck1': {'cards': [
+                    {'card_id': '98001', 'name': '測試幻龍ex', 'count': 4},
+                    {'name': '基本水能量', 'count': 56},
+                ]}, 'seed': 2})
+                self.assertEqual(m1['view']['phase'], 'SETUP_ACTIVE')
+
+                # Write contract v2 -> existing service hot-reloads manifest atomically
+                save_contract(export_contract_from_cards(fixture_rows + [extra_v1, extra_v2]), contract_dir)
+                v2_demo = service.demo_decks()
+                self.assertEqual(v2_demo['catalog']['source'], 'contract')
+                self.assertEqual(v2_demo['catalog']['logical_card_count'], v1_demo['catalog']['logical_card_count'] + 1)
+                m2 = service.create_match({'mode': 'hotseat', 'deck1': {'cards': [
+                    {'card_id': '98002', 'name': '測試烈炎ex', 'count': 4},
+                    {'name': '基本火能量', 'count': 56},
+                ]}, 'seed': 3})
+                self.assertEqual(m2['view']['phase'], 'SETUP_ACTIVE')
+
+                # In-progress match from v1 continues cleanly with its snapshot engine
+                m1_next = service.apply_action(m1['match_id'], {'player_id': 'P1', 'command': reply(m1)})
+                self.assertEqual(m1_next['view']['version'], 1)
+
+                # Corrupt manifest -> keeps valid v2 catalog and logs warning once
+                (contract_dir / 'cards-manifest.json').write_text('{bad json', encoding='utf-8')
+                with self.assertLogs(api.__name__, level='WARNING'):
+                    after_bad = service.demo_decks()
+                self.assertEqual(after_bad['catalog']['source'], 'contract')
+                self.assertEqual(after_bad['catalog']['logical_card_count'], v2_demo['catalog']['logical_card_count'])
 
     def test_configured_contract_precedes_workspace_and_bad_contract_falls_back(self):
         catalog = CardCatalog.from_real_cards_json(api.FIXTURE)
@@ -204,8 +280,14 @@ class BlueprintTests(unittest.TestCase):
     def test_demo_decks_are_legal_builder_inputs_with_catalog_stats(self):
         result = self.call('GET', BASE + '/demo-decks')
         catalog = self.service.engine.catalog
-        self.assertEqual(result['catalog'], {'logical_card_count': len(catalog.core),
-                         'printing_count': len(catalog.printings), 'schema_version': 'ptcg-hub-v1'})
+        meta = self.service.catalog_meta
+        self.assertEqual(result['catalog'], {
+            'logical_card_count': len(catalog.core),
+            'printing_count': len(catalog.printings),
+            'schema_version': 'ptcg-hub-v1',
+            'source': meta['source'],
+            'is_fallback_fixture': meta['is_fallback_fixture'],
+        })
         self.assertEqual([d['name'] for d in result['decks']], list(DEMO_DECK_NAMES))
         for deck in result['decks']:
             self.assertRegex(deck['name'], r'[\u4e00-\u9fff]')

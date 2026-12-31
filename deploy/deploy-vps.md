@@ -140,7 +140,21 @@ docker compose --env-file .env.production -f docker-compose.prod.yml ps
 docker compose --env-file .env.production -f docker-compose.prod.yml logs --tail=100 ptcg-web
 curl -I https://YOUR_DOMAIN/
 curl https://YOUR_DOMAIN/api/decks/japanese/list?page=1
+curl -sS https://YOUR_DOMAIN/api/battle/demo-decks | python3 -m json.tool | grep -A6 '"catalog"'
 ```
+
+## Battle Arena Offline Card Contract
+
+Container startup (`backend/start.sh`) automatically exports the full PostgreSQL card database to `PTCG_BATTLE_CONTRACT_DIR` (default `/app/data/battle-contract/ptcg-hub-v1`) after migrations complete, skipping only if the database has no cards yet.
+
+- Confirm `GET /api/battle/demo-decks` returns `"source": "contract"` and `"is_fallback_fixture": false`. If `"is_fallback_fixture": true` (303-card dev fixture), real decks outside the fixture will fail with `unknown_card`.
+- After restoring a database dump (`pg_restore`) or manually updating the card DB, re-export the contract:
+
+```bash
+docker exec ptcg_web python scripts/export_battle_contract.py
+```
+
+- Daily card DB auto-updates refresh the contract automatically when cards are inserted/updated, and each Gunicorn worker detects `cards-manifest.json` updates and reloads its battle catalog automatically (or you can force a clean restart with `docker compose --env-file .env.production -f docker-compose.prod.yml up -d --force-recreate ptcg-web`).
 
 ## Notes
 

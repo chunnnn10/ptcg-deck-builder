@@ -47,6 +47,7 @@ point the reverse proxy at that port.
 ```bash
 journalctl -u ptcg-autodeploy -n 30 --no-pager
 cat "$(sed -n 's/^STATE_DIR=//p' /etc/ptcg-autodeploy.env)/deployed_sha"
+curl -sS http://127.0.0.1:5577/api/battle/demo-decks | python3 -c "import json,sys; print(json.load(sys.stdin)['catalog'])"
 ```
 
 ## Notes
@@ -54,6 +55,12 @@ cat "$(sed -n 's/^STATE_DIR=//p' /etc/ptcg-autodeploy.env)/deployed_sha"
 - `.env.production` must define `POSTGRES_USER`, `POSTGRES_PASSWORD`,
   `POSTGRES_DB` (used both by the `db` service and by `DATABASE_URL`), plus
   `SECRET_KEY` and `SECURITY_PASSWORD_SALT`.
+- `ptcg-web` automatically exports the battle card contract from PostgreSQL on
+  startup into `PTCG_BATTLE_CONTRACT_DIR` (defaults to
+  `/app/data/battle-contract/ptcg-hub-v1`). Verify `source='contract'` and
+  `is_fallback_fixture=False` above; to force a manual re-export after an
+  out-of-band DB change, run `docker exec ptcg_web python scripts/export_battle_contract.py`
+  (workers hot-reload when `cards-manifest.json` changes).
 - Keep `PTCG_ALLOW_FIRST_ADMIN` and `PTCG_DEV_INSECURE_TOKEN_ECHO` unset/false
   in production.
 - The old GitHub Actions workflow that rsynced over SSH to the (now deleted)

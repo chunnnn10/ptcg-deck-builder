@@ -5,4 +5,11 @@ set -eu
 [ "$(python backend/migration_bundle.py)" = "$(cat /app/migrations.sha256)" ] || exit 1
 python backend/init_db.py
 export PTCG_SCHEMA_MIGRATED=1
+case "${PTCG_BATTLE_CONTRACT_AUTO_EXPORT:-1}" in
+  0|false|FALSE|no|NO|off|OFF) ;;
+  *)
+    python backend/export_battle_contract.py --skip-if-empty \
+      || echo "WARNING: battle contract auto-export failed; continuing startup" >&2
+    ;;
+esac
 exec "$@"

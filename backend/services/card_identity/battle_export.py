@@ -3,7 +3,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
+import tempfile
 from collections.abc import Iterable, Mapping
 from pathlib import Path
 from typing import Any
@@ -193,12 +195,36 @@ def export_contract_from_cards(cards_iterable: Iterable[Card], jp_cards_map: Map
     return docs
 
 
+def save_contract(docs: Contract, output_dir: str | Path) -> Contract:
+    """Atomically write contract files, replacing cards-manifest.json last."""
+    directory = Path(output_dir)
+    directory.mkdir(parents=True, exist_ok=True)
+    ordered = [name for name in docs if name != 'cards-manifest.json']
+    if 'cards-manifest.json' in docs:
+        ordered.append('cards-manifest.json')
+    for filename in ordered:
+        raw = _bytes(docs[filename])
+        fd, tmp_name = tempfile.mkstemp(dir=directory, prefix=f'.{filename}.', suffix='.tmp')
+        try:
+            with os.fdopen(fd, 'wb') as handle:
+                handle.write(raw)
+            try:
+                os.chmod(tmp_name, 0o644)
+            except OSError:
+                pass
+            os.replace(tmp_name, directory / filename)
+        except BaseException:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+            raise
+    return docs
+
+
 def _save(docs: Contract, output_dir: str | Path | None) -> Contract:
     if output_dir is not None:
-        directory = Path(output_dir)
-        directory.mkdir(parents=True, exist_ok=True)
-        for filename, payload in docs.items():
-            (directory / filename).write_bytes(_bytes(payload))
+        save_contract(docs, output_dir)
     return docs
 
 
