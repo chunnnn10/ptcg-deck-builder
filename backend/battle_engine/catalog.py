@@ -26,6 +26,29 @@ ENERGY_NAMES = {alias.casefold(): element for element, code, zh, jp in
 LABELS = {'Basic': '基礎', 'Stage 1': '1階進化', 'Stage 2': '2階進化', 'Item': '物品',
           'Supporter': '支援者', 'Stadium': '競技場', 'Pokémon Tool': '寶可夢道具',
           'Basic Energy': '基本能量', 'Special Energy': '特殊能量'}
+OFFICIAL_TW_CARD_IMG_BASE = 'https://asia.pokemon-card.com/tw/card-img/'
+_TW_IMAGE_FILE_RE = re.compile(r'^tw\d+\.(?:png|jpg|jpeg|webp)$', re.I)
+
+
+def resolve_image_urls(printing: Mapping[str, object] | None) -> tuple[str, str]:
+    """Return (image_url, remote_image_url) for a printing without mutating it."""
+    if not isinstance(printing, Mapping):
+        return '', ''
+    raw = str(printing.get('image_url') or '').strip()
+    remote = str(printing.get('remote_image_url') or '').strip()
+    legacy = str(printing.get('legacy_card_id') or '').strip()
+    region = str(printing.get('region') or 'tw').strip().casefold()
+    if raw.startswith(('http://', 'https://')):
+        return raw, remote or raw
+    if raw.startswith('/images/'):
+        filename = Path(raw).name
+        if not remote and _TW_IMAGE_FILE_RE.fullmatch(filename):
+            remote = OFFICIAL_TW_CARD_IMG_BASE + filename
+        return raw, remote
+    if not raw and legacy.isdigit() and region == 'tw':
+        filename = f'tw{int(legacy):08d}.png'
+        return f'/images/{filename}', remote or (OFFICIAL_TW_CARD_IMG_BASE + filename)
+    return raw, remote
 
 
 def normalize_energy_type(value: str) -> str:
@@ -180,6 +203,12 @@ class CardCatalog:
     def default_printing_id(self, key: str) -> str:
         return self._preferred[key]
 
+    def image_urls(self, printing_id: str) -> tuple[str, str]:
+        return resolve_image_urls(self.printings.get(printing_id))
+
+    def remote_image_url(self, printing_id: str) -> str:
+        return self.image_urls(printing_id)[1]
+
     def printing_for_legacy(self, card_id: str | int) -> str:
         ref = str(card_id)
         return ref if ref in self.printings else self._legacy[ref]
@@ -267,4 +296,9 @@ class CardCatalog:
         printing.setdefault('printing_id', row.pop('printing_id', f'demo:{key}'))
         printing.setdefault('legacy_card_id', row.pop('card_id', ''))
         printing.setdefault('image_url', row.pop('image_url', ''))
+        printing.setdefault('remote_image_url', row.pop('remote_image_url', ''))
+        printing.setdefault('set_code', row.pop('set_code', ''))
+        printing.setdefault('set_number', row.pop('set_number', ''))
+        printing.setdefault('regulation_mark', row.pop('regulation_mark', ''))
+        printing.setdefault('rarity', row.pop('rarity', ''))
         return row, loc, printing

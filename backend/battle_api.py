@@ -10,27 +10,39 @@ from collections import OrderedDict
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from functools import wraps
+import json
 import logging
 import os
 from pathlib import Path
+import re
 import secrets
+import sys
 import threading
 
 if __package__:
     from . import battle_engine as core
-    from .battle_engine.catalog import VERSION
+    from .battle_engine.catalog import OFFICIAL_TW_CARD_IMG_BASE, VERSION, resolve_image_urls
 else:  # gunicorn --chdir backend app:app
     import battle_engine as core
-    from battle_engine.catalog import VERSION
+    from battle_engine.catalog import OFFICIAL_TW_CARD_IMG_BASE, VERSION, resolve_image_urls
 
 
 ROOT = Path(__file__).resolve().parents[1]
 CONTRACT_DIRS = tuple(base / 'outputs' / VERSION for base in (ROOT, ROOT.parent, ROOT.parent.parent))
 FIXTURE = ROOT / 'backend/eval/fixtures/real_cards.json'
 DEMO_IDS = ('fire', 'water')
-BOTS = {'pve': ('P2',), 'hotseat': (), 'bot_vs_bot': ('P1', 'P2')}
+DEMO_DESCRIPTIONS = {
+    'fire': '以「噴火龍ex」特性【煉獄支配】快速加速火能量，搭配「大比鳥ex」每回合音速搜索關鍵牌。',
+    'water': '以「水君V」與「起源帕路奇亞VSTAR」展開水系節奏，搭配「密勒頓ex」與「皮卡丘ex」爆發輸出。',
+}
+DEMO_COVER_NAMES = {
+    'fire': '噴火龍ex',
+    'water': '水君V',
+}
+BOTS = {'pve': ('P2',), 'hotseat': (), 'bot_vs_bot': ('P1', 'P2'), 'solo_practice': ('P2',)}
 MAX_STEPS = 200
 MAX_COMMANDS = 1000
+_TW_IMG_RE = re.compile(r'tw\d+\.(?:png|jpg|jpeg|webp)$', re.I)
 
 
 class BattleError(ValueError):
@@ -118,6 +130,61 @@ class BattleMatchService:
         self._lock = threading.Lock()
         self._engine: core.BattleEngine | None = None
         self._demos: dict[str, list[core.DeckEntry]] = {}
+        self.art_files: dict[str, Path] = {}
+
+    def _mount_scans(self, catalog: core.CardCatalog) -> None:
+        """Optional read-only library: trusted operator JSON {printing_id: absolute_path}.
+
+        Only opt-in demo decks choose a mounted reprint with an identical logical
+        key. Never substitute by name, or change a builder deck or replay's IDs.
+        """
+        raw = os.environ.get('PTCG_BATTLE_ART_FILES')
+        if not raw:
+            return
+        try:
+            library = json.loads(raw)
+        except ValueError:
+            library = None
+        if not isinstance(library, dict):
+            logging.getLogger(__name__).warning('Ignoring invalid PTCG_BATTLE_ART_FILES')
+            return
+
+        def local_scan(url: str) -> bool:
+            return url.startswith('/images/') and (ROOT / 'data/images' / Path(url).name).is_file()
+
+        preferred = {}
+        for pid, filename in library.items():
+            if not isinstance(filename, str) or pid not in catalog.printings:
+                continue
+            # Supplementary cards keep their catalog IDs, never invented set numbers.
+            if re.fullmatch(r'tw:\d+', pid):
+                stem = pid.replace(':', '')
+            elif pid.startswith('demo:'):
+                stem = 'supplement-' + pid.encode().hex()
+            else:
+                continue
+            path = Path(filename)
+            if (not path.is_absolute() or '\0' in filename or path.suffix.lower() not in ('.png', '.webp', '.jpg', '.jpeg')
+                    or not path.is_file()):
+                continue
+            printing = catalog.get_printing(pid)
+            local, remote = catalog.image_urls(pid)
+            if local_scan(local):
+                continue
+            ref = stem + path.suffix.lower()
+            self.art_files[ref] = path
+            printing.update(image_url='/images/battle/' + ref, remote_image_url=remote)
+            preferred.setdefault(printing['logical_card_key'], pid)
+        for deck_id, deck in self._demos.items():
+            entries = []
+            for c in deck:
+                local, _ = catalog.image_urls(c.printing_id)
+                if local.startswith('/images/battle/') or local_scan(local):
+                    entries.append(c)
+                else:
+                    pid = preferred.get(c.logical_card_key, c.printing_id)
+                    entries.append(core.DeckEntry(c.logical_card_key, pid, c.count))
+            self._demos[deck_id] = core.validate_deck(entries, catalog)
 
     @property
     def engine(self) -> core.BattleEngine:
@@ -125,6 +192,7 @@ class BattleMatchService:
             if self._engine is None:
                 catalog, decks = _load_cards()
                 self._demos = dict(zip(DEMO_IDS, decks))
+                self._mount_scans(catalog)
                 self._engine = core.BattleEngine(catalog)
             return self._engine
 
@@ -159,11 +227,56 @@ class BattleMatchService:
         catalog = self.engine.catalog
         decks = []
         for key, name in zip(DEMO_IDS, core.DEMO_DECK_NAMES):
-            cards = [{**entry.to_dict(), 'name': catalog.name(entry.logical_card_key)}
-                     for entry in self._demos[key]]
-            decks.append({'demo_id': key, 'name': name, 'cards': cards,
-                          'card_count': sum(card['count'] for card in cards)})
-        return {'decks': decks, 'catalog': {'schema_version': VERSION,
+            cards = []
+            for entry in self._demos[key]:
+                row = catalog.get_core(entry.logical_card_key)
+                loc = catalog.get_locale(entry.logical_card_key)
+                printing = catalog.get_printing(entry.printing_id)
+                local_url, remote_url = catalog.image_urls(entry.printing_id)
+                cards.append({
+                    **entry.to_dict(),
+                    'name': loc['name'],
+                    'supertype': row['supertype'],
+                    'subtype_label': loc.get('subtype_label', ''),
+                    'types': list(row.get('types') or []),
+                    'hp': row.get('hp', 0),
+                    'image_url': local_url,
+                    'remote_image_url': remote_url,
+                    'set_code': printing.get('set_code') or '',
+                    'set_number': printing.get('set_number') or '',
+                    'is_synthetic': entry.printing_id.startswith('demo:') or not (local_url or remote_url),
+                })
+            cover_name = DEMO_COVER_NAMES.get(key, '')
+            cover = next((c for c in cards if c['name'] == cover_name), None) or next(
+                (c for c in cards if c['supertype'] == 'pokemon' and (c['image_url'] or c['remote_image_url'])),
+                cards[0] if cards else {},
+            )
+            key_cards = sorted(
+                (c for c in cards if c['supertype'] == 'pokemon'),
+                key=lambda c: (bool(c['image_url'] or c['remote_image_url']), c['hp'], c['count']),
+                reverse=True,
+            )[:4]
+            decks.append({
+                'demo_id': key,
+                'name': name,
+                'description': DEMO_DESCRIPTIONS.get(key, ''),
+                'cover_image_url': cover.get('image_url', ''),
+                'cover_remote_image_url': cover.get('remote_image_url', ''),
+                'key_cards': [
+                    {
+                        'name': c['name'], 'count': c['count'], 'hp': c['hp'], 'types': c['types'],
+                        'image_url': c['image_url'], 'remote_image_url': c['remote_image_url'],
+                    }
+                    for c in key_cards
+                ],
+                'cards': cards,
+                'card_count': sum(card['count'] for card in cards),
+            })
+        # Contract-only previews have no local card scans. Let the browser skip
+        # known-missing sources without changing card IDs or replay data.
+        art = {'local': (ROOT / 'data/images').is_dir(),
+               'remote': os.environ.get('PTCG_BATTLE_REMOTE_ART', '1') != '0'}
+        return {'decks': decks, 'art_sources': art, 'catalog': {'schema_version': VERSION,
                 'logical_card_count': len(catalog.core), 'printing_count': len(catalog.printings)}}
 
     def _deck(self, spec: dict, catalog: core.CardCatalog) -> list[core.DeckEntry]:
@@ -178,8 +291,25 @@ class BattleMatchService:
             if not isinstance(text, str) or len(text) > 32768 or any(len(s) > 512 for s in text.splitlines()):
                 raise core.DeckValidationError('Invalid deck')
             return core.adapt_deck_builder_payload(text, catalog)
-        if isinstance(spec['cards'], list) and len(spec['cards']) > 60:
-            raise core.DeckValidationError('Expected exactly 60 cards')
+        if isinstance(spec['cards'], list):
+            if len(spec['cards']) > 60:
+                raise core.DeckValidationError('Expected exactly 60 cards')
+            cleaned = []
+            for row in spec['cards']:
+                if not isinstance(row, dict):
+                    cleaned.append(row)
+                    continue
+                if row.get('card_id') not in (None, '') and not row.get('printing_id') and row.get('name'):
+                    try:
+                        catalog.printing_for_legacy(row['card_id'])
+                    except KeyError:
+                        if catalog.keys_named(str(row['name'])):
+                            item = dict(row)
+                            item.pop('card_id', None)
+                            cleaned.append(item)
+                            continue
+                cleaned.append(row)
+            return core.adapt_deck_builder_payload({'cards': cleaned}, catalog)
         return core.adapt_deck_builder_payload(spec, catalog)
 
     def _decks(self, data: dict, catalog: core.CardCatalog) -> list[list[core.DeckEntry]]:
@@ -205,7 +335,7 @@ class BattleMatchService:
             viewer = 'spectator' if mode == 'bot_vs_bot' else 'P1'
         if viewer not in ('P1', 'P2', 'spectator'):
             raise BattleError('invalid_viewer', '請選擇 P1、P2 或觀戰視角。')
-        if mode == 'pve' and viewer == 'P2':
+        if mode in ('pve', 'solo_practice') and viewer == 'P2':
             raise BattleError('forbidden', '對戰 AI 時不可查看對手視角。')
         player_id = None if viewer == 'spectator' else viewer
         view = self.engine.project_view(state, player_id)
@@ -226,7 +356,10 @@ class BattleMatchService:
         steps = 0
         engine = self.engine
         while steps < limit and (pid := _actor(state)) in BOTS[match.mode]:
-            command = core.choose_bot_command(engine, state, pid)
+            if match.mode == 'solo_practice' and not state.pending_prompt and state.phase == core.Phase.MAIN:
+                command = {'type': 'PASS_TURN'}
+            else:
+                command = core.choose_bot_command(engine, state, pid)
             if command is None:
                 break
             if len(state.command_log) >= MAX_COMMANDS:
@@ -250,11 +383,14 @@ class BattleMatchService:
         limit = _auto_steps(data, True)
         engine = self.engine
         decks = self._decks(data, engine.catalog)
-        names = tuple(f'電腦 {i}' if f'P{i}' in BOTS[mode] else f'玩家 {i}' for i in (1, 2))
+        if mode == 'solo_practice':
+            names = ('玩家 1', '訓練假人')
+        else:
+            names = tuple(f'電腦 {i}' if f'P{i}' in BOTS[mode] else f'玩家 {i}' for i in (1, 2))
         state = engine.create_match(*decks, seed=seed, match_id=secrets.token_urlsafe(18),
                                     first_player=first, player_names=names)
         match = _Match(mode, state, bool(limit))
-        result = self._advance(match, state, limit if mode == 'pve' else 0)
+        result = self._advance(match, state, limit if mode in ('pve', 'solo_practice') else 0)
         self._store(match)
         return result
 
@@ -278,7 +414,7 @@ class BattleMatchService:
                 state = self.engine.apply_command(match.state, player, data.get('command'))
             except core.RuleError as exc:
                 raise BattleError('illegal_action', '不合法的操作，請檢查行動、選項或所需能量。') from exc
-            return self._advance(match, state, limit if match.mode == 'pve' else 0, player)
+            return self._advance(match, state, limit if match.mode in ('pve', 'solo_practice') else 0, player)
 
     def bot_step(self, match_id: str, data: dict) -> dict:
         with self._table(match_id) as match:
@@ -313,6 +449,278 @@ class BattleMatchService:
                 'win_reason': state.win_reason, 'command_count': len(state.command_log)}
 
 
+def _get_db_connection():
+    """Lazy DB connection helper. Never imports psycopg2/database at module load."""
+    try:
+        db_mod = sys.modules.get('database') or sys.modules.get('backend.database')
+        cfg_mod = sys.modules.get('config') or sys.modules.get('backend.config')
+        if cfg_mod is None or db_mod is None:
+            if __package__:
+                from . import config as cfg_mod, database as db_mod
+            else:
+                import config as cfg_mod, database as db_mod
+        if not getattr(cfg_mod, 'DATABASE_URL', ''):
+            return None
+        return db_mod.get_db_connection()
+    except Exception:
+        return None
+
+
+def _card_image_pair(card: dict, catalog: core.CardCatalog | None) -> tuple[str, str]:
+    raw_url = str(card.get('image_url') or '').strip()
+    img_file = str(card.get('image_file') or '').strip()
+    card_id = str(card.get('card_id') or '').strip()
+    pid = str(card.get('printing_id') or '').strip()
+
+    if catalog is not None:
+        try:
+            if pid and pid in catalog.printings:
+                local_u, remote_u = catalog.image_urls(pid)
+                if local_u or remote_u:
+                    return local_u, remote_u
+            if card_id:
+                resolved_pid = catalog.printing_for_legacy(card_id)
+                local_u, remote_u = catalog.image_urls(resolved_pid)
+                if local_u or remote_u:
+                    return local_u, remote_u
+            if card.get('name') and catalog.keys_named(str(card['name'])):
+                key = catalog.resolve_by_name(str(card['name']))
+                local_u, remote_u = catalog.image_urls(catalog.default_printing_id(key))
+                if local_u or remote_u:
+                    return local_u, remote_u
+        except (KeyError, ValueError, TypeError):
+            pass
+
+    if raw_url:
+        local_u, remote_u = resolve_image_urls({'image_url': raw_url, 'legacy_card_id': card_id})
+        return local_u, remote_u
+    if img_file:
+        if img_file.startswith(('http://', 'https://')):
+            return img_file, img_file
+        local_u = img_file if img_file.startswith('/') else f'/images/{img_file}'
+        remote_u = OFFICIAL_TW_CARD_IMG_BASE + Path(img_file).name if _TW_IMG_RE.search(img_file) else ''
+        return local_u, remote_u
+    if card_id.isdigit():
+        fname = f'tw{int(card_id):08d}.png'
+        return f'/images/{fname}', OFFICIAL_TW_CARD_IMG_BASE + fname
+    return '', ''
+
+
+def _normalize_builder_deck(row: dict, source: str, service: BattleMatchService) -> dict:
+    raw_content = row.get('content')
+    if isinstance(raw_content, str):
+        try:
+            parsed = json.loads(raw_content) if raw_content.strip() else []
+        except ValueError:
+            parsed = []
+    elif isinstance(raw_content, (list, dict)):
+        parsed = raw_content
+    else:
+        parsed = []
+
+    if isinstance(parsed, dict):
+        if isinstance(parsed.get('entries'), list):
+            raw_cards = parsed['entries']
+        elif isinstance(parsed.get('cards'), list):
+            raw_cards = parsed['cards']
+        else:
+            raw_cards = []
+    elif isinstance(parsed, list):
+        raw_cards = parsed
+    else:
+        raw_cards = []
+
+    catalog = None
+    try:
+        catalog = service.engine.catalog
+    except Exception:
+        catalog = None
+
+    grouped: OrderedDict[tuple[str, str, str], dict] = OrderedDict()
+    total_count = 0
+    for raw_item in raw_cards:
+        if not isinstance(raw_item, dict):
+            continue
+        nested = raw_item.get('card') if isinstance(raw_item.get('card'), dict) else None
+        item = {**nested, **raw_item} if nested is not None else raw_item
+        is_instance = any(item.get(k) is not None for k in ('uniqueId', 'instanceId', 'instance_id'))
+        if is_instance and nested is None:
+            cnt = 1
+        else:
+            cnt = item.get('qty') if item.get('qty') is not None else item.get('count', item.get('quantity', 1))
+            try:
+                cnt = int(cnt)
+            except (TypeError, ValueError):
+                cnt = 1
+        if cnt <= 0:
+            continue
+        name = str(item.get('name') or item.get('card_name') or '').strip()
+        card_id = str(item.get('card_id') or '').strip()
+        lkey = str(item.get('logical_card_key') or '').strip()
+        pid = str(item.get('printing_id') or item.get('printingId') or '').strip()
+        if not (name or card_id or lkey or pid):
+            continue
+        item_for_img = {**item, 'printing_id': pid} if pid and not item.get('printing_id') else item
+        local_u, remote_u = _card_image_pair(item_for_img, catalog)
+        gkey = (pid or card_id or lkey, name, local_u)
+        if gkey in grouped:
+            grouped[gkey]['count'] += cnt
+        else:
+            entry = {
+                'name': name,
+                'count': cnt,
+                'image_url': local_u,
+                'remote_image_url': remote_u,
+                'card_type': str(item.get('card_type') or item.get('supertype') or ''),
+                'sub_type': str(item.get('sub_type') or item.get('stage') or ''),
+                'element_type': str(item.get('element_type') or ''),
+            }
+            if card_id:
+                entry['card_id'] = card_id
+            if lkey:
+                entry['logical_card_key'] = lkey
+            if pid:
+                entry['printing_id'] = pid
+            grouped[gkey] = entry
+        total_count += cnt
+
+    cards = list(grouped.values())
+
+    def cover_rank(c: dict) -> tuple:
+        ctype = c.get('card_type', '').casefold()
+        cname = c.get('name', '').casefold()
+        is_poke = 'pok' in ctype or '寶可夢' in ctype
+        is_ace = any(cname.endswith(s) for s in ('ex', 'vstar', 'vmax', 'gx', 'v'))
+        has_img = bool(c.get('image_url') or c.get('remote_image_url'))
+        return (has_img, is_poke, is_ace, c.get('count', 0))
+
+    cover = max(cards, key=cover_rank, default={}) if cards else {}
+    preview_cards = [
+        {
+            'name': c['name'],
+            'count': c['count'],
+            'image_url': c['image_url'],
+            'remote_image_url': c['remote_image_url'],
+        }
+        for c in sorted(cards, key=cover_rank, reverse=True)[:4]
+    ]
+
+    playable = False
+    validation_note = ''
+    if catalog is not None and cards:
+        try:
+            service._deck({'cards': cards}, catalog)
+            playable = True
+        except ValueError as exc:
+            _, validation_note = next(
+                (detail for prefix, detail in _DECK_ERRORS.items() if str(exc).startswith(prefix)),
+                ('unknown_card', '部分卡牌尚未收錄於離線對戰卡池'),
+            )
+    elif not cards:
+        validation_note = '空牌組'
+
+    updated = row.get('updated_at') or row.get('created_at')
+    return {
+        'source': source,
+        'id': str(row.get('id') or ''),
+        'name': str(row.get('name') or '未命名牌組'),
+        'card_count': total_count,
+        'updated_at': str(updated) if updated else '',
+        'cover_image_url': cover.get('image_url', ''),
+        'cover_remote_image_url': cover.get('remote_image_url', ''),
+        'preview_cards': preview_cards,
+        'playable': playable,
+        'validation_note': validation_note,
+        'cards': cards,
+    }
+
+
+def _workspace_decks(service: BattleMatchService) -> dict:
+    try:
+        from flask_login import current_user
+        is_auth = bool(getattr(current_user, 'is_authenticated', False))
+    except Exception:
+        current_user = None
+        is_auth = False
+
+    if not is_auth:
+        return {'authenticated': False, 'username': None, 'decks': []}
+
+    user_id = getattr(current_user, 'id', None)
+    username = getattr(current_user, 'username', None) or ''
+    if not user_id:
+        return {'authenticated': False, 'username': None, 'decks': []}
+
+    conn = _get_db_connection()
+    if not conn:
+        return {'authenticated': True, 'username': username, 'decks': []}
+
+    decks = []
+    try:
+        cur = conn.cursor()
+        cur.execute(
+            """
+            SELECT id, name, content, created_at, updated_at
+            FROM user_workspace
+            WHERE user_id = %s AND item_type = 'deck' AND deleted_at IS NULL
+            ORDER BY updated_at DESC NULLS LAST, created_at DESC NULLS LAST
+            LIMIT 50
+            """,
+            (str(user_id),),
+        )
+        for row in cur.fetchall():
+            decks.append(_normalize_builder_deck(dict(row), 'workspace', service))
+
+        cur.execute(
+            """
+            SELECT id, name, content, created_at
+            FROM decks
+            WHERE user_id = %s AND revoked_at IS NULL
+            ORDER BY created_at DESC NULLS LAST
+            LIMIT 30
+            """,
+            (str(user_id),),
+        )
+        for row in cur.fetchall():
+            decks.append(_normalize_builder_deck(dict(row), 'saved_deck', service))
+    except Exception:
+        logging.getLogger(__name__).warning('Failed loading workspace decks for battle arena', exc_info=True)
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
+    return {'authenticated': True, 'username': username, 'decks': decks}
+
+
+def _public_decks(service: BattleMatchService) -> dict:
+    conn = _get_db_connection()
+    if not conn:
+        return {'decks': []}
+    decks = []
+    try:
+        cur = conn.cursor()
+        cur.execute(
+            """
+            SELECT id, name, content, created_at
+            FROM decks
+            WHERE is_public = 1 AND revoked_at IS NULL
+            ORDER BY created_at DESC NULLS LAST
+            LIMIT 20
+            """
+        )
+        for row in cur.fetchall():
+            decks.append(_normalize_builder_deck(dict(row), 'public_deck', service))
+    except Exception:
+        logging.getLogger(__name__).warning('Failed loading public decks for battle arena', exc_info=True)
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
+    return {'decks': decks}
+
+
 def create_battle_blueprint(service: BattleMatchService):
     from flask import Blueprint, jsonify, render_template, request, send_from_directory
 
@@ -326,6 +734,22 @@ def create_battle_blueprint(service: BattleMatchService):
     @bp.route('/js/<path:filename>')
     def javascript(filename):
         return send_from_directory(ROOT / 'frontend/js', filename)
+
+    @bp.route('/assets/pctgweb/<path:filename>')
+    def pctgweb_asset(filename):
+        return send_from_directory(ROOT / 'frontend/assets/pctgweb', filename)
+
+    @bp.route('/images/battle/<filename>')
+    def mounted_scan(filename):
+        from flask import abort, send_file
+
+        # Never treat a request parameter as a filesystem path.
+        if os.environ.get('PTCG_BATTLE_ART_FILES'):
+            _ = service.engine  # Lazy load on a cold worker, even before the lobby request.
+        path = service.art_files.get(filename)
+        if not path or not path.is_file():
+            abort(404)
+        return send_file(path, download_name=filename)
 
     @bp.route('/css/<path:filename>')
     def stylesheet(filename):
@@ -353,7 +777,15 @@ def create_battle_blueprint(service: BattleMatchService):
     def get_match(match_id):
         return service.get_match(match_id, request.args.get('viewer'))
 
+    def get_workspace_decks():
+        return _workspace_decks(service)
+
+    def get_public_decks():
+        return _public_decks(service)
+
     register('/api/battle/demo-decks', service.demo_decks)
+    register('/api/battle/workspace-decks', get_workspace_decks)
+    register('/api/battle/public-decks', get_public_decks)
     register('/api/battle/matches', service.create_match, 'POST')
     register('/api/battle/matches/<match_id>', get_match)
     register('/api/battle/matches/<match_id>/actions', service.apply_action, 'POST')

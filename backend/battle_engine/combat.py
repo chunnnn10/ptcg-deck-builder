@@ -132,7 +132,220 @@ def _damage(state: MatchState, catalog: CardCatalog, target: PokemonInPlay, amou
     if not target.total_damage and amount >= defender['hp'] and passive(target, catalog, 'SURVIVE_FULL_HP'):
         amount = max(0, defender['hp'] - 10)
     target.damage_counters += amount // 10
-    state.event('DAMAGE', player_id=opp.player_id, amount=amount)
+    zone = 'active' if target is opp.active else 'bench'
+    state.event('DAMAGE', player_id=opp.player_id, amount=amount,
+                target_key=target.top.logical_card_key,
+                target_printing_id=target.top.printing_id,
+                target_id=target.instance_id, target_zone=zone)
+
+
+def estimate_attack_damage(state: MatchState, catalog: CardCatalog, player_id: str, attack_index: int) -> Json:
+    """Pure, side-effect-free damage preview for an active Pokémon's attack."""
+    p = state.players.get(player_id)
+    mon = p.active if p else None
+    if not p or not mon:
+        return {
+            'base_damage': 0, 'bonus_damage': 0, 'energy_modifier': 0,
+            'estimated_damage': 0, 'weakness_applied': '', 'resistance_applied': '',
+            'modifier_notes': [], 'modifier_text': '', 'is_variable': False,
+            'will_ko': False, 'defender_remaining_hp': None, 'energy_ready': False,
+            'can_use': False,
+        }
+    attacks = catalog.rules(mon.top.logical_card_key).attacks
+    if not 0 <= attack_index < len(attacks):
+        return {
+            'base_damage': 0, 'bonus_damage': 0, 'energy_modifier': 0,
+            'estimated_damage': 0, 'weakness_applied': '', 'resistance_applied': '',
+            'modifier_notes': [], 'modifier_text': '', 'is_variable': False,
+            'will_ko': False, 'defender_remaining_hp': None, 'energy_ready': False,
+            'can_use': False,
+        }
+    opp = state.opponent(player_id)
+    target = opp.active
+    a = attacks[attack_index]
+    attacker = catalog.get_core(mon.top.logical_card_key)
+    base_damage = a.damage
+    bonus_damage = 0
+    notes: list[str] = []
+    is_variable = False
+
+    for mod in a.modifiers:
+        op, n = mod['op'], mod.get('amount', 0)
+        if op == 'PRIZE_SCALING_DAMAGE':
+            delta = n * opp.prizes_taken
+            bonus_damage += delta
+            if delta:
+                notes.append(f'對手已取 {opp.prizes_taken} 張獎賞 +{delta}')
+        elif op == 'BENCH_SCALING':
+            cnt = ((len(p.bench) if mod['scope'] != 'opponent' else 0)
+                   + (len(opp.bench) if mod['scope'] != 'own' else 0))
+            delta = n * cnt
+            bonus_damage += delta
+            if delta:
+                notes.append(f'備戰區 {cnt} 隻 +{delta}')
+        elif op == 'RETREAT_SCALING':
+            cnt = retreat_cost(opp, catalog) if target else 0
+            delta = n * cnt
+            bonus_damage += delta
+            if delta:
+                notes.append(f'對手撤退費 +{delta}')
+        elif op == 'EX_SCALING':
+            cnt = sum(normalized(catalog.name(m.top.logical_card_key)).endswith('ex') for m in opp.board)
+            delta = n * cnt
+            bonus_damage += delta
+            if delta:
+                notes.append(f'對手 ex 數量 +{delta}')
+        elif op == 'FUSION_SCALING':
+            cnt = sum('fusion' in catalog.get_core(m.top.logical_card_key).get('tags', [])
+                      or m.top.logical_card_key == 'pokemon::多龍巴魯托::hp150::d756ec355693d442' for m in p.board)
+            delta = n * cnt
+            bonus_damage += delta
+            if delta:
+                notes.append(f'匯流寶可夢 +{delta}')
+        elif op == 'HAND_SCALING':
+            cnt = len(opp.hand)
+            delta = n * cnt
+            bonus_damage += delta
+            if delta:
+                notes.append(f'對手手牌 {cnt} 張 +{delta}')
+        elif op == 'COUNTER_SCALING':
+            cnt = mon.damage_counters
+            delta = n * cnt
+            bonus_damage += delta
+            if delta:
+                notes.append(f'自身傷害指示物 +{delta}')
+        elif op == 'ENERGY_SCALING':
+            pool = {'both': [m for m in (mon, target) if m], 'opponent': [target] if target else [],
+                    'board': p.board, 'active': [mon]}[mod['scope']]
+            if mod['basic']:
+                cnt = sum(energy_kind(c, catalog) == 'basic' for m in pool for c in m.attached_energy)
+            else:
+                cnt = sum(not mod['element'] or mod['element'] in unit.provides
+                          for m in pool for unit in extract_energy_units(m, catalog, state))
+            delta = n * cnt
+            bonus_damage += delta
+            if delta:
+                notes.append(f'能量加成 +{delta}')
+        elif op == 'BONUS':
+            when = mod['when']
+            if when == 'heads':
+                is_variable = True
+                notes.append(f'擲硬幣正面 +{n}')
+            else:
+                checks = {
+                    'opponent_damaged': (bool(target and target.damage_counters), '對手已受傷'),
+                    'damaged': (bool(mon.damage_counters), '自身已受傷'),
+                    'behind': (len(p.prizes) > len(opp.prizes), '獎賞卡落後'),
+                    'last_three': (len(opp.prizes) <= 3, '對手剩餘獎賞 ≤3'),
+                    'ex': (bool(target and normalized(catalog.name(target.top.logical_card_key)).endswith('ex')), '對 ex 加成'),
+                    'stadium': (bool(state.stadium and state.stadium.owner_id == p.player_id), '己方競技場'),
+                    'evolved': (mon.turn_evolved == state.turn_number, '本回合進化'),
+                }
+                active_cond, label = checks.get(when, (False, '條件加成'))
+                if active_cond:
+                    bonus_damage += n
+                    notes.append(f'{label} +{n}')
+        elif op == 'COIN_FLIP_BONUS_DAMAGE':
+            is_variable = True
+            notes.append(f'擲硬幣決定（正面 ×{n}）')
+        elif op == 'MILL_SCALING':
+            is_variable = True
+            notes.append(f'棄牌庫頂決定（每張 ×{n}）')
+        elif op == 'SELF_ENERGY_DISCARD_DAMAGE':
+            is_variable = True
+            notes.append(f'丟棄能量增傷（每張 +{n}）')
+        elif op == 'SELF_COUNTER_DAMAGE':
+            is_variable = True
+            notes.append(f'自放指示物增傷（每個 ×{n}）')
+
+    energy_mod = compute_energy_damage_modifier(mon, catalog)
+    raw_base = base_damage + bonus_damage
+    weakness_applied = ''
+    resistance_applied = ''
+    defender_remaining_hp = None
+    estimated = 0
+
+    if target:
+        defender_core = catalog.get_core(target.top.logical_card_key)
+        doll = catalog.rules(target.top.logical_card_key).trainer.get('op') == 'PLAY_DOLL'
+        defender_hp = 30 if doll else defender_core['hp']
+        defender_remaining_hp = max(0, defender_hp - target.total_damage)
+
+    if raw_base > 0:
+        amount = raw_base + energy_mod
+        if energy_mod:
+            notes.append(f'特殊能量 ({energy_mod:+d})')
+        if target:
+            defender = catalog.get_core(target.top.logical_card_key)
+            if player_id == state.active_player:
+                boost = state.turn_flags.get('attack_boost')
+                if boost and normalized(catalog.name(mon.top.logical_card_key)).startswith(boost['prefix']):
+                    amount += boost['amount']
+                    notes.append(f'招式增傷 +{boost["amount"]}')
+            for tool in mon.attached_tools:
+                tname = catalog.name(tool.logical_card_key)
+                if (tname == '奇魯莉安' and 'Grass' in defender['types'] or
+                        tname == '沙奈朵' and 'Darkness' in defender['types']):
+                    amount += 30
+                    notes.append(f'{tname} +30')
+                if normalized(catalog.name(target.top.logical_card_key)).endswith('ex') and (
+                        tname == '極限腰帶' or tname == '電氣球' and catalog.name(mon.top.logical_card_key) == '皮卡丘ex'):
+                    amount += 50
+                    notes.append(f'{tname} +50')
+            for field in ('weaknesses', 'resistances'):
+                for affinity in defender.get(field, []):
+                    symbol = affinity['type'] if isinstance(affinity, dict) else affinity
+                    if normalize_energy_type(symbol) in attacker['types']:
+                        if field == 'weaknesses':
+                            amount = amount * 2
+                            weakness_applied = '×2'
+                        else:
+                            amount = amount - 30
+                            resistance_applied = '-30'
+                        break
+            for ability in catalog.rules(target.top.logical_card_key).abilities:
+                if ability.get('op') == 'DAMAGE_REDUCTION':
+                    amount -= ability['amount']
+                    notes.append(f'對手減傷特性 -{ability["amount"]}')
+            amount = max(0, amount)
+            doll = catalog.rules(target.top.logical_card_key).trainer.get('op') == 'PLAY_DOLL'
+            defender_hp = 30 if doll else defender['hp']
+            if not target.total_damage and amount >= defender_hp and passive(target, catalog, 'SURVIVE_FULL_HP'):
+                amount = max(0, defender_hp - 10)
+                notes.append('對手勤奮之心（滿血保留 10 HP）')
+        estimated = max(0, amount)
+
+    if afflicted(mon, 'confused'):
+        notes.append('自身混亂（攻擊前需擲硬幣）')
+    elif afflicted(mon, 'asleep'):
+        notes.append('睡眠中無法攻擊')
+    elif afflicted(mon, 'paralyzed'):
+        notes.append('麻痺中無法攻擊')
+
+    cost = a.cost.copy()
+    if passive(mon, catalog, 'PRIZE_COST_REDUCTION'):
+        for _ in range(min(cost.count('Colorless'), opp.prizes_taken)):
+            cost.remove('Colorless')
+    energy_ready = can_pay_energy_cost(mon, cost, catalog, state)
+    can_use = (player_id == state.active_player and state.phase == Phase.MAIN
+               and not state.pending_prompt and can_attack(state, catalog, attack_index, a))
+    will_ko = bool(target and estimated > 0 and defender_remaining_hp is not None and estimated >= defender_remaining_hp)
+
+    return {
+        'base_damage': base_damage,
+        'bonus_damage': bonus_damage,
+        'energy_modifier': energy_mod,
+        'estimated_damage': estimated,
+        'weakness_applied': weakness_applied,
+        'resistance_applied': resistance_applied,
+        'modifier_notes': notes,
+        'modifier_text': ' · '.join(notes),
+        'is_variable': is_variable,
+        'will_ko': will_ko,
+        'defender_remaining_hp': defender_remaining_hp,
+        'energy_ready': energy_ready,
+        'can_use': can_use,
+    }
 
 
 def _variable_attack(state: MatchState, catalog: CardCatalog, mod: Json, hit: Json) -> None:
@@ -160,7 +373,10 @@ def attack(state: MatchState, catalog: CardCatalog, index: int) -> None:
     state.enqueue(rule('KNOCK_OUT'), rule('END_TURN'))
     if afflicted(p.active, 'confused') and not state.flip():
         p.active.damage_counters += 3
-        state.event('CONFUSION_DAMAGE', player_id=p.player_id, amount=30)
+        state.event('CONFUSION_DAMAGE', player_id=p.player_id, amount=30,
+                    target_key=p.active.top.logical_card_key,
+                    target_printing_id=p.active.top.printing_id,
+                    target_id=p.active.instance_id, target_zone='active')
         return
     if a.power:
         p.powers_used.append(a.power)
@@ -223,7 +439,10 @@ def resolve_combat(state: MatchState, catalog: CardCatalog, step: Json) -> None:
     elif op == 'APPLY_CONDITION':
         if not step.get('heads') or state.flip():
             _apply_condition(opp.active, step['condition'])
-            state.event('CONDITION', player_id=opp.player_id, condition=step['condition'])
+            state.event('CONDITION', player_id=opp.player_id, condition=step['condition'],
+                        target_key=opp.active.top.logical_card_key,
+                        target_printing_id=opp.active.top.printing_id,
+                        target_id=opp.active.instance_id, target_zone='active')
     elif op == 'DISCARD_ALL_ENERGY':
         if not step.get('tails') or not state.flip():
             refs = {u.source_instance_id for u in extract_energy_units(p.active, catalog, state)
@@ -270,7 +489,10 @@ def checkup(state: MatchState, catalog: CardCatalog) -> None:
             damage = {'poisoned': 1, 'burned': 2}.get(condition, 0)
             if damage:
                 mon.damage_counters += damage
-                state.event('CHECKUP_DAMAGE', player_id=p.player_id, condition=condition, amount=damage * 10)
+                state.event('CHECKUP_DAMAGE', player_id=p.player_id, condition=condition, amount=damage * 10,
+                            target_key=mon.top.logical_card_key,
+                            target_printing_id=mon.top.printing_id,
+                            target_id=mon.instance_id, target_zone='active')
             if ((condition in ('burned', 'asleep') and state.flip())
                     or (condition == 'paralyzed' and p is state.current)):
                 mon.special_conditions[:] = [v for v in mon.special_conditions if v.casefold() != condition]
@@ -288,8 +510,10 @@ def knock_out(state: MatchState, catalog: CardCatalog) -> None:
             if mon.total_damage < (30 if doll else catalog.get_core(key)['hp']):
                 continue
             if mon is p.active:
+                zone = 'active'
                 p.active = None
             else:
+                zone = 'bench'
                 p.bench.remove(mon)
             p.discard.extend(mon.evolution_stack + mon.attached_energy + mon.attached_tools)
             recipient = state.opponent(p.player_id)
@@ -298,7 +522,11 @@ def knock_out(state: MatchState, catalog: CardCatalog) -> None:
             del recipient.prizes[:n]
             recipient.prizes_taken += n
             awards[recipient.player_id] = awards.get(recipient.player_id, 0) + n
-            state.event('KNOCK_OUT', player_id=p.player_id, prizes=n)
+            state.event('KNOCK_OUT', player_id=p.player_id, prizes=n,
+                        card_key=key, printing_id=mon.top.printing_id,
+                        target_zone=zone, winner_id=recipient.player_id)
+            if n > 0:
+                state.event('PRIZE', player_id=recipient.player_id, count=n, prizes=n)
     wins = {}
     for pid in awards:
         reasons = []

@@ -1,0 +1,64 @@
+<!-- Decorative chassis. The two ends share the same rail profile; the playing
+     surface and all interactive hit targets stay in separate coordinate spaces. -->
+<svg class="chassis" viewBox="0 0 1600 800" preserveAspectRatio="none" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
+    <defs>
+        <linearGradient id="rail-alloy" x2="0" y2="1">
+            <stop stop-color="#c4dbf2"/><stop offset=".05" stop-color="#63738e"/>
+            <stop offset=".4" stop-color="#1c2a47"/><stop offset=".87" stop-color="#354766"/>
+            <stop offset="1" stop-color="#121a26"/>
+        </linearGradient>
+        <linearGradient id="rail-deck" x2="0" y2="1">
+            <stop stop-color="#00020f" stop-opacity=".65"/><stop offset=".44" stop-color="#14132a" stop-opacity=".16"/>
+            <stop offset=".92" stop-color="#111329" stop-opacity=".74"/><stop offset="1" stop-color="#05091d"/>
+        </linearGradient>
+        <linearGradient id="rail-center">
+            <stop stop-color="#354662"/><stop offset=".16" stop-color="#acbada"/><stop offset=".36" stop-color="#273250"/>
+            <stop offset=".5" stop-color="#1b2741"/><stop offset=".64" stop-color="#273250"/><stop offset=".84" stop-color="#acbada"/><stop offset="1" stop-color="#354662"/>
+        </linearGradient>
+        <pattern id="rail-ribs" patternUnits="userSpaceOnUse" width="11" height="12" patternTransform="skewX(-32)">
+            <path d="M2 0V12" stroke="#010419" stroke-width="5"/><path d="M6 0V12" stroke="#effaff"/>
+        </pattern>
+        <path id="rail-line" d="M-10 308H52L150 204H404L443 225H1157L1196 204H1450L1548 308H1610"/>
+        <g id="rail-half">
+            <path fill="currentColor" d="M0 0H1600V308H1548L1450 204H1196L1157 225H443L404 204H150L52 308H0Z"/>
+            <path fill="url(#rail-deck)" d="M0 0H1600V308H1548L1450 204H1196L1157 225H443L404 204H150L52 308H0Z"/>
+            <path fill="#060b1d" opacity=".64" d="M0 0H1600V28H1486L1434 4H1165L1136 24H464L435 4H166L114 28H0Z"/>
+            <path fill="#060f21" opacity=".46" d="M0 40H80L142 0H0ZM1600 40H1520L1458 0H1600Z"/>
+            <path d="M0 75L86 20M0 86L103 20M1600 75L1514 20M1600 86L1497 20M400 0L362 172L310 202M1200 0L1238 172L1290 202" fill="none" stroke="#000317" stroke-width="3" opacity=".5"/>
+            <path d="M0 88L103 22M1600 88L1497 22M405 0L367 172L315 202M1195 0L1233 172L1285 202" fill="none" stroke="#fff" stroke-width="1.4" opacity=".32"/>
+            <g fill="none" stroke-linejoin="round">
+                <use href="#rail-line" stroke="#020819" stroke-width="40" transform="translate(0 7)"/>
+                <use href="#rail-line" stroke="url(#rail-center)" stroke-width="33"/>
+                <use href="#rail-line" stroke="#0b1020" stroke-width="29"/>
+                <use href="#rail-line" stroke="url(#rail-alloy)" stroke-width="22"/>
+                <use href="#rail-line" stroke="#071023" stroke-width="12"/>
+                <use href="#rail-line" stroke="currentColor" stroke-width="7"/>
+                <path d="M0 308H52L150 204H302M1298 204H1450L1548 308H1600M485 225H596M1004 225H1115" stroke="#fff" stroke-width="4"/>
+                <path d="M0 344H70L169 240H382L422 261H575M1025 261H1178L1218 240H1431L1530 344H1600" opacity=".36" stroke="#b0cbef" stroke-width="2"/>
+                <path d="M0 353H78L177 249H380M1220 249H1423L1522 353H1600" opacity=".3" stroke="#7183af"/>
+            </g>
+            <path d="M0 215H75L0 296ZM1600 215H1525L1600 296Z" fill="url(#rail-ribs)" opacity=".36"/>
+            <path d="M164 229H180L169 240H153ZM188 229H204L193 240H177ZM212 229H228L217 240H201ZM1436 229H1420L1431 240H1447ZM1412 229H1396L1407 240H1423ZM1388 229H1372L1383 240H1399Z" fill="#ecf5ff" opacity=".56"/>
+            <path d="M720 230H880L858 246H742Z" fill="#0b1526" stroke="#536483" stroke-width="2"/>
+            <path d="M744 234H856L848 240H752Z" fill="currentColor"/>
+        </g>
+    </defs>
+    <use href="#rail-half" color="#ee3855"/>
+    <use href="#rail-half" color="#1574f5" transform="translate(0 800) scale(1 -1)"/>
+</svg>
+<svg class="duel-ring" viewBox="-300 -300 600 600" fill="none" aria-hidden="true">
+    <g stroke="currentColor">
+        <circle r="288" opacity=".28" stroke-dasharray="1 7" stroke-width="5"/>
+        <circle r="278" opacity=".38"/><circle r="271" opacity=".18" stroke-width="7"/>
+        <circle r="255" stroke-width="2" opacity=".38" stroke-dasharray="180 12 6 6 10 5 6 175"/>
+        <circle r="234" opacity=".24"/><circle r="174" stroke-width="2" opacity=".16"/>
+        <circle r="165" stroke-width="8" opacity=".14" stroke-dasharray="2 11"/>
+        <circle r="118" opacity=".22" stroke-width="2"/>
+        <path d="M-209 0L0 -202L209 0L0 202ZM-186 0L0 -164L186 0L0 164Z" opacity=".16"/>
+        <path d="M-259 -92A275 275 0 0 1 -125 -245M259 -92A275 275 0 0 0 125 -245" stroke="#ff7b8f" stroke-width="4" opacity=".58"/>
+        <path d="M-259 92A275 275 0 0 0 -125 245M259 92A275 275 0 0 1 125 245" stroke="#4fcaff" stroke-width="4" opacity=".72"/>
+        <path d="M-300 0H-60M60 0H300" opacity=".6" stroke-width="2"/>
+    </g>
+    <path d="M-269 -11L-258 0L-269 11L-280 0ZM269 -11L258 0L269 11L280 0Z" fill="currentColor"/>
+    <path d="M-30 0L-10 -6L-4 0L-10 6ZM30 0L10 -6L4 0L10 6ZM0 -5L5 0L0 5L-5 0Z" fill="#fff"/>
+</svg>

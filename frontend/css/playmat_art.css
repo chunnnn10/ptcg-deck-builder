@@ -1,0 +1,13 @@
+/* Opt in on the visible <svg>, not the shared sprite. Place card labels above it. */
+svg.pa-art {
+    position: absolute;
+    inset: 0;
+    display: block;
+    width: 100%;
+    height: 100%;
+    max-width: none;
+    border-radius: inherit;
+    overflow: hidden;
+    pointer-events: none;
+    color: var(--el-color, inherit);
+}

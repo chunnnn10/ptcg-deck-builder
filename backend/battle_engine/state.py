@@ -5,20 +5,72 @@ from copy import deepcopy
 from dataclasses import asdict
 
 from .catalog import CardCatalog
+from .combat import estimate_attack_damage, retreat_cost
 from .models import CardInstance, Json, MatchState, PlayerState, PokemonInPlay
+
+_EVENT_CATEGORY = {
+    'START_TURN': 'turn_start',
+    'DRAW': 'draw',
+    'PLAY_BASIC': 'play_pokemon',
+    'EVOLVE': 'evolve',
+    'ATTACH_ENERGY': 'attach_energy',
+    'PLAY_TRAINER': 'play_trainer',
+    'USE_STADIUM': 'play_trainer',
+    'USE_ABILITY': 'use_ability',
+    'DECLARE_ATTACK': 'attack',
+    'DAMAGE': 'damage',
+    'CONFUSION_DAMAGE': 'damage',
+    'CHECKUP_DAMAGE': 'damage',
+    'CONDITION': 'damage',
+    'KNOCK_OUT': 'knockout',
+    'PRIZE': 'prize',
+    'RETREAT': 'retreat',
+    'PROMOTE': 'retreat',
+    'RETURN_DOLL': 'retreat',
+    'HEAL': 'heal',
+    'GAME_OVER': 'victory',
+    'CONCEDE': 'victory',
+    'PASS_TURN': 'turn_end',
+    'COIN_FLIP': 'coin',
+}
+_COND_ZH = {'poisoned': '中毒', 'burned': '灼傷', 'asleep': '睡眠', 'paralyzed': '麻痺', 'confused': '混亂'}
+_REASON_ZH = {
+    'PRIZES': '取完所有獎賞卡',
+    'NO_POKEMON': '對手場上沒有剩餘寶可夢',
+    'DECK_OUT': '對手牌庫抽乾無法抽牌',
+    'CONCEDE': '對手選擇認輸',
+    'SIMULTANEOUS_KO': '雙方同時氣絕',
+}
 
 
 def card_view(card: CardInstance, catalog: CardCatalog) -> Json:
     key = card.logical_card_key
     row, loc = catalog.get_core(key), catalog.get_locale(key)
-    view = {**asdict(card), 'image_url': catalog.get_printing(card.printing_id).get('image_url', '')}
-    for key in ('name', 'subtype_label', 'effect_text', 'rule_text'):
-        view[key] = loc.get(key, '')
-    for key in ('hp', 'stage', 'types', 'supertype', 'subtypes', 'evolves_from_name', 'weaknesses',
-                'resistances', 'retreat_cost', 'rule_boxes'):
-        view[key] = deepcopy(row.get(key))
+    printing = catalog.get_printing(card.printing_id)
+    local_url, remote_url = catalog.image_urls(card.printing_id)
+    rules = catalog.rules(key)
+    marks = row.get('regulation_marks') or []
+    view = {
+        **asdict(card),
+        'image_url': local_url,
+        'remote_image_url': remote_url,
+        'set_code': printing.get('set_code') or '',
+        'set_number': printing.get('set_number') or '',
+        'regulation_mark': printing.get('regulation_mark') or (marks[-1] if marks else ''),
+        'rarity': printing.get('rarity') or '',
+        'is_basic_energy': 'Basic Energy' in (row.get('subtypes') or []),
+        'is_synthetic': card.printing_id.startswith('demo:') or not (local_url or remote_url),
+        'prize_value': rules.prize_value,
+        'ace_spec': rules.ace_spec,
+        'energy_types': deepcopy(row.get('types') or []),
+    }
+    for field in ('name', 'subtype_label', 'effect_text', 'rule_text'):
+        view[field] = loc.get(field, '')
+    for field in ('hp', 'stage', 'types', 'supertype', 'subtypes', 'evolves_from_name', 'weaknesses',
+                  'resistances', 'retreat_cost', 'rule_boxes'):
+        view[field] = deepcopy(row.get(field))
     if row['supertype'] == 'trainer':
-        view['trainer_type'] = catalog.rules(card.logical_card_key).trainer_type
+        view['trainer_type'] = rules.trainer_type
     for group in ('abilities', 'attacks'):
         texts = {item['name_key']: item for item in loc[group]}
         view[group] = []
@@ -29,30 +81,166 @@ def card_view(card: CardInstance, catalog: CardCatalog) -> Json:
     return view
 
 
-def _pokemon(mon: PokemonInPlay, catalog: CardCatalog) -> Json:
+def _pokemon(mon: PokemonInPlay, catalog: CardCatalog, *, state: MatchState | None = None,
+             player_id: str | None = None, is_active: bool = False) -> Json:
     stack = [card_view(c, catalog) for c in mon.evolution_stack]
     if catalog.rules(mon.top.logical_card_key).trainer.get('op') == 'PLAY_DOLL':
         stack[-1]['hp'] = 30
-    return {'instance_id': mon.instance_id, 'card': stack[-1], 'evolution_stack': stack,
-            'attached_energy': [card_view(c, catalog) for c in mon.attached_energy],
-            'attached_tools': [card_view(c, catalog) for c in mon.attached_tools],
-            'damage_counters': mon.damage_counters, 'total_damage': mon.total_damage,
-            'remaining_hp': max(0, stack[-1]['hp'] - mon.total_damage),
-            'special_conditions': mon.special_conditions.copy(), 'turn_played': mon.turn_played,
-            'turn_evolved': mon.turn_evolved, 'ability_used_this_turn': mon.ability_used_this_turn}
+    if is_active and state is not None and player_id is not None:
+        for idx, atk in enumerate(stack[-1]['attacks']):
+            atk['damage_preview'] = estimate_attack_damage(state, catalog, player_id, idx)
+    result = {'instance_id': mon.instance_id, 'card': stack[-1], 'evolution_stack': stack,
+              'attached_energy': [card_view(c, catalog) for c in mon.attached_energy],
+              'attached_tools': [card_view(c, catalog) for c in mon.attached_tools],
+              'damage_counters': mon.damage_counters, 'total_damage': mon.total_damage,
+              'remaining_hp': max(0, stack[-1]['hp'] - mon.total_damage),
+              'special_conditions': mon.special_conditions.copy(), 'turn_played': mon.turn_played,
+              'turn_evolved': mon.turn_evolved, 'ability_used_this_turn': mon.ability_used_this_turn}
+    if is_active and state is not None and player_id is not None:
+        result['effective_retreat_cost'] = retreat_cost(state.players[player_id], catalog)
+    return result
 
 
-def _player(p: PlayerState, catalog: CardCatalog, own: bool) -> Json:
+def _player(state: MatchState, p: PlayerState, catalog: CardCatalog, own: bool) -> Json:
     view = {k: getattr(p, k) for k in ('player_id', 'name', 'mulligan_count', 'prizes_taken',
             'energy_attached_this_turn', 'supporter_played_this_turn', 'retreated_this_turn',
             'stadium_played_this_turn', 'max_bench_size')}
-    view.update(hand_count=len(p.hand), deck_count=len(p.deck), prize_count=len(p.prizes),
-                active=_pokemon(p.active, catalog) if p.active else None,
+    view.update(powers_used=p.powers_used.copy(),
+                hand_count=len(p.hand), deck_count=len(p.deck), prize_count=len(p.prizes),
+                active=_pokemon(p.active, catalog, state=state, player_id=p.player_id, is_active=True) if p.active else None,
                 bench=[_pokemon(mon, catalog) for mon in p.bench],
                 discard=[card_view(c, catalog) for c in p.discard])
     if own:
         view['hand'] = [card_view(c, catalog) for c in p.hand]
     return view
+
+
+def _event_view(event: Json, state: MatchState, catalog: CardCatalog, live_board_ids: set[str]) -> Json:
+    public = ('type', 'turn', 'player_id', 'amount', 'heads', 'reason', 'winner', 'prizes', 'condition', 'count')
+    out: Json = {k: event[k] for k in public if k in event}
+    kind = event.get('type', '')
+    pid = event.get('player_id')
+    pname = state.players[pid].name if pid in state.players else (pid or '')
+    out['category'] = _EVENT_CATEGORY.get(kind, 'action')
+    if pname:
+        out['player_name'] = pname
+
+    card_name = ''
+    if key := event.get('card_key'):
+        if key in catalog.core:
+            card_name = catalog.name(key)
+            out['card_name'] = card_name
+            pid_ref = event.get('printing_id') or catalog.default_printing_id(key)
+            local_url, remote_url = catalog.image_urls(pid_ref)
+            if local_url:
+                out['image_url'] = local_url
+            if remote_url:
+                out['remote_image_url'] = remote_url
+            loc = catalog.get_locale(key)
+            if 'attack_index' in event and 0 <= event['attack_index'] < len(loc.get('attacks', [])):
+                out['attack_name'] = loc['attacks'][event['attack_index']].get('name', '')
+            if 'ability_index' in event and 0 <= event['ability_index'] < len(loc.get('abilities', [])):
+                out['ability_name'] = loc['abilities'][event['ability_index']].get('name', '')
+
+    from_name = ''
+    if fkey := event.get('from_key'):
+        if fkey in catalog.core:
+            from_name = catalog.name(fkey)
+            out['from_name'] = from_name
+
+    target_name = ''
+    if tkey := event.get('target_key'):
+        if tkey in catalog.core:
+            target_name = catalog.name(tkey)
+            out['target_name'] = target_name
+            if tpid := event.get('target_printing_id'):
+                t_local, t_remote = catalog.image_urls(tpid)
+                if t_local:
+                    out['target_image_url'] = t_local
+                if t_remote:
+                    out['target_remote_image_url'] = t_remote
+
+    if tz := event.get('target_zone'):
+        out['target_zone'] = tz
+    # Only expose board instance_ids for Pokémon currently on the public board.
+    if (tid := event.get('target_id')) and tid in live_board_ids:
+        out['target_instance_id'] = tid
+
+    out['text_zh'] = _format_event_zh(out, kind, pname, card_name, from_name, target_name, event)
+    return out
+
+
+def _format_event_zh(out: Json, kind: str, pname: str, card_name: str, from_name: str, target_name: str, raw: Json) -> str:
+    cond = _COND_ZH.get(str(out.get('condition', '')).casefold(), out.get('condition', ''))
+    if kind == 'START_TURN':
+        return f'{pname} 開始第 {out.get("turn", "")} 回合並抽了 {out.get("count", 1)} 張卡'
+    if kind == 'DRAW':
+        return f'{pname} 從牌庫抽了 {out.get("count", 1)} 張卡'
+    if kind == 'PLAY_BASIC':
+        return f'{pname} 將「{card_name}」放上備戰區' if card_name else f'{pname} 派出基礎寶可夢'
+    if kind == 'EVOLVE':
+        if from_name and card_name:
+            return f'{pname} 將「{from_name}」進化為「{card_name}」'
+        return f'{pname} 進化為「{card_name}」' if card_name else f'{pname} 進行進化'
+    if kind == 'ATTACH_ENERGY':
+        if card_name and target_name:
+            return f'{pname} 將「{card_name}」附於「{target_name}」'
+        return f'{pname} 附加了能量卡'
+    if kind == 'PLAY_TRAINER':
+        ttype = raw.get('trainer_type', '')
+        if ttype == 'Pokémon Tool' and card_name and target_name:
+            return f'{pname} 將道具「{card_name}」裝備於「{target_name}」'
+        if ttype == 'Stadium' and card_name:
+            return f'{pname} 放置競技場「{card_name}」'
+        return f'{pname} 使用了「{card_name}」' if card_name else f'{pname} 使用訓練家卡'
+    if kind == 'USE_STADIUM':
+        return f'{pname} 發動競技場「{card_name}」效果' if card_name else f'{pname} 使用競技場'
+    if kind == 'USE_ABILITY':
+        aname = out.get('ability_name', '')
+        if card_name and aname:
+            return f'{pname} 發動「{card_name}」特性【{aname}】'
+        return f'{pname} 發動特性'
+    if kind == 'DECLARE_ATTACK':
+        atk = out.get('attack_name', '')
+        if card_name and atk:
+            return f'{pname} 的「{card_name}」使出【{atk}】！'
+        return f'{pname} 宣告攻擊！'
+    if kind == 'DAMAGE':
+        who = f'「{target_name}」' if target_name else f'{pname} 的寶可夢'
+        return f'{who}受到 {out.get("amount", 0)} 點傷害'
+    if kind == 'CONFUSION_DAMAGE':
+        who = f'「{target_name}」' if target_name else f'{pname} 的戰鬥寶可夢'
+        return f'{who}因混亂受到 {out.get("amount", 0)} 點傷害'
+    if kind == 'CHECKUP_DAMAGE':
+        who = f'「{target_name}」' if target_name else f'{pname} 的寶可夢'
+        return f'{who}因{cond}受到 {out.get("amount", 0)} 點傷害'
+    if kind == 'CONDITION':
+        who = f'「{target_name}」' if target_name else f'{pname} 的戰鬥寶可夢'
+        return f'{who}陷入【{cond}】狀態'
+    if kind == 'KNOCK_OUT':
+        who = f'「{card_name}」' if card_name else f'{pname} 的寶可夢'
+        prizes = out.get('prizes', 0)
+        return f'{who}氣絕！對手取得 {prizes} 張獎賞卡' if prizes else f'{who}氣絕！'
+    if kind == 'PRIZE':
+        return f'{pname} 獲得了 {out.get("count", out.get("prizes", 1))} 張獎賞卡'
+    if kind == 'RETREAT':
+        return f'{pname} 的「{card_name}」撤退' if card_name else f'{pname} 進行撤退'
+    if kind == 'PROMOTE':
+        return f'{pname} 派出「{card_name}」進入戰鬥區' if card_name else f'{pname} 派出新的戰鬥寶可夢'
+    if kind == 'RETURN_DOLL':
+        return f'{pname} 收回「{card_name}」' if card_name else f'{pname} 收回人偶'
+    if kind == 'HEAL':
+        who = f'「{target_name}」' if target_name else f'{pname} 的寶可夢'
+        return f'{who}恢復了 {out.get("amount", 0)} 點 HP'
+    if kind == 'PASS_TURN':
+        return f'{pname} 結束回合'
+    if kind == 'COIN_FLIP':
+        return f'擲硬幣：{"正面" if out.get("heads") else "反面"}'
+    if kind == 'GAME_OVER':
+        winner = out.get('winner')
+        reason = _REASON_ZH.get(out.get('reason', ''), out.get('reason', ''))
+        return f'對局結束！{winner + " 獲勝" if winner else "雙方平手"}（{reason}）'
+    return f'{pname} 完成操作'
 
 
 def prompt_view(state: MatchState, catalog: CardCatalog, viewer: str | None) -> Json | None:
@@ -73,11 +261,13 @@ def prompt_view(state: MatchState, catalog: CardCatalog, viewer: str | None) -> 
 
 def project_view(state: MatchState, catalog: CardCatalog, viewer_player_id: str | None = None) -> Json:
     """Return a detached JSON-ready view. Missing/unknown identity means spectator."""
-    public = ('type', 'turn', 'player_id', 'amount', 'heads', 'reason', 'winner', 'prizes', 'condition')
+    live_board_ids = {m.instance_id for p in state.players.values() for m in p.board}
+    projected_events = [_event_view(e, state, catalog, live_board_ids) for e in state.event_log]
     return {'match_id': state.match_id, 'version': len(state.command_log), 'turn_number': state.turn_number,
             'active_player': state.active_player, 'first_player': state.first_player, 'phase': state.phase,
-            'players': {key: _player(p, catalog, key == viewer_player_id) for key, p in state.players.items()},
+            'players': {key: _player(state, p, catalog, key == viewer_player_id) for key, p in state.players.items()},
             'stadium': card_view(state.stadium, catalog) if state.stadium else None,
             'pending_prompt': prompt_view(state, catalog, viewer_player_id),
-            'event_log': [{k: e[k] for k in public if k in e} for e in state.event_log],
+            'event_log': projected_events,
+            'recent_events': projected_events[-24:],
             'winner': state.winner, 'win_reason': state.win_reason}

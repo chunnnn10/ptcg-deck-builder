@@ -1,0 +1,134 @@
+/* The face is a clipped sheet; the slot, fan and inspector own its placement. */
+:is(.poke-card-frame, .hand-item, .inspector-art-wrap) > .ptcg-card {
+    overflow: hidden;
+    isolation: isolate;
+    /* Opt in below; the global reduced-motion duration alone still starts a transition. */
+    transition-property: none;
+    /* Cut paper, dark backing, contact and a softer cast shadow, in that order. */
+    --depth-stock:
+        0 1px 0 var(--depth-ring, 0px) color-mix(in srgb, var(--text) 65%, transparent),
+        .6px 2px 0 var(--depth-ring, 0px) rgb(4 10 18 / .72),
+        0 3px 3px -1px rgb(0 0 0 / .62),
+        var(--depth-dx, 1px) var(--depth-dy, 6px) 10px -2px rgb(0 0 0 / .48);
+    box-shadow: var(--depth-stock);
+}
+
+/* Keep the interaction outlines in front of the paper edge. */
+.hand-item.playable > .ptcg-card {
+    --depth-ring: 2px;
+    box-shadow: 0 0 0 var(--depth-ring) var(--mint), var(--depth-stock),
+        0 6px 18px color-mix(in srgb, var(--mint) 27%, transparent);
+}
+.hand-item.selected > .ptcg-card {
+    --depth-ring: 3px;
+    box-shadow: 0 0 0 var(--depth-ring) var(--gold), var(--depth-stock),
+        0 0 24px color-mix(in srgb, var(--gold) 53%, transparent);
+}
+.inspector-art-wrap > .ptcg-card {
+    --depth-lens: 74rem;
+}
+
+/* Both coatings sit above the image or fallback, but below the frame's badges. */
+:is(.poke-card-frame, .hand-item, .inspector-art-wrap) > .ptcg-card::before,
+:is(.poke-card-frame, .hand-item, .inspector-art-wrap) > .ptcg-card::after {
+    content: '';
+    position: absolute;
+    inset: 0;
+    border-radius: inherit;
+    z-index: 1;
+    pointer-events: none;
+    transition-property: none;
+}
+:is(.poke-card-frame, .hand-item, .inspector-art-wrap) > .ptcg-card::before {
+    box-shadow: inset 1px 1px 0 rgb(255 255 255 / .32), inset -1px -1px 0 rgb(0 0 0 / .34);
+    background-image: var(--depth-glint, none), linear-gradient(125deg, rgb(255 255 255 / .08), transparent 27%);
+}
+:is(.poke-card-frame, .hand-item, .inspector-art-wrap) > .ptcg-card::after {
+    mix-blend-mode: screen;
+    opacity: var(--depth-gloss, .04);
+    background-image: radial-gradient(ellipse 23% 17%, white, rgb(255 255 255 / .42) 40%, transparent);
+    background-size: 200% 200%;
+    background-position: var(--depth-spot, 77% 82%);
+}
+
+/* The fine ruling and spectrum slide against the light, not across the whole print. */
+:is(.poke-card-frame, .hand-item, .inspector-art-wrap) > .ptcg-card.foil::after {
+    opacity: var(--depth-foil, .11);
+    background-image:
+        repeating-linear-gradient(121deg, transparent 0 3px, rgb(255 255 255 / .28) 3px 4px),
+        repeating-linear-gradient(112deg, var(--mint), var(--blue) 6%, var(--violet) 12%,
+            var(--p2-accent) 18%, var(--gold-soft) 23%, var(--mint) 30%);
+    background-position: var(--depth-spectrum, 50% 50%);
+    mask-image: radial-gradient(ellipse 30% 24%, black, rgb(0 0 0 / .65) 36%, transparent);
+    mask-size: 200% 200%;
+    mask-position: var(--depth-spot, 77% 82%);
+}
+
+@media (any-hover: hover) and (any-pointer: fine) and (prefers-reduced-motion: no-preference) {
+    body:not(.is-dragging) :is(.poke-card-frame, .hand-item, .inspector-art-wrap) > .ptcg-card {
+        transition: transform .2s ease-out, box-shadow .2s ease-out;
+    }
+    body:not(.is-dragging) :is(.poke-card-frame, .hand-item, .inspector-art-wrap) > .ptcg-card::after {
+        transition: opacity .16s, background-position .14s ease-out, mask-position .14s ease-out;
+    }
+    body:not(.is-dragging) :is(.poke-card-frame, .hand-item, .inspector-art-wrap) > .ptcg-card[data-depth-tracking] {
+        /* A double-sized gradient moves one card width as its position goes from 100% to 0%. */
+        --depth-spot: calc(50% - var(--depth-x) * 47%) calc(50% - var(--depth-y) * 47%);
+        --depth-spectrum: calc(50% + var(--depth-x) * 13%) calc(50% + var(--depth-y) * 9%);
+        --depth-gloss: .15;
+        --depth-foil: .22;
+        --depth-dx: calc(1px - var(--depth-x) * 2px);
+        --depth-dy: calc(6px - var(--depth-y) * 2px);
+        transform: perspective(var(--depth-lens, 34rem))
+            rotateX(calc(var(--depth-y) * 4deg)) rotateY(calc(var(--depth-x) * -5deg));
+        transition-duration: .1s;
+    }
+}
+
+/* Only the renderer marks incoming instances. Recede inside the button's footprint,
+   rock back once on contact, and leave the fan and pointer tilt independent. */
+@keyframes depth-land {
+    from {
+        transform: perspective(32rem) translate3d(5%, -8%, -8rem) rotateX(-24deg) rotateY(14deg) rotateZ(3deg);
+    }
+    66% {
+        transform: perspective(32rem) translate3d(-.4%, -.6%, -.35rem) rotateX(3deg) rotateY(-1.5deg) rotateZ(-.4deg);
+    }
+    to { transform: none; }
+}
+@keyframes depth-skim {
+    from { background-position: 0% 0, 0 0; }
+    to { background-position: 100% 0, 0 0; }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+    .hand-item.just-drawn > .ptcg-card {
+        animation: depth-land .36s cubic-bezier(.2, .7, .32, 1) var(--depth-delay, 0s) backwards;
+        animation-composition: add;
+    }
+    .hand-item.just-drawn > .ptcg-card::before {
+        /* At either end the entire glint is beyond the clipped edge. */
+        --depth-glint: linear-gradient(116deg, transparent 42%, rgb(255 255 255 / .14) 50%, transparent 55%);
+        background-size: 360% 100%, auto;
+        animation: depth-skim .28s linear var(--depth-delay, 0s);
+    }
+    /* A short, capped stagger even when a whole hand comes in at once. */
+    .hand-item.just-drawn ~ .hand-item.just-drawn > .ptcg-card { --depth-delay: 36ms; }
+    .hand-item.just-drawn ~ .hand-item.just-drawn ~ .hand-item.just-drawn > .ptcg-card { --depth-delay: 72ms; }
+
+    /* Keep the same animation names so dropping a card cannot restart them. */
+    body.is-dragging .hand-item.just-drawn > .ptcg-card,
+    body.is-dragging .hand-item.just-drawn > .ptcg-card::before {
+        animation-duration: 0s;
+        animation-delay: 0s;
+    }
+}
+
+/* A staggered run of light edges and dark seams, confined to the top card's shadow. */
+.deck-stack.has-cards > .card-back {
+    box-shadow:
+        0 1px 0 var(--muted), .5px 2px 0 var(--bg-deep),
+        1px 3px 0 color-mix(in srgb, var(--muted) 80%, var(--line)), 1px 4px 0 var(--bg),
+        1.5px 5px 0 color-mix(in srgb, var(--muted) 55%, var(--line)), 2px 6px 0 var(--bg-deep),
+        2px 8px 4px -1px rgb(0 0 0 / .62);
+}
