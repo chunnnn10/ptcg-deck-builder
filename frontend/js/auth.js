@@ -1,10 +1,14 @@
 // /Pokemon/public/js/auth.js
 
-function useAuth() {
+function useAuth({ prepareLeave = () => true } = {}) {
     const { ref, reactive, onMounted } = Vue;
 
     const user = ref(null);
-    const isAuthenticated = ref(false);
+    const isAuthenticated = Vue.computed(() => user.value !== null);
+    const authGeneration = ref(0);
+    const authError = ref('');
+    let attempt = 0;
+    const identityEvent = 'ptcg.identity.changed';
     const showAuthModal = ref(false);
     const showUserMenu = ref(false); // [新增] 用戶選單開關
     const authMode = ref('login'); // 'login' 或 'register'
@@ -23,48 +27,80 @@ function useAuth() {
     const forgotLoading = ref(false);
     const forgotVerifyLink = ref('');
 
-    const checkAuth = async () => {
-        try {
-            const res = await fetch('/api/auth/user');
-            const data = await res.json();
-            if (data.is_authenticated) {
-                user.value = data.user;
-                isAuthenticated.value = true;
-            } else {
-                user.value = null;
-                isAuthenticated.value = false;
-            }
-        } catch (e) {
-            console.error("Auth check failed", e);
+    function accept(identity, broadcast = false) {
+        user.value = identity;
+        showUserMenu.value = false;
+        showAuthModal.value = false;
+        authForm.username = authForm.email = authForm.password = '';
+        authNotice.value = authError.value = '';
+        if (authGeneration.value) {
+            showForgotModal.value = false;
+            forgotToken.value = forgotEmail.value = forgotPassword.value = forgotPassword2.value = '';
+            forgotMessage.value = forgotVerifyLink.value = '';
         }
+        authGeneration.value++;
+        if (broadcast) {
+            // No identity, credentials or private document data in the event.
+            try { localStorage.setItem(identityEvent, EditorAPI.uid()); } catch { /* Workspace also checks the cookie atomically. */ }
+        }
+    }
+
+    async function readIdentity(signal) {
+        const res = await fetch('/api/auth/user', { cache: 'no-store', signal });
+        if (!res.ok) throw EditorAPI.problem(res.status);
+        const data = await res.json();
+        EditorAPI.required(data?.is_authenticated === false || (data?.is_authenticated === true && data.user?.id != null));
+        return data.is_authenticated ? data.user : null;
+    }
+
+    const checkAuth = async () => {
+        if (isLoading.value) return false;
+        const ticket = ++attempt;
+        const controller = new AbortController();
+        const timeout = setTimeout(() => controller.abort(), 12000);
+        try {
+            const identity = await readIdentity(controller.signal);
+            if (ticket !== attempt) return false;
+            accept(identity);
+            return true;
+        } catch {
+            if (ticket !== attempt) return false;
+            if (!authGeneration.value) accept(null);
+            authError.value = '未能確認登入狀態。本機草稿仍會保留，請連線後再核對。';
+            return false;
+        } finally { clearTimeout(timeout); }
     };
 
     const login = async () => {
-        if (!authForm.username || !authForm.password) return alert("請輸入帳號/Email與密碼");
+        if (isLoading.value) return false;
+        if (!authForm.username || !authForm.password) return alert('請輸入帳號／電郵及密碼');
+        if (!prepareLeave()) return false;
+        const ticket = ++attempt;
         isLoading.value = true;
+        const controller = new AbortController();
+        const timeout = setTimeout(() => controller.abort(), 30000);
         try {
             const res = await fetch('/api/auth/login', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
+                signal: controller.signal,
+                method: 'POST', headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ username: authForm.username, password: authForm.password })
             });
             const data = await res.json();
-            if (data.success) {
-                user.value = data.user;
-                isAuthenticated.value = true;
-                showAuthModal.value = false;
-                authForm.password = '';
-            } else {
-                alert(data.error || "登入失敗");
+            if (ticket !== attempt) return false;
+            if (!res.ok || data?.success !== true || data.user?.id == null) {
+                authNotice.value = data?.error || '登入失敗。';
+                return false;
             }
-        } catch (e) {
-            alert("連線錯誤");
-        } finally {
-            isLoading.value = false;
-        }
+            accept(data.user, true);
+            return true;
+        } catch {
+            if (ticket === attempt) authNotice.value = '未能確認登入，請檢查連線。';
+            return false;
+        } finally { clearTimeout(timeout); isLoading.value = false; }
     };
 
     const register = async () => {
+        if (isLoading.value) return;
         if (!authForm.username || !authForm.email || !authForm.password) return alert("請填寫所有欄位");
         isLoading.value = true;
         try {
@@ -95,16 +131,29 @@ function useAuth() {
     };
 
     const logout = async () => {
-        if (!confirm("確定要登出嗎？")) return;
+        if (isLoading.value || !confirm('確定登出？未同步的變更只會保留於此瀏覽器，請用同一帳戶復原。處理中的要求可能已提交，重登後請核對。') || !prepareLeave()) return false;
+        const ticket = ++attempt;
+        isLoading.value = true;
+        const controller = new AbortController();
+        const timeout = setTimeout(() => controller.abort(), 30000);
         try {
-            await fetch('/api/auth/logout', { method: 'POST' });
-            user.value = null;
-            isAuthenticated.value = false;
-            showUserMenu.value = false; // 關閉選單
-            window.location.reload(); 
-        } catch (e) {
-            console.error(e);
-        }
+            const res = await fetch('/api/auth/logout', { method: 'POST', signal: controller.signal });
+            const data = await res.json();
+            if (ticket !== attempt) return false;
+            if (!res.ok || data?.success !== true) throw Error();
+            accept(null, true);
+            return true;
+        } catch {
+            if (ticket === attempt) authError.value = '未能確認登出，請檢查連線後再試。';
+            return false;
+        } finally { clearTimeout(timeout); isLoading.value = false; }
+    };
+
+    const identityChanged = event => {
+        if (event.key !== identityEvent) return;
+        ++attempt;
+        accept(null); // stop queued operations before the new identity check
+        checkAuth();
     };
 
     const openAuthModal = (mode = 'login') => {
@@ -117,10 +166,10 @@ function useAuth() {
     };
 
     // 未登錄查詢配額用盡時，由 app.js 的 fetch 攔截觸發此事件
-    window.addEventListener('ptcg:need-login', () => {
+    const requestLogin = () => {
         openAuthModal('login');
         authNotice.value = '未登錄每日查詢次數已用完，請登入或註冊後繼續使用。';
-    });
+    };
 
     // === 忘記密碼方法 ===
     const openForgotModal = () => {
@@ -223,13 +272,19 @@ function useAuth() {
     };
 
     onMounted(() => {
-        checkAuth();
+        window.addEventListener('ptcg:need-login', requestLogin);
+        window.addEventListener('storage', identityChanged);
         checkResetToken();
+    });
+    Vue.onUnmounted(() => {
+        ++attempt;
+        window.removeEventListener('ptcg:need-login', requestLogin);
+        window.removeEventListener('storage', identityChanged);
     });
 
     return {
         user, isAuthenticated, showAuthModal, showUserMenu, authMode, authForm, authNotice, isLoading,
-        checkAuth, login, register, logout, openAuthModal,
+        checkAuth, login, register, logout, openAuthModal, authGeneration, authError,
         // 忘記密碼
         showForgotModal, forgotStep, forgotEmail, forgotToken,
         forgotPassword, forgotPassword2, forgotMessage, forgotLoading, forgotVerifyLink,

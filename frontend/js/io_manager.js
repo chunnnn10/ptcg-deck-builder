@@ -3,32 +3,66 @@
 function useIOManager(deck, addToDeck, currentDeckName, workspaceAPI = null) {
     const { ref, computed } = Vue;
 
-    const showImportModal = ref(false);
-    const importText = ref("");
-    const isImporting = ref(false);
-    const importStatus = ref("");
-    const conflictQueue = ref([]);
-    const notFoundList = ref([]);
-    const importIntoNewTab = ref(true);
-    const importBuffer = ref([]);
+    const codec = globalThis.DeckCodec;
+    const editor = workspaceAPI?.deckSession;
+    const sessionId = () => workspaceAPI?.getSessionId?.();
+    const activeTab = () => editor?.activeDeckTab?.value;
+    const copy = value => JSON.parse(JSON.stringify(value));
+    const onChange = (source, fn) => Vue.watch(source, fn, { flush: "sync" });
+    const errorText = error => error?.message || "連線失敗，請再試。";
+    const asArray = rows => {
+        if (!Array.isArray(rows)) throw new Error("回應的清單格式不正確。請重新載入。");
+        return rows;
+    };
+    const request = async (url, signal, body) => {
+        const response = await fetch(url, body === undefined ? { signal, cache: "no-store" } : {
+            signal, method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body)
+        });
+        const status = response.status;
+        let data;
+        try {
+            data = response.json ? await response.json() : JSON.parse(await response.text());
+        } catch {
+            throw new Error(`無法讀取伺服器回應（HTTP ${status}）。請檢查連線或重新登入。`);
+        }
+        if (response.ok === false || status >= 400 || !(Array.isArray(data) || data?.success === true)) {
+            if (status === 401) throw new Error("請先登入再試。");
+            if (status === 404) throw new Error("找不到牌組或沒有讀取權限，連結亦可能已撤回。");
+            throw new Error(data?.error || `讀取失敗（HTTP ${status}）。`);
+        }
+        return data;
+    };
 
-    const showExportModal = ref(false);
-    const exportTextContent = ref("");
-    const exportWithId = ref(false);
-
-    const showPrintModal = ref(false);
-    const generating = ref(false);
-    const currentGenPage = ref(0);
-    const totalGenPages = ref(0);
-
-    const showSaveModal = ref(false);
-    const saveDeckName = ref("");
-    const saveIsPublic = ref(false);
-    const isSaving = ref(false);
-    const showShareModal = ref(false);
-    const savedDeckId = ref("");
-    const shareUrl = ref("");
-
+    // 每個資源只接受最後一次讀取。即使中途無法 abort（如卡面補全），舊回應也不能寫回。
+    const requests = new Map();
+    const cancelRequest = key => {
+        const old = requests.get(key);
+        if (!old) return;
+        requests.delete(key);
+        old.controller?.abort();
+        if (old.busy) old.busy.value = false;
+    };
+    const beginRequest = (key, busy) => {
+        cancelRequest(key);
+        const session = sessionId();
+        const controller = typeof AbortController === "function" ? new AbortController() : null;
+        const task = {
+            busy, controller, signal: controller?.signal,
+            current: () => requests.get(key) === task && session === sessionId(),
+            finish: () => {
+                if (requests.get(key) !== task) return;
+                requests.delete(key);
+                if (busy) busy.value = false;
+            }
+        };
+        requests.set(key, task);
+        if (busy) busy.value = true;
+        return task;
+    };
+    const publicError = ref("");
+    const jpError = ref("");
+    const limitlessError = ref("");
+    const fieldError = ref("");
     const showDeckLibrary = ref(false);
     const publicDecks = ref([]);
     const publicDecksLoading = ref(false);
@@ -42,7 +76,6 @@ function useIOManager(deck, addToDeck, currentDeckName, workspaceAPI = null) {
     const jpDeckPage = ref(1);
     const jpDeckTotalPages = ref(1);
     const jpSuggestion = ref(null);
-    const jpImportMissing = ref([]);
     const showJpPreviewModal = ref(false);
     const currentJpPreviewImage = ref("");
 
@@ -67,14 +100,6 @@ function useIOManager(deck, addToDeck, currentDeckName, workspaceAPI = null) {
     const limitlessLang = ref("tw");
     const limitlessMode = ref("normal");
     const limitlessImporting = ref(false);
-    const limitlessImportMissing = ref([]);
-    let limitlessTournamentSeq = 0;
-    let limitlessDeckSeq = 0;
-    let limitlessCardsSeq = 0;
-    let limitlessComboSeq = 0;
-    let limitlessImportSeq = 0;
-    let jpListSeq = 0;
-    let jpLoadSeq = 0;
     // 手機版 LimitLess 分步瀏覽：'tournaments' | 'decks' | 'detail'（桌面三欄並排不受影響）
     const limitlessMobileTab = ref("tournaments");
     const limitlessField = ref(null);
@@ -100,88 +125,362 @@ function useIOManager(deck, addToDeck, currentDeckName, workspaceAPI = null) {
         kill_lines_text: "",
         roles_text: "",
     });
-    const importMissingNotice = ref(null);
 
-    const showLiveModal = ref(false);
-    const liveDeckString = ref("");
-    const liveNotFound = ref([]);
-    const isConverting = ref(false);
-
-    const normalizeMissingImportCard = (item = {}) => {
-        const source = item || {};
-        const count = Number(source.count || source.quantity || 1);
+    const printingId = card => codec ? codec.printingId(card) : String(card.card_id || "");
+    const cardName = card => card.name || card.card_name || printingId(card);
+    const quantity = value => {
+        const n = typeof value === "string" && /^\d+$/.test(value) ? Number(value) : value;
+        if (!Number.isSafeInteger(n) || n < 1 || n > 10000) throw new Error("張數必須是 1 至 10,000 的整數。");
+        return n;
+    };
+    const sumQty = rows => rows.reduce((n, row) => n + quantity(row.qty), 0);
+    const missingLine = row => {
+        const name = row.name_tw || row.jp_name || row.name_jp || row.card_name || row.name || row.variant_id || row.card_id;
+        if (!name) throw new Error("未解行缺少卡名或來源編號。");
+        const code = row.jp_code || [row.set_name, row.set_no].filter(Boolean).join(" ") || row.variant_id;
+        const reason = row.reason || row.match_error;
         return {
-            name: source.jp_name || source.name_jp || source.name_tw || source.card_name || source.name || source.variant_id || "Unknown card",
-            count: Number.isFinite(count) && count > 0 ? count : 1,
-            code: source.jp_code || [source.set_name, source.set_no].filter(Boolean).join(" ") || source.variant_id || source.local_card_id || "",
-            reason: source.reason || source.match_error || "中文牌庫中無法找到此卡牌",
-            image_url: source.limitless_image_url || source.image_url || source.image || ""
+            name: String(name), qty: quantity(row.qty ?? row.count ?? row.quantity),
+            ...(code && { code: String(code) }), ...(reason && { reason: String(reason) })
         };
     };
-
-    const openImportMissingNotice = ({
-        source = "import",
-        title = "牌組導入",
-        importedCount = 0,
-        missing = [],
-        pendingConfirm = false,
-        onConfirm = null,
-    } = {}) => {
-        importMissingNotice.value = {
-            source,
-            title,
-            importedCount: Number(importedCount || 0),
-            missing: (missing || []).map(normalizeMissingImportCard),
-            pendingConfirm: !!pendingConfirm,
-            onConfirm: typeof onConfirm === "function" ? onConfirm : null,
-        };
-    };
-
-    const confirmPendingMissingImport = () => {
-        const notice = importMissingNotice.value;
-        if (!notice) return;
-        const cb = notice.onConfirm;
-        importMissingNotice.value = null;
-        if (typeof cb === "function") cb();
-    };
-
-    const closeImportMissingNotice = () => {
-        importMissingNotice.value = null;
-    };
-
-    const makeUniqueDeck = (cards) => (cards || []).map(card => ({
-        ...card,
-        uniqueId: Date.now() + Math.random().toString(36).substr(2, 9)
-    }));
-
-    const openImportedDeckTab = ({ source = "scratch", title = "未命名牌組", cards = [], meta = {} } = {}) => {
-        if (workspaceAPI && typeof workspaceAPI.openImportedDeckTab === "function") {
-            workspaceAPI.openImportedDeckTab({ source, title, cards, meta });
-            return true;
+    const displayLines = cards => {
+        const lines = [];
+        for (const card of cards) {
+            const id = printingId(card);
+            if (!id) throw new Error("部分卡片沒有印刷 ID，請先核對牌組。");
+            const last = lines[lines.length - 1];
+            if (last && last.printingId === id) last.qty++;
+            else lines.push({ name: cardName(card), printingId: id, qty: 1 });
         }
-        return false;
+        return lines;
+    };
+    const describe = row => {
+        if (typeof row === "string") return row;
+        const code = row.reason || row.code;
+        const label = {
+            stale_count_on_instance: `舊檔第 ${row.index + 1} 行是逐張記錄，已略去舊數量 ${row.stale_count}，按 1 張計算。`,
+            deck_size: `牌組有 ${row.total} 張，標準賽需要 ${row.expected} 張。`,
+            no_basic_pokemon: "沒有基礎寶可夢", max_copies: "超出同名上限", rotation: "超出輪替範圍",
+            ace_spec_limit: "超出 ACE SPEC 上限", radiant_limit: "超出光輝寶可夢上限",
+            unresolved_card: "未配對", unknown_printing: "卡庫未有此印刷", missing_regulation_mark: "缺少規則標記",
+            no_official_legality_evidence: "未有官方賽制證明"
+        }[code];
+        return [row.message || label || code, row.name || row.names?.join("、"), row.printingId,
+            row.qty ? `×${row.qty}` : "", row.count != null ? `（${row.count}${row.limit ? ` / ${row.limit}` : ""}）` : ""
+        ].filter(Boolean).join(" ");
+    };
+    const validationMessages = report => {
+        if (!report) return [];
+        return [
+            ...(report.violations || []).map(row => `規則：${describe(row)}`),
+            ...(report.unverified_cards || []).map(row => `待核：${describe(row)}`),
+            ...(report.warnings || []).map(row => `提示：${describe(row)}`)
+        ];
+    };
+    const validateSnapshot = async (doc, warnings) => {
+        let report;
+        try {
+            report = await codec.validate(doc);
+        } catch (e) {
+            if (e.message === "invalid_content") throw new Error("伺服器拒絕這份牌表的結構，請檢查原始資料。");
+            warnings.push(`未能驗證標準賽規則：${errorText(e)}`);
+            return null;
+        }
+        if (report.structure_ok === false) throw new Error("牌表結構不正確。" + validationMessages(report).join("；"));
+        if (report.total_cards != null && report.total_cards !== sumQty(doc.lines) + sumQty(doc.unresolved)) {
+            throw new Error("規則核對的張數與原表不符，請檢查來源。");
+        }
+        warnings.push(...validationMessages(report));
+        return report;
     };
 
-    const replaceCurrentDeckFallback = (cards, title, actionName) => {
-        const run = () => {
-            deck.value.length = 0;
-            deck.value.push(...makeUniqueDeck(cards));
-        };
-        if (workspaceAPI && typeof workspaceAPI.withTimelineBatch === "function") {
-            workspaceAPI.withTimelineBatch(actionName, run);
-        } else {
-            run();
-            if (workspaceAPI && typeof workspaceAPI.markTimelineAction === "function") {
-                workspaceAPI.markTimelineAction(actionName);
+    // 匯入只有一個暫存工作。網絡回應和選圖都不能直接觸碰編輯器。
+    const showImportModal = ref(false);
+    const importText = ref("");
+    const importFormat = ref("text");
+    const importIntoNewTab = ref(true);
+    const isImporting = ref(false);
+    const importStatus = ref("");
+    const importError = ref("");
+    const importFromForm = ref(true);
+    const conflictQueue = ref([]);
+    const importMissingNotice = ref(null); // 所有來源共用的確認畫面（包括沒有缺卡的情況）
+    const notFoundList = computed(() => importMissingNotice.value?.missing || []);
+    const jpImportMissing = computed(() => importMissingNotice.value?.source === "japanese" ? notFoundList.value : []);
+    const limitlessImportMissing = computed(() => importMissingNotice.value?.source === "limitless" ? notFoundList.value : []);
+    const importTargetName = computed(() => activeTab()?.title || currentDeckName.value || "未命名牌組");
+    let importJob = null;
+
+    const resetImport = () => {
+        importJob = null;
+        cancelRequest("import");
+        isImporting.value = limitlessImporting.value = false;
+        importStatus.value = importError.value = "";
+        conflictQueue.value = [];
+        importMissingNotice.value = null;
+    };
+    const cancelImport = () => {
+        resetImport();
+        showImportModal.value = false;
+        importText.value = "";
+    };
+    const openImportModal = (format = "text") => {
+        resetImport();
+        importFormat.value = ["json", "share", "japanese"].includes(format) ? format : "text";
+        importText.value = "";
+        importFromForm.value = importIntoNewTab.value = true;
+        showImportModal.value = true;
+    };
+    const invalidateImport = (message) => {
+        resetImport();
+        importError.value = message;
+    };
+    const targetChanged = job => {
+        const tab = activeTab();
+        return job.tabId !== tab?.id || (editor?.activeDeckTabId && editor.activeDeckTabId.value !== job.tabId)
+            || (!job.newTab && (!tab || tab.readOnly || tab.locked || job.editSeq !== tab.editSeq
+                || job.revision !== tab.baseRevision || job.itemId !== tab.workspaceItemId || job.historyToken !== tab.historyToken));
+    };
+    const stillImporting = job => {
+        if (!job || job !== importJob || !showImportModal.value) return false;
+        if (!job.task.current()) { cancelImport(); return false; }
+        if (targetChanged(job) || !job.sourceCurrent()) {
+            invalidateImport("來源或目標分頁已變更或被鎖定，請重新選擇。尚未加入任何卡片。");
+            return false;
+        }
+        return true;
+    };
+    onChange(showImportModal, visible => { if (!visible) resetImport(); });
+    if (editor) onChange(() => {
+        const tab = activeTab();
+        return [editor.activeDeckTabId?.value, tab?.id, tab?.editSeq, tab?.baseRevision,
+            tab?.workspaceItemId, tab?.historyToken, tab?.readOnly, tab?.locked];
+    }, () => stillImporting(importJob));
+
+    const prepareReview = async (job, decoded) => {
+        const { source, title, meta } = decoded;
+        const warnings = (decoded.warnings || []).map(describe);
+        let cards = decoded.cards;
+        const missing = meta.unresolved || [];
+        const missingCount = sumQty(missing);
+        const total = cards.length + missingCount;
+        if (!total) throw new Error("來源沒有可匯入的卡片，未有建立分頁。");
+        quantity(total);
+        if (decoded.total != null && decoded.total !== total) throw new Error("來源張數不符，請重新載入。未有匯入任何卡片。");
+        let report;
+        if (codec) {
+            importStatus.value = "正在核對印刷 ID 及標準賽規則…";
+            const doc = codec.encode(cards, { ...meta, title });
+            if (cards.length) {
+                let hydrated;
+                try { hydrated = await codec.hydrate(cards); }
+                catch (e) { warnings.push(`未能補齊卡面，保留原印刷 ID 待核：${errorText(e)}`); }
+                if (!stillImporting(job)) return;
+                if (hydrated) {
+                    if (hydrated.length !== cards.length || cards.some((card, i) => printingId(card) !== printingId(hydrated[i]))) {
+                        throw new Error("補齊卡面後印刷 ID 或張數不符，已停止匯入。");
+                    }
+                    cards = hydrated;
+                    const unknown = cards.filter(card => card.catalogMissing);
+                    if (unknown.length) warnings.push(`卡庫未能確認 ${unknown.length} 張，保留原印刷 ID 待核：${[...new Set(unknown.map(printingId))].join("、")}`);
+                }
             }
+            report = await validateSnapshot(doc, warnings);
+            if (!stillImporting(job)) return;
         }
-        currentDeckName.value = title || "未命名牌組";
+        const lines = displayLines(cards);
+        job.payload = { source, title, cards, meta };
+        importMissingNotice.value = {
+            title, source, lines, importedCount: cards.length, missing, missingCount, total,
+            target: job.newTab ? "新分頁" : `加入「${job.targetName}」`,
+            origin: decoded.origin, pendingConfirm: true, warnings, valid: report?.ok
+        };
+        isImporting.value = limitlessImporting.value = false;
+    };
+    const failImport = (job, error) => {
+        if (stillImporting(job)) invalidateImport(errorText(error));
+    };
+    const stageImport = async (source, load, { form = false, sourceCurrent = () => true } = {}) => {
+        const tab = activeTab();
+        resetImport();
+        importFromForm.value = form;
+        showImportModal.value = true;
+        const job = importJob = {
+            task: beginRequest("import", isImporting), source, sourceCurrent,
+            newTab: !form || source === "public" || importIntoNewTab.value,
+            tabId: tab?.id, revision: tab?.baseRevision, editSeq: tab?.editSeq,
+            itemId: tab?.workspaceItemId, targetName: importTargetName.value, historyToken: tab?.historyToken
+        };
+        limitlessImporting.value = source === "limitless";
+        importStatus.value = "正在讀取牌表…";
+        if (!stillImporting(job)) return;
+        try {
+            if (!codec && (editor || !["japanese", "limitless"].includes(source))) throw new Error("未能載入牌組編碼器，請重新整理頁面。");
+            const decoded = await load(job);
+            if (stillImporting(job) && decoded) await prepareReview(job, decoded);
+        } catch (e) { failImport(job, e); }
+    };
+    const confirmImport = () => {
+        const job = importJob;
+        if (!stillImporting(job) || !job.payload || isImporting.value) return false;
+        // 在同步命令前取走工作，防止雙擊及切頁／editSeq 的同步 watcher 再次消費。
+        importJob = null;
+        const payload = job.payload;
+        try {
+            const result = job.newTab ? workspaceAPI?.openImportedDeckTab?.(payload)
+                : editor?.appendInstances(job.tabId, payload.cards, payload.meta);
+            if (!result) throw new Error(job.newTab ? "無法建立新分頁。" : "未能整批加入。請檢查張數限制或返回改用新分頁。");
+        } catch (e) {
+            importJob = job;
+            importError.value = errorText(e);
+            return false;
+        }
+        cancelImport();
+        if (job.source === "limitless") showLimitlessDeckLibrary.value = false;
+        if (job.source === "public") showDeckLibrary.value = false;
+        if (job.source === "japanese") showJpDeckLibrary.value = false;
+        return true;
     };
 
-    const openDeckInTab = (payload, fallbackAction) => {
-        if (!openImportedDeckTab(payload)) {
-            replaceCurrentDeckFallback(payload.cards || [], payload.title, fallbackAction);
+    // 精確文字：名稱 [語言|URI 編碼的完整 printingId] 數量張。印刷 ID 從不經名稱搜尋。
+    const printingRegion = id => {
+        if (/^jp/i.test(id)) return "JP";
+        if (/^prov[:_]/i.test(id)) return "PROV";
+        if (/^en:/i.test(id)) return "EN";
+        return "TW";
+    };
+    const parseTextLine = line => {
+        const exact = line.match(/^(.+?)\s+\[(TW|JP|EN|PROV)\|([^\]\s]+)\]\s+(\d+)\s*張?$/i);
+        if (exact) {
+            let id;
+            try { id = decodeURIComponent(exact[3]); } catch { throw new Error(`無效的印刷 ID：${line}`); }
+            if (!id.trim() || id.trim() !== id || printingRegion(id) !== exact[2].toUpperCase()) {
+                throw new Error(`語言與印刷 ID 不符：${line}`);
+            }
+            return { name: exact[1], printingId: id, qty: quantity(exact[4]) };
         }
+        const pending = line.match(/^(.+?)\s+\[未解\]\s+(\d+)\s*張?$/);
+        if (pending) return { name: pending[1], qty: quantity(pending[2]), pending: true };
+        if (/\[[^\]]*\||\[未解\]/.test(line)) throw new Error(`精確文字格式不正確：${line}`);
+        if (/^(?:Pok[eé]mon|Trainers?|Energy|Total Cards)\s*:/i.test(line) || /^\d+\s+/.test(line)) {
+            throw new Error("暫不支援 PTCG Live 或數量在前的文字。請改用 DeckV2 JSON 或「卡名 2張」，不會以末尾卡號猜測數量。");
+        }
+        if (/\s+[+-]\d+\s*張?$|\s+\d+[.,]\d+\s*張?$/.test(line)) throw new Error(`張數不正確：${line}`);
+        const match = line.match(/^(.+?)\s+(\d+)\s*張?$/);
+        const name = match ? match[1].trim() : line;
+        const qty = match ? quantity(match[2]) : 1;
+        // 舊版括號可能是圖片檔名。只當作完整 ID 待核，絕不 includes 或退回同名首張。
+        const legacy = name.match(/^(.+?)\s+\(([^()]*)\)$/);
+        if (legacy && /^[\w.:/\\-]+$/.test(legacy[2])) {
+            return { name: legacy[1], printingId: legacy[2], qty, legacy: true };
+        }
+        if (legacy && !legacy[2]) return { name: legacy[1], qty, pending: true, reason: "舊版匯出沒有印刷 ID" };
+        return { name, qty };
+    };
+    const decodeTextRows = job => {
+        const lines = [], unresolved = [];
+        for (const { name, qty, printingId, reason } of job.rows) {
+            if (printingId) lines.push({ name, printingId, qty });
+            else unresolved.push({ name, qty, ...(reason && { reason }) });
+        }
+        const title = `文字匯入 ${new Date().toLocaleDateString("zh-HK")}`;
+        const decoded = codec.decode({ schemaVersion: 2, title, format: "standard", lines, unresolved, sourceRef: { source: "text" } });
+        const warnings = [];
+        if (job.rows.some(row => row.legacy)) warnings.push("舊版括號可能是檔名，僅按完整 ID 核對。請檢查卡名及待核印刷。");
+        return { ...decoded, source: "scratch", title, warnings, total: sumQty(job.rows) };
+    };
+    const readText = async (job, text) => {
+        const rows = text.split(/\r?\n/).map(line => line.trim()).filter(Boolean);
+        if (rows.length > 10000) throw new Error("行數過多。請分批匯入。");
+        job.rows = rows.map(parseTextLine);
+        quantity(sumQty(job.rows));
+        const searches = new Map(), conflicts = [];
+        for (const [index, row] of job.rows.entries()) {
+            if (row.printingId || row.pending) continue;
+            importStatus.value = `搜尋 ${index + 1} / ${rows.length}：${row.name}`;
+            if (!searches.has(row.name)) {
+                const results = await request(`/api/search?q=${encodeURIComponent(row.name)}`, job.task.signal);
+                if (!stillImporting(job)) return;
+                const distinct = new Map();
+                for (const card of asArray(results)) {
+                    if (printingId(card)) distinct.set(printingId(card), card);
+                }
+                searches.set(row.name, [...distinct.values()]);
+            }
+            const matches = searches.get(row.name);
+            const exact = matches.filter(card => cardName(card) === row.name);
+            if (exact.length === 1) row.printingId = printingId(exact[0]);
+            else if (!matches.length) row.reason = "找不到相符的印刷";
+            else conflicts.push({ index, name: row.name, count: row.qty, matches: exact.length ? exact : matches });
+        }
+        // 所有搜尋完成後才公開衝突，避免中途清空佇列就提早提交。
+        if (!conflicts.length) return decodeTextRows(job);
+        conflictQueue.value = conflicts;
+        isImporting.value = false;
+    };
+    const resolveConflict = async (item, card) => {
+        const job = importJob;
+        if (!stillImporting(job) || isImporting.value || !item || item !== conflictQueue.value[0]) return;
+        const row = job.rows[item.index];
+        if (card) {
+            const choice = item.matches.find(match => printingId(match) === printingId(card));
+            if (!choice) return;
+            row.printingId = printingId(choice);
+            row.name = cardName(choice);
+        } else row.reason = "未選擇印刷";
+        conflictQueue.value.shift();
+        if (!conflictQueue.value.length) {
+            isImporting.value = true;
+            try { await prepareReview(job, decodeTextRows(job)); }
+            catch (e) { failImport(job, e); }
+        }
+    };
+    const skipConflict = () => resolveConflict(conflictQueue.value[0], null);
+    const decodeDocument = raw => {
+        const decoded = codec.decode(raw);
+        // 舊檔可能在未解行帶空的欄位。非空 ID 應由 codec 拒絕，不把空欄當作印刷。
+        for (const row of decoded.meta.unresolved) {
+            for (const key of ["id", "card_id", "printing_id", "image_file", "image_url"]) delete row[key];
+        }
+        // 不信任上載檔或舊分享的卡面、網址或規則資料；只留清單身分、卡名及文件 metadata。
+        decoded.cards = decoded.cards.map(card => codec.instance({
+            printingId: printingId(card), card_id: printingId(card), name: cardName(card)
+        }));
+        return decoded;
+    };
+    const readJSON = text => {
+        let raw;
+        try { raw = JSON.parse(text.trim()); } catch { throw new Error("JSON 格式不正確。請檢查檔案或貼上的內容。"); }
+        const decoded = decodeDocument(raw);
+        return { ...decoded, title: decoded.title || "JSON 匯入", source: "scratch", origin: "JSON 牌表" };
+    };
+    const startImport = file => {
+        if (isImporting.value || importMissingNotice.value || conflictQueue.value.length) return;
+        const input = importText.value.trim();
+        const fromFile = typeof file?.text === "function";
+        let format = importFormat.value;
+        if (format === "text" && /^(?:\{|\[\s*(?:\{|\]))/.test(input)) format = "json";
+        if (format === "share") return loadPublicDeck(input, { form: true });
+        if (format === "japanese") return loadJpDeck(input, { form: true });
+        return stageImport(format, async job => {
+            if (fromFile) {
+                if (file.size > 4 * 1024 * 1024) throw new Error("JSON 檔案不可大於 4 MB。");
+                const text = await file.text();
+                if (!stillImporting(job)) return;
+                importText.value = text;
+                return readJSON(text);
+            }
+            if (!input) throw new Error("請輸入牌表。");
+            return format === "json" ? readJSON(input) : readText(job, input);
+        }, { form: true });
+    };
+    const importJSONFile = event => {
+        const file = event.target.files?.[0];
+        if (!file) return;
+        event.target.value = "";
+        importFormat.value = "json";
+        return startImport(file);
     };
 
     const openJpPreview = (imgUrl) => {
@@ -196,28 +495,141 @@ function useIOManager(deck, addToDeck, currentDeckName, workspaceAPI = null) {
         searchJpDecks(1);
     };
 
+    // 日碼和 Limitless 現行 API 回逐張實例；只有明確的數量行才用 lines 模式。
+    const externalDeck = (data, source, ref, title, origin, total) => {
+        const missing = asArray(data.missing_cards ?? data.missing ?? []).map(missingLine);
+        let rows = asArray(data.deck);
+        if (rows.some(row => !row || typeof row !== "object" || Array.isArray(row))) throw new Error("牌表行格式錯誤。");
+        const hasQty = row => ["count", "qty", "quantity"].some(key => key in row);
+        const lines = rows.length > 0 && rows.every(hasQty);
+        if (!lines && rows.some(hasQty)) throw new Error("牌表混合了數量行和逐張記錄，無法確認張數。");
+        if (source === "limitless") {
+            if (rows.some(row => row.missing || !(row.printingId || row.card_id || row.printing_id))) {
+                throw new Error("Limitless 回應缺少印刷 ID，不能以牌表行號代替。");
+            }
+            rows = rows.map(row => ({ ...row, id: row.card_id || row.printingId || row.printing_id }));
+        }
+        let cards;
+        // 沒有來源總數時由 codec 拒絕舊版「逐張重複、每張亦有 count」的歧義。
+        if (codec) cards = codec.expand(rows, { lines: lines && (total != null || data.imported_count != null) });
+        else {
+            // 舊版獨立牌庫只可預覽伺服器的逐張資料，不能自行推算數量或處理檔案。
+            if (lines || rows.some(card => !card.card_id)) throw new Error("請先載入牌組編碼器。");
+            const batch = Date.now().toString(36) + Math.random().toString(36).slice(2);
+            cards = rows.map((card, i) => ({ ...card, uniqueId: `${batch}-${i}` }));
+        }
+        if (data.imported_count != null && data.imported_count !== cards.length) throw new Error("回應的可匯入張數不符，請重新載入。");
+        const warnings = [];
+        if (data.fallback_count) warnings.push(`${data.fallback_count} 行採用後備對照，請核對中文印刷。`);
+        return { source, title, cards, warnings, origin, total, meta: {
+            ...ref, sourceRef: { source, ...ref }, unresolved: missing, missing_cards: missing
+        } };
+    };
+    const openDeckLibrary = async () => {
+        publicDeckSearchQuery.value = "";
+        showDeckLibrary.value = true;
+        await searchPublicDecks();
+    };
+    const searchPublicDecks = async () => {
+        const task = beginRequest("publicList", publicDecksLoading);
+        publicDecks.value = [];
+        publicError.value = "";
+        try {
+            const q = encodeURIComponent(publicDeckSearchQuery.value.trim());
+            const data = await request(`/api/decks/public?q=${q}`, task.signal);
+            if (task.current()) publicDecks.value = asArray(data);
+        } catch (e) {
+            if (task.current()) publicError.value = errorText(e);
+        } finally { task.finish(); }
+    };
+    const refreshPublicDecks = () => {
+        cancelRequest("publicList");
+        if (importJob?.source === "public") cancelImport();
+        publicDecks.value = [];
+        if (showDeckLibrary.value) return searchPublicDecks();
+    };
+    const loadPublicDeck = (code, { form = false, listed = false } = {}) => stageImport("public", async job => {
+        const id = String(code ?? "").trim();
+        // 六碼交伺服器按原碼優先、不歧義才忽略大小寫。只有列表中確實存在的舊鍵可原樣載入。
+        if (!/^[a-z0-9]{6}$/i.test(id) && !(listed && publicDecks.value.some(item => item.id === id))) {
+            throw new Error("分享碼必須是完整六位英文字母或數字。");
+        }
+        const data = await request(`/api/deck/${encodeURIComponent(id)}`, job.task.signal);
+        if (!stillImporting(job)) return;
+        if (data.read_only || data.raw_content != null) throw new Error(`這份分享只可讀取，不能匯入（${data.classification || "內容待核"}）。`);
+        if (data.id && data.id !== id && (!/^[a-z0-9]{6}$/i.test(id) || data.id.toUpperCase() !== id.toUpperCase())) {
+            throw new Error("回應的分享碼不符。");
+        }
+        const decoded = decodeDocument(data.document ?? data.deck);
+        const sourceRef = { source: "public", deck_id: data.id || id, release_id: data.release_id,
+            share_revision: data.share_revision, source_revision: data.source_revision };
+        return { ...decoded, source: "public", title: data.name || decoded.title || "公開牌組",
+            origin: `分享碼 ${sourceRef.deck_id}`, total: data.card_count,
+            meta: { ...decoded.meta, deck_id: sourceRef.deck_id, sourceRef } };
+    }, { form });
+    const loadListedPublicDeck = item => loadPublicDeck(item.id, { listed: true });
+    onChange(showDeckLibrary, visible => {
+        if (visible) return;
+        cancelRequest("publicList");
+        if (importJob?.source === "public") cancelImport();
+    });
+
+    const openJpDeckLibrary = async () => {
+        showJpDeckLibrary.value = true;
+        await searchJpDecks(jpDeckPage.value || 1);
+    };
+    const searchJpDecks = async (page = 1) => {
+        const task = beginRequest("jpList", jpDecksLoading);
+        if (importJob?.source === "japanese" && !importFromForm.value) cancelImport();
+        jpDecks.value = [];
+        jpSuggestion.value = null;
+        jpError.value = "";
+        try {
+            const params = new URLSearchParams({ q: jpDeckSearchQuery.value.trim(), page, sort: jpDeckSortMode.value });
+            const data = await request(`/api/decks/japanese/list?${params}`, task.signal);
+            if (!task.current()) return;
+            jpDecks.value = asArray(data.decks);
+            jpDeckPage.value = data.page || 1;
+            jpDeckTotalPages.value = data.pages || 1;
+            jpSuggestion.value = data.suggestion || null;
+        } catch (e) {
+            if (task.current()) jpError.value = errorText(e);
+        } finally { task.finish(); }
+    };
+    const prevJpPage = () => { if (jpDeckPage.value > 1) searchJpDecks(jpDeckPage.value - 1); };
+    const nextJpPage = () => { if (jpDeckPage.value < jpDeckTotalPages.value) searchJpDecks(jpDeckPage.value + 1); };
+    const loadJpDeck = (input, { form = false } = {}) => stageImport("japanese", async job => {
+        const code = String(input ?? "").trim();
+        if (!/^[a-zA-Z0-9_-]+$/.test(code)) throw new Error("請輸入日本牌組碼（英文字母、數字、- 或 _），不要貼上網址。");
+        const data = await request(`/api/decks/japanese/${encodeURIComponent(code)}`, job.task.signal);
+        if (!stillImporting(job)) return;
+        if (data.code && data.code !== code) throw new Error("回應的日本牌組碼不符。");
+        return externalDeck(data, "japanese", { code }, data.name || `日本牌組 ${code}`, `日本牌組碼 ${code} → 中文`, data.total_count);
+    }, { form });
+    onChange(showJpDeckLibrary, visible => {
+        if (visible) return;
+        cancelRequest("jpList");
+        if (importJob?.source === "japanese") cancelImport();
+        showJpPreviewModal.value = false;
+        currentJpPreviewImage.value = "";
+    });
+
     const openLimitlessDeckLibrary = async () => {
         showLimitlessDeckLibrary.value = true;
-        if (limitlessTournaments.value.length === 0) await searchLimitlessTournaments(1);
-        if (!limitlessField.value) await loadLimitlessField();
+        await Promise.all([searchLimitlessTournaments(1), loadLimitlessField()]);
     };
-
     const loadLimitlessField = async () => {
-        limitlessFieldLoading.value = true;
+        const task = beginRequest("field", limitlessFieldLoading);
+        fieldError.value = "";
         try {
-            const res = await fetch(`/api/limitless-meta/field?days=${encodeURIComponent(limitlessFieldDays.value || 30)}&format=standard`);
-            const data = await res.json();
-            if (data.success) {
-                limitlessField.value = data;
-            }
-            const briefRes = await fetch("/api/limitless-meta/briefs");
-            const briefData = await briefRes.json();
-            if (briefData.success) limitlessBriefs.value = briefData.briefs || [];
+            const data = await request(`/api/limitless-meta/field?days=${encodeURIComponent(limitlessFieldDays.value || 30)}&format=standard`, task.signal);
+            if (!task.current()) return;
+            limitlessField.value = data;
+            const briefs = await request("/api/limitless-meta/briefs", task.signal);
+            if (task.current()) limitlessBriefs.value = briefs.briefs || [];
         } catch (e) {
-            console.error(e);
-        } finally {
-            limitlessFieldLoading.value = false;
-        }
+            if (task.current()) fieldError.value = errorText(e);
+        } finally { task.finish(); }
     };
 
     const limitlessPieSlices = computed(() => {
@@ -262,195 +674,210 @@ function useIOManager(deck, addToDeck, currentDeckName, workspaceAPI = null) {
         return parts.length ? `conic-gradient(${parts.join(",")})` : "conic-gradient(#334155 0 100%)";
     });
 
-    const searchLimitlessTournaments = async (page = 1) => {
-        limitlessTournamentsLoading.value = true;
-        try {
-            const params = new URLSearchParams({
-                q: limitlessDeckSearchQuery.value.trim(),
-                page,
-                region: limitlessDeckRegion.value,
-                format: limitlessDeckFormat.value
-            });
-            const res = await fetch(`/api/limitless-tournaments/list?${params.toString()}`);
-            const data = await res.json();
-            if (data.success) {
-                limitlessTournaments.value = data.tournaments || [];
-                limitlessTournamentPage.value = data.page || 1;
-                limitlessTournamentTotalPages.value = data.pages || 1;
-                if (limitlessTournaments.value.length && !selectedLimitlessTournament.value) {
-                    await openLimitlessTournament(limitlessTournaments.value[0].tournament_id);
-                } else if (limitlessTournaments.value.length === 0) {
-                    selectedLimitlessTournament.value = null;
-                    limitlessDecks.value = [];
-                    selectedLimitlessDeck.value = null;
-                }
-            }
-        } catch (e) {
-            console.error(e);
-        } finally {
-            limitlessTournamentsLoading.value = false;
-        }
-    };
-
-    const openLimitlessTournament = async (tournamentId) => {
-        const seq = ++limitlessTournamentSeq;
-        limitlessDecksLoading.value = true;
-        selectedLimitlessDeck.value = null;
-        selectedLimitlessEntry.value = null;
-        try {
-            const params = new URLSearchParams({ q: limitlessDeckSearchQuery.value.trim() });
-            const res = await fetch(`/api/limitless-tournaments/${encodeURIComponent(tournamentId)}/decks?${params.toString()}`);
-            const data = await res.json();
-            if (seq !== limitlessTournamentSeq) return;
-            if (data.success) {
-                selectedLimitlessTournament.value = data.tournament;
-                limitlessDecks.value = data.decks || [];
-                // 手機版自動切到「牌組」頁（桌面三欄無影響）
-                limitlessMobileTab.value = "decks";
-                if (limitlessDecks.value.length) await openLimitlessDeck(limitlessDecks.value[0]);
-            }
-        } catch (e) {
-            console.error(e);
-        } finally {
-            if (seq === limitlessTournamentSeq) limitlessDecksLoading.value = false;
-        }
-    };
-
-    const searchLimitlessDecks = (page = 1) => searchLimitlessTournaments(page);
-
-    const isLimitlessModeAvailable = (mode = limitlessMode.value) => {
-        const detail = selectedLimitlessDeck.value;
-        if (!detail || !detail.deck) return false;
-        const avail = detail.available || {};
-        const hasTw = Boolean(avail.tw && avail.tw[mode]);
-        const hasJp = Boolean(avail.jp && avail.jp[mode]);
-        return hasTw || hasJp;
-    };
-
-    const openLimitlessDeck = async (deckOrEntry) => {
-        const entry = (deckOrEntry && typeof deckOrEntry === "object") ? { ...deckOrEntry } : null;
-        const deckId = entry ? entry.deck_id : deckOrEntry;
-        if (!deckId) return;
-
-        const seq = ++limitlessDeckSeq;
-        limitlessCardsSeq += 1;
-        limitlessComboSeq += 1;
-        limitlessDetailLoading.value = true;
-        limitlessCardsLoading.value = false;
-        selectedLimitlessDeck.value = null;
-        selectedLimitlessEntry.value = entry;
-        selectedLimitlessCombo.value = null;
-        limitlessImportMissing.value = [];
-
-        try {
-            const res = await fetch(`/api/limitless-decks/${encodeURIComponent(deckId)}`);
-            const data = await res.json();
-            if (seq !== limitlessDeckSeq) return;
-            if (data.success) {
-                if (entry && data.deck) {
-                    data.deck = {
-                        ...data.deck,
-                        entry_id: entry.entry_id || data.deck.entry_id,
-                        player_name: entry.player_name || data.deck.player_name,
-                        placement: entry.placement || data.deck.placement,
-                    };
-                }
-                if (!data.cards) data.cards = { tw: {}, jp: {}, en: {} };
-                selectedLimitlessDeck.value = data;
-                const available = data.available || {};
-                const nextMode = (available.tw && available.tw.normal) || (available.jp && available.jp.normal) || (available.en && available.en.normal)
-                    ? "normal"
-                    : ((available.tw && available.tw.bling) || (available.jp && available.jp.bling) || (available.en && available.en.bling) ? "bling" : "normal");
-                const nextLang = available.tw && available.tw[nextMode]
-                    ? "tw"
-                    : (available.jp && available.jp[nextMode] ? "jp" : "en");
-                limitlessMode.value = nextMode;
-                limitlessLang.value = nextLang;
-                // 手機版自動切到「牌表」頁（桌面三欄無影響）
-                limitlessMobileTab.value = "detail";
-                await loadLimitlessCards();
-                if (seq !== limitlessDeckSeq) return;
-                const comboSeq = ++limitlessComboSeq;
-                try {
-                    const comboRes = await fetch(`/api/limitless-decks/${encodeURIComponent(deckId)}/combo`);
-                    const comboData = await comboRes.json();
-                    if (comboSeq !== limitlessComboSeq || seq !== limitlessDeckSeq) return;
-                    if (!selectedLimitlessDeck.value || !selectedLimitlessDeck.value.deck || selectedLimitlessDeck.value.deck.deck_id !== deckId) return;
-                    if (comboData.success && comboData.combo) {
-                        selectedLimitlessCombo.value = comboData.combo;
-                        selectedLimitlessDeck.value.deck.combo_label_zh = comboData.combo.label_zh;
-                        selectedLimitlessDeck.value.deck.combo_label = comboData.combo.label;
-                        selectedLimitlessDeck.value.deck.combo_key = comboData.combo.combo_key;
-                    }
-                } catch (comboErr) {
-                    console.error(comboErr);
-                }
-            } else {
-                alert(data.error || "Limitless deck not found");
-            }
-        } catch (e) {
-            if (seq !== limitlessDeckSeq) return;
-            console.error(e);
-            alert("Limitless deck load failed");
-        } finally {
-            if (seq === limitlessDeckSeq) limitlessDetailLoading.value = false;
-        }
-    };
-
+    // 比賽 → 參賽記錄 → 牌表。切換上層時一併撤銷下層；同一 deck_id 可屬不同選手。
     const closeLimitlessDeckDetail = () => {
-        limitlessDeckSeq += 1;
-        limitlessCardsSeq += 1;
-        limitlessComboSeq += 1;
-        selectedLimitlessDeck.value = null;
-        selectedLimitlessEntry.value = null;
+        ["detail", "cards", "combo"].forEach(cancelRequest);
+        if (importJob?.source === "limitless") cancelImport();
+        selectedLimitlessDeck.value = selectedLimitlessEntry.value = selectedLimitlessCombo.value = null;
+        limitlessError.value = "";
     };
-
-    const setLimitlessMobileTab = (tab) => {
+    const clearTournament = () => {
+        cancelRequest("players");
+        closeLimitlessDeckDetail();
+        selectedLimitlessTournament.value = null;
+        limitlessDecks.value = [];
+    };
+    const clearTournaments = () => {
+        cancelRequest("tournaments");
+        clearTournament();
+        limitlessTournaments.value = [];
+        limitlessMobileTab.value = "tournaments";
+    };
+    onChange([limitlessDeckRegion, limitlessDeckFormat, limitlessDeckSortMode], clearTournaments);
+    onChange(showLimitlessDeckLibrary, visible => {
+        if (visible) return;
+        clearTournaments();
+        cancelRequest("field");
+        closeBriefEditor();
+    });
+    const setLimitlessMobileTab = tab => {
         if (["field", "tournaments", "decks", "detail"].includes(tab)) limitlessMobileTab.value = tab;
     };
-
-    const loadLimitlessCards = async () => {
+    const searchLimitlessTournaments = async (page = 1) => {
+        clearTournaments();
+        const task = beginRequest("tournaments", limitlessTournamentsLoading);
+        try {
+            const params = new URLSearchParams({ q: limitlessDeckSearchQuery.value.trim(), page,
+                region: limitlessDeckRegion.value, format: limitlessDeckFormat.value });
+            const data = await request(`/api/limitless-tournaments/list?${params}`, task.signal);
+            if (!task.current()) return;
+            limitlessTournaments.value = asArray(data.tournaments);
+            limitlessTournamentPage.value = data.page || 1;
+            limitlessTournamentTotalPages.value = data.pages || 1;
+            task.finish();
+            if (limitlessTournaments.value.length) await openLimitlessTournament(limitlessTournaments.value[0].tournament_id);
+        } catch (e) {
+            if (task.current()) limitlessError.value = errorText(e);
+        } finally { task.finish(); }
+    };
+    const searchLimitlessDecks = (page = 1) => searchLimitlessTournaments(page);
+    const openLimitlessTournament = async tournamentId => {
+        clearTournament();
+        const task = beginRequest("players", limitlessDecksLoading);
+        try {
+            const params = new URLSearchParams({ q: limitlessDeckSearchQuery.value.trim() });
+            const data = await request(`/api/limitless-tournaments/${encodeURIComponent(tournamentId)}/decks?${params}`, task.signal);
+            if (!task.current()) return;
+            if (data.tournament?.tournament_id !== tournamentId || asArray(data.decks).some(d => d.tournament_id && d.tournament_id !== tournamentId)) {
+                throw new Error("比賽編號不符，請重新載入。");
+            }
+            selectedLimitlessTournament.value = data.tournament;
+            const decks = data.decks;
+            if (limitlessDeckSortMode.value === "player") decks.sort((a, b) => String(a.player_name || "").localeCompare(b.player_name || ""));
+            if (limitlessDeckSortMode.value === "fetched") decks.sort((a, b) => String(b.fetched_at || "").localeCompare(a.fetched_at || ""));
+            limitlessDecks.value = decks;
+            if (limitlessMobileTab.value !== "field") limitlessMobileTab.value = "decks";
+            task.finish();
+            if (decks.length) await openLimitlessDeck(decks[0]);
+        } catch (e) {
+            if (task.current()) limitlessError.value = errorText(e);
+        } finally { task.finish(); }
+    };
+    const langs = ["tw", "jp", "en"];
+    const modes = ["normal", "bling"];
+    const hasLimitlessVersion = (lang, mode = limitlessMode.value) => {
         const detail = selectedLimitlessDeck.value;
-        if (!detail || !detail.deck) return;
+        return modes.includes(mode) && langs.includes(lang) && detail?.available?.[lang]?.[mode] === true;
+    };
+    const hasLimitlessPreview = mode => langs.some(lang => hasLimitlessVersion(lang, mode));
+    const isLimitlessModeAvailable = (mode = limitlessMode.value) => {
+        const detail = selectedLimitlessDeck.value;
+        const count = detail?.counts?.jp?.[mode];
+        // TW 是 JP 的投影，不是有獨立來源的證據；EN-only 只能預覽。
+        if (!hasLimitlessVersion("jp", mode)) return false;
+        if (detail.cards?.jp?.[mode]?.length === 0 || detail.cards?.tw?.[mode]?.length === 0) return false;
+        // 舊版沒有 counts 時只採納明示的 available.jp。新舊數據矛盾則拒絕匯入。
+        return !detail.counts || (!!count && Number.isSafeInteger(count.card_count) && count.card_count > 0
+            && (count.card_kinds == null || count.card_kinds > 0));
+    };
+    const loadLimitlessCombo = async detail => {
+        const task = beginRequest("combo");
         const deckId = detail.deck.deck_id;
-        const lang = limitlessLang.value;
-        const mode = limitlessMode.value;
-        if (!detail.cards) detail.cards = { tw: {}, jp: {}, en: {} };
-        if (!detail.cards[lang]) detail.cards[lang] = {};
-        if (detail.cards[lang][mode]) return;
-
-        const seq = ++limitlessCardsSeq;
-        limitlessCardsLoading.value = true;
+        try {
+            const data = await request(`/api/limitless-decks/${encodeURIComponent(deckId)}/combo`, task.signal);
+            if (!task.current() || detail !== selectedLimitlessDeck.value || !data.combo || (data.deck_id && data.deck_id !== deckId)) return;
+            selectedLimitlessCombo.value = data.combo;
+            Object.assign(detail.deck, { combo_label_zh: data.combo.label_zh, combo_label: data.combo.label, combo_key: data.combo.combo_key });
+        } catch {
+            // 組合推斷可以不存在；不能阻礙牌表載入或沿用上一副的標籤。
+            if (task.current()) selectedLimitlessCombo.value = null;
+        } finally { task.finish(); }
+    };
+    let settingVersion = false;
+    const selectVersion = (lang, mode) => {
+        settingVersion = true;
+        limitlessMode.value = mode;
+        limitlessLang.value = lang;
+        settingVersion = false;
+        return loadLimitlessCards();
+    };
+    const openLimitlessDeck = async deckOrEntry => {
+        const entry = deckOrEntry && typeof deckOrEntry === "object" ? { ...deckOrEntry } : null;
+        const deckId = entry ? entry.deck_id : deckOrEntry;
+        const tournament = selectedLimitlessTournament.value;
+        closeLimitlessDeckDetail();
+        if (!deckId || (entry?.tournament_id && tournament && entry.tournament_id !== tournament.tournament_id)) return;
+        selectedLimitlessEntry.value = entry;
+        const task = beginRequest("detail", limitlessDetailLoading);
+        if (limitlessMobileTab.value !== "field") limitlessMobileTab.value = "detail";
+        try {
+            const data = await request(`/api/limitless-decks/${encodeURIComponent(deckId)}`, task.signal);
+            if (!task.current()) return;
+            if (data.deck?.deck_id !== deckId) throw new Error("牌組編號不符，請重新載入。");
+            if (entry) {
+                // 牌組共用 metadata 可能來自另一場比賽：選手、名次、賽事以該筆 entry 為準。
+                data.deck = { ...data.deck, ...entry, entry_id: entry.entry_id ?? null,
+                    player_name: entry.player_name || "", placement: entry.placement ?? null,
+                    tournament_id: entry.tournament_id || tournament?.tournament_id,
+                    tournament_title: tournament?.title || entry.tournament_title || "",
+                    source_region: entry.source_region || tournament?.source_region || "",
+                    date: tournament?.date || entry.date || "", location: tournament?.location || entry.location || "" };
+                if (entry.title || entry.archetype || entry.title_zh || entry.archetype_zh) {
+                    for (const key of ["title", "archetype", "title_zh", "archetype_zh"]) data.deck[key] = entry[key] || "";
+                }
+            }
+            data.cards = data.cards || {};
+            selectedLimitlessDeck.value = data;
+            const detail = selectedLimitlessDeck.value;
+            const mode = modes.find(isLimitlessModeAvailable) || modes.find(hasLimitlessPreview) || "normal";
+            const lang = langs.find(item => hasLimitlessVersion(item, mode)) || "tw";
+            task.finish();
+            await Promise.all([selectVersion(lang, mode), loadLimitlessCombo(detail)]);
+        } catch (e) {
+            if (task.current()) limitlessError.value = errorText(e);
+        } finally { task.finish(); }
+    };
+    const loadLimitlessCards = async () => {
+        // 命中快取也要先取消舊請求，不可讓慢回應改寫其他語言或繼續顯示載入中。
+        cancelRequest("cards");
+        if (importJob?.source === "limitless") cancelImport();
+        const detail = selectedLimitlessDeck.value;
+        const lang = limitlessLang.value, mode = limitlessMode.value;
+        limitlessError.value = "";
+        if (!detail || !hasLimitlessVersion(lang, mode) || detail.cards?.[lang]?.[mode]) return;
+        const deckId = detail.deck.deck_id;
+        const task = beginRequest("cards", limitlessCardsLoading);
         try {
             const params = new URLSearchParams({ language: lang, mode });
-            const res = await fetch(`/api/limitless-decks/${encodeURIComponent(deckId)}/cards?${params.toString()}`);
-            const data = await res.json();
-            if (seq !== limitlessCardsSeq) return;
-            if (selectedLimitlessDeck.value !== detail || !detail.deck || detail.deck.deck_id !== deckId) return;
-            if (data.success) {
-                if (!detail.cards[lang]) detail.cards[lang] = {};
-                detail.cards[lang][mode] = data.cards || [];
+            const data = await request(`/api/limitless-decks/${encodeURIComponent(deckId)}/cards?${params}`, task.signal);
+            if (!task.current() || detail !== selectedLimitlessDeck.value || lang !== limitlessLang.value || mode !== limitlessMode.value) return;
+            const mismatch = row => (row.deck_id && row.deck_id !== deckId) || (row.language && row.language !== lang) || (row.mode && row.mode !== mode);
+            if ((data.deck && data.deck.deck_id !== deckId) || mismatch(data) || asArray(data.cards).some(mismatch)) {
+                throw new Error("牌表與選擇的語言或版本不符。請重新載入。");
             }
+            if (!detail.cards[lang]) detail.cards[lang] = {};
+            detail.cards[lang][mode] = data.cards;
         } catch (e) {
-            console.error(e);
-        } finally {
-            if (seq === limitlessCardsSeq) limitlessCardsLoading.value = false;
-        }
+            if (task.current()) limitlessError.value = errorText(e);
+        } finally { task.finish(); }
     };
-
-    const setLimitlessLang = async (lang) => {
-        limitlessLang.value = lang;
-        await loadLimitlessCards();
+    const setLimitlessLang = lang => {
+        if (hasLimitlessVersion(lang)) return selectVersion(lang, limitlessMode.value);
     };
-
-    const setLimitlessMode = async (mode) => {
-        limitlessMode.value = mode;
-        await loadLimitlessCards();
+    const setLimitlessMode = mode => {
+        if (!hasLimitlessPreview(mode)) return;
+        const lang = hasLimitlessVersion(limitlessLang.value, mode) ? limitlessLang.value : langs.find(l => hasLimitlessVersion(l, mode));
+        return selectVersion(lang, mode);
     };
-
-    Vue.watch([limitlessLang, limitlessMode], () => {
-        loadLimitlessCards();
-    });
+    onChange([limitlessLang, limitlessMode], () => { if (!settingVersion) loadLimitlessCards(); });
+    const importLimitlessDeck = async () => {
+        const detail = selectedLimitlessDeck.value;
+        const mode = limitlessMode.value, lang = limitlessLang.value, region = limitlessDeckRegion.value;
+        if (limitlessImporting.value || limitlessCardsLoading.value || limitlessError.value || !detail || !isLimitlessModeAvailable(mode)) return;
+        const entry = selectedLimitlessEntry.value;
+        const deck = detail.deck;
+        const ref = {
+            deck_id: deck.deck_id, entry_id: deck.entry_id, player: deck.player_name, placement: deck.placement,
+            tournament_id: deck.tournament_id, tournament: deck.tournament_title, region: deck.source_region || region,
+            mode, language: "tw", preview_language: lang
+        };
+        const sourceCurrent = () => selectedLimitlessDeck.value === detail && selectedLimitlessEntry.value === entry
+            && lang === limitlessLang.value && mode === limitlessMode.value && region === limitlessDeckRegion.value;
+        const title = getLimitlessDeckName(deck);
+        const origin = ["Limitless", ref.tournament, ref.player, ref.placement && `#${ref.placement}`, mode, `${lang.toUpperCase()} 預覽 → 中文`].filter(Boolean).join(" · ");
+        const total = detail.counts?.jp?.[mode]?.card_count;
+        return stageImport("limitless", async job => {
+            const data = await request(`/api/limitless-decks/${encodeURIComponent(ref.deck_id)}/import`, job.task.signal,
+                { language: "tw", mode, entry_id: ref.entry_id });
+            if (!stillImporting(job)) return;
+            const mismatch = row => (row.entry_id && row.entry_id !== ref.entry_id) || (row.deck_id && row.deck_id !== ref.deck_id)
+                || (row.mode && row.mode !== mode) || (row.language && row.language !== "tw");
+            if (mismatch(data) || asArray(data.deck).some(mismatch)) {
+                throw new Error("匯入來源與所選牌組不符，請重新載入。");
+            }
+            return externalDeck(data, "limitless", ref, title, origin, total);
+        }, { sourceCurrent });
+    };
 
     const getLimitlessCards = () => {
         const detail = selectedLimitlessDeck.value;
@@ -478,439 +905,288 @@ function useIOManager(deck, addToDeck, currentDeckName, workspaceAPI = null) {
     const prevLimitlessPage = () => { if (limitlessTournamentPage.value > 1) searchLimitlessTournaments(limitlessTournamentPage.value - 1); };
     const nextLimitlessPage = () => { if (limitlessTournamentPage.value < limitlessTournamentTotalPages.value) searchLimitlessTournaments(limitlessTournamentPage.value + 1); };
 
-    const importLimitlessDeck = async () => {
-        const detail = selectedLimitlessDeck.value;
-        if (!detail || !detail.deck || limitlessImporting.value) return;
-        const mode = limitlessMode.value;
-        if (!isLimitlessModeAvailable(mode)) {
-            alert("目前所選版本的牌表尚未同步，無法匯入");
-            return;
-        }
-        const entry = selectedLimitlessEntry.value;
-        const frozen = {
-            deckId: detail.deck.deck_id,
-            entryId: (entry && entry.entry_id) || detail.deck.entry_id || null,
-            mode,
-            title: detail.deck.title || "LimitLess Deck",
-            tournament: detail.deck.tournament_title || "",
-            player: (entry && entry.player_name) || detail.deck.player_name || "",
-            placement: (entry && entry.placement) || detail.deck.placement || null,
-        };
-        const seq = ++limitlessImportSeq;
-        limitlessImporting.value = true;
-        limitlessImportMissing.value = [];
+    // 所有出口先同步擷取同一結構的快照。轉換、重選格式、複製及分頁均不再讀 activeTab。
+    const showExportModal = ref(false);
+    const exportWithId = ref(false);
+    const exportTextContent = ref("");
+    const showPrintModal = ref(false);
+    const generating = ref(false);
+    const currentGenPage = ref(0);
+    const totalGenPages = ref(0);
+    const printMissing = ref([]);
+    const printAvailable = ref(0);
+    const showLiveModal = ref(false);
+    const liveDeckString = ref("");
+    const liveNotFound = ref([]);
+    const liveStats = ref(null);
+    const liveMappings = ref([]);
+    const livePartialConfirmed = ref(false);
+    const isConverting = ref(false);
+    const ioOutput = ref(null);
+    const outputError = ref("");
+    const outputMessage = ref("");
+    const outputs = { text: showExportModal, print: showPrintModal, live: showLiveModal };
+    let output = null;
+    const closeOutput = () => {
+        output = null;
+        cancelRequest("output");
+        ioOutput.value = liveStats.value = null;
+        showExportModal.value = showPrintModal.value = showLiveModal.value = false;
+        outputError.value = outputMessage.value = liveDeckString.value = exportTextContent.value = "";
+        liveNotFound.value = liveMappings.value = printMissing.value = [];
+        isConverting.value = livePartialConfirmed.value = generating.value = false;
+        printAvailable.value = currentGenPage.value = totalGenPages.value = 0;
+    };
+    for (const [kind, visible] of Object.entries(outputs)) {
+        onChange(visible, show => { if (!show && output?.kind === kind) closeOutput(); });
+    }
+    const outputCurrent = snap => !!snap && snap === output && snap.task.current() && outputs[snap.kind].value;
+    const openOutput = async kind => {
+        closeOutput();
+        outputs[kind].value = true;
+        const snap = output = { kind, task: beginRequest("output") };
         try {
-            const res = await fetch(`/api/limitless-decks/${encodeURIComponent(frozen.deckId)}/import`, {
-                method: "POST",
-                headers: { "Content-Type": "application/json" },
-                body: JSON.stringify({ language: "tw", mode: frozen.mode })
-            });
-            const raw = await res.text();
-            if (seq !== limitlessImportSeq) return;
-            let data = {};
-            try {
-                data = JSON.parse(raw);
-            } catch (parseErr) {
-                throw new Error(`導入失敗 HTTP ${res.status}`);
-            }
-            if (data.success) {
-                const title = data.name || frozen.title;
-                const missing = Array.isArray(data.missing) ? data.missing : [];
-                const payload = {
-                    source: "limitless",
-                    title,
-                    cards: data.deck || [],
-                    meta: {
-                        deck_id: frozen.deckId,
-                        entry_id: frozen.entryId,
-                        mode: frozen.mode,
-                        tournament: frozen.tournament,
-                        player: frozen.player,
-                        placement: frozen.placement,
-                        missing_cards: missing.map(normalizeMissingImportCard),
-                    },
-                };
-                limitlessImportMissing.value = missing;
-                if (missing.length) {
-                    openImportMissingNotice({
-                        source: "limitless",
-                        title,
-                        importedCount: data.imported_count || (data.deck || []).length,
-                        missing,
-                        pendingConfirm: true,
-                        onConfirm: () => {
-                            openDeckInTab(payload, "匯入 LimitLess 牌組");
-                            showLimitlessDeckLibrary.value = false;
-                        },
-                    });
-                } else {
-                    openDeckInTab(payload, "匯入 LimitLess 牌組");
-                    showLimitlessDeckLibrary.value = false;
-                }
-            } else {
-                alert(data.error || "Limitless deck import failed");
-            }
+            if (!codec) throw new Error("未能載入牌組編碼器，請重新整理頁面。");
+            const tab = activeTab();
+            if (tab?.readOnly) throw new Error("這份牌表只可讀取，請先核對原始內容。");
+            snap.cards = copy(deck.value);
+            snap.doc = codec.encode(snap.cards, { ...tab?.meta, title: currentDeckName.value || "未命名牌組" });
+            const missing = sumQty(snap.doc.unresolved);
+            const total = snap.cards.length + missing;
+            if (!total) throw new Error("牌組是空的。");
+            ioOutput.value = { title: snap.doc.title, total, missing, warnings: [], checking: true };
+            if (kind === "text") regenerateExportText();
+            const warnings = [];
+            const report = await validateSnapshot(snap.doc, warnings);
+            if (!outputCurrent(snap)) return;
+            ioOutput.value = { ...ioOutput.value, checking: false, warnings, valid: report?.ok };
+            return snap;
         } catch (e) {
-            if (seq !== limitlessImportSeq) return;
-            console.error(e);
-            alert("Limitless deck import request failed");
-        } finally {
-            if (seq === limitlessImportSeq) limitlessImporting.value = false;
+            if (!outputCurrent(snap)) return;
+            ioOutput.value = null;
+            outputError.value = errorText(e);
         }
     };
-
-    const openImportModal = () => {
-        importText.value = "";
-        conflictQueue.value = [];
-        notFoundList.value = [];
-        importBuffer.value = [];
-        importIntoNewTab.value = true;
-        showImportModal.value = true;
-    };
-
-    const addImportedTextCard = (card) => {
-        if (importIntoNewTab.value) {
-            importBuffer.value.push({ ...card });
-            return true;
-        }
-        return addToDeck(card);
-    };
-
-    const finishTextImport = () => {
-        if (importIntoNewTab.value && importBuffer.value.length) {
-            const title = `文字匯入 ${new Date().toLocaleDateString("zh-TW")}`;
-            openDeckInTab({
-                source: "scratch",
-                title,
-                cards: importBuffer.value,
-                meta: { source: "text-import" }
-            }, "文字匯入牌組");
-        } else if (workspaceAPI && typeof workspaceAPI.markTimelineAction === "function") {
-            workspaceAPI.markTimelineAction("文字匯入牌組");
-        }
-        importBuffer.value = [];
-        showImportModal.value = false;
-    };
-
-    const startImport = async () => {
-        if (!importText.value.trim()) return;
-        isImporting.value = true;
-        conflictQueue.value = [];
-        notFoundList.value = [];
-        importBuffer.value = [];
-        const lines = importText.value.split("\n").filter(line => line.trim() !== "");
-        for (let i = 0; i < lines.length; i++) {
-            const line = lines[i].trim();
-            importStatus.value = `搜尋: ${line}`;
-            const match = line.match(/^(.+?)(?:\s+\(([a-zA-Z0-9_-]+)\))?\s+(\d+)(?:\s*張?)?$/) || [null, line, null, "1"];
-            const name = match[1].trim();
-            const id = match[2] ? match[2].trim() : null;
-            const count = parseInt(match[3]);
-
-            try {
-                let results = [];
-                if (id) {
-                    const resId = await fetch(`/api/search?q=${encodeURIComponent(id)}`);
-                    results = await resId.json();
-                }
-                if (results.length === 0) {
-                    const resName = await fetch(`/api/search?q=${encodeURIComponent(name)}`);
-                    results = await resName.json();
-                }
-                if (results.length === 0) {
-                    notFoundList.value.push(name);
-                } else if (results.length === 1) {
-                    for (let c = 0; c < count; c++) addImportedTextCard(results[0]);
-                } else {
-                    if (id) {
-                        const exactMatch = results.find(c => c.image_file && c.image_file.includes(id));
-                        if (exactMatch) {
-                            for (let c = 0; c < count; c++) addImportedTextCard(exactMatch);
-                            continue;
-                        }
-                    }
-                    conflictQueue.value.push({ name, count, matches: results });
-                }
-            } catch (e) {
-                notFoundList.value.push(`${name} (error)`);
-            }
-            await new Promise(r => setTimeout(r, 20));
-        }
-        isImporting.value = false;
-        if (conflictQueue.value.length === 0) finishTextImport();
-    };
-
-    const resolveConflict = (item, card) => {
-        for (let i = 0; i < item.count; i++) addImportedTextCard(card);
-        conflictQueue.value.shift();
-        if (conflictQueue.value.length === 0) finishTextImport();
-    };
-
-    const skipConflict = () => {
-        conflictQueue.value.shift();
-        if (conflictQueue.value.length === 0) finishTextImport();
-    };
-
-    const openExportModal = () => {
-        regenerateExportText();
-        showExportModal.value = true;
-    };
-
+    const openExportModal = () => openOutput("text");
     const regenerateExportText = () => {
-        const counts = {};
-        deck.value.forEach(c => {
-            const id = c.image_file ? c.image_file.replace(/\.[^/.]+$/, "") : "";
-            const key = exportWithId.value ? `${c.name} (${id})` : c.name;
-            counts[key] = (counts[key] || 0) + 1;
-        });
-        exportTextContent.value = Object.entries(counts).map(([k, v]) => `${k} ${v}張`).join("\n");
-    };
-
-    const copyExportText = () => navigator.clipboard.writeText(exportTextContent.value).then(() => alert("已複製"));
-
-    const openSaveModal = () => {
-        if (deck.value.length === 0) return alert("牌組是空的");
-        saveDeckName.value = currentDeckName.value || saveDeckName.value || "新牌組";
-        showSaveModal.value = true;
-    };
-
-    const submitSaveDeck = async () => {
-        if (!saveDeckName.value.trim()) return alert("請輸入牌組名稱");
-        isSaving.value = true;
-        try {
-            const res = await fetch("/api/deck/save", {
-                method: "POST",
-                headers: { "Content-Type": "application/json" },
-                body: JSON.stringify({ name: saveDeckName.value, deck: deck.value, is_public: saveIsPublic.value })
-            });
-            const data = await res.json();
-            if (data.success) {
-                currentDeckName.value = saveDeckName.value;
-                savedDeckId.value = data.id;
-                shareUrl.value = `${window.location.origin}/card/${data.id}`;
-                showSaveModal.value = false;
-                showShareModal.value = true;
-            } else {
-                alert("儲存失敗: " + data.error);
+        if (!outputCurrent(output) || output.kind !== "text" || !ioOutput.value) return;
+        const { cards, doc } = output;
+        const lines = [];
+        const singleLine = name => name.replace(/[\r\n]+/g, " ").trim();
+        if (exportWithId.value) {
+            for (const row of displayLines(cards)) {
+                const id = row.printingId;
+                lines.push(`${singleLine(row.name)} [${printingRegion(id)}|${encodeURIComponent(id)}] ${row.qty}張`);
             }
-        } catch (e) {
-            alert("連線失敗");
-        } finally {
-            isSaving.value = false;
-        }
-    };
-
-    const copyShareLink = () => navigator.clipboard.writeText(shareUrl.value).then(() => alert("已複製"));
-
-    const openDeckLibrary = async () => {
-        showDeckLibrary.value = true;
-        publicDeckSearchQuery.value = "";
-        await searchPublicDecks();
-    };
-
-    const searchPublicDecks = async () => {
-        publicDecksLoading.value = true;
-        try {
-            const q = encodeURIComponent(publicDeckSearchQuery.value.trim());
-            const res = await fetch(`/api/decks/public?q=${q}`);
-            publicDecks.value = await res.json();
-        } catch (e) {
-            console.error(e);
-        } finally {
-            publicDecksLoading.value = false;
-        }
-    };
-
-    const loadPublicDeck = async (id, loadCallback = null) => {
-        try {
-            const res = await fetch(`/api/deck/${id}`);
-            const data = await res.json();
-            if (data.success) {
-                if (loadCallback) {
-                    loadCallback(data.deck, data.name);
-                } else {
-                    openDeckInTab({
-                        source: "public",
-                        title: data.name || "公開牌組",
-                        cards: data.deck || [],
-                        meta: { deck_id: id }
-                    }, "載入公開牌組");
-                }
-                showDeckLibrary.value = false;
-            } else {
-                alert(data.error || "牌組載入失敗");
+        } else {
+            const counts = new Map();
+            for (const card of cards) {
+                const name = singleLine(cardName(card));
+                counts.set(name, (counts.get(name) || 0) + 1);
             }
+            for (const [name, qty] of counts) lines.push(`${name} ${qty}張`);
+        }
+        for (const row of doc.unresolved) lines.push(`${singleLine(row.name)} [未解] ${row.qty}張`);
+        exportTextContent.value = lines.join("\n");
+        outputMessage.value = "";
+    };
+    const copyText = async text => {
+        const snap = output;
+        if (!outputCurrent(snap) || !ioOutput.value || !text?.trim()) return false;
+        try {
+            await navigator.clipboard.writeText(text);
+            if (outputCurrent(snap)) outputMessage.value = "已複製。";
+            return true;
+        } catch {
+            if (outputCurrent(snap)) outputMessage.value = "無法寫入剪貼簿，請選取文字手動複製。";
+            return false;
+        }
+    };
+    const copyExportText = () => copyText(exportTextContent.value);
+    const download = (href, filename) => {
+        const link = document.createElement("a");
+        link.download = filename;
+        link.href = href;
+        link.click();
+    };
+    const downloadDeckJSON = () => {
+        if (!outputCurrent(output) || !ioOutput.value || output.kind !== "text") return;
+        try {
+            const doc = output.doc;
+            const url = URL.createObjectURL(new Blob([JSON.stringify(doc, null, 2)], { type: "application/json" }));
+            try { download(url, `${doc.title.replace(/[\\/:*?"<>|]/g, "_")}.json`); }
+            finally { setTimeout(() => URL.revokeObjectURL(url), 1000); }
+        } catch { outputError.value = "未能下載 JSON，請檢查瀏覽器的下載權限。"; }
+    };
+
+    // PTCG Live 的 unresolved 是「行數」而非張數；以輸入及實際輸出張數核對。
+    const canCopyLive = computed(() => !isConverting.value && !!liveDeckString.value.trim() && liveStats.value?.exported > 0
+        && (liveStats.value.missing === 0 || livePartialConfirmed.value));
+    const copyLiveString = () => canCopyLive.value && copyText(liveDeckString.value);
+    const liveQty = row => quantity(row.qty ?? row.count ?? row.quantity);
+    const liveLine = row => [row.name, row.printingId || row.card_id, row.code, row.reason,
+        `×${liveQty(row)}`].filter(Boolean).join(" ");
+    const liveMethod = row => ({ printing: "原印刷", jp_pivot: "日版編號", sibling: "同規則替代印刷",
+        basic_energy: "基本能量", remote: "外部對照", limitless_card_mapping: "Limitless 對照" }[row.method] || row.method || "未提供依據");
+    const applyLiveResult = (snap, data) => {
+        const stats = data.resolution_stats || data.stats;
+        const text = (data.deck_string || "").trim();
+        const exported = stats?.exported_cards;
+        const input = snap.cards.length;
+        const total = ioOutput.value.total;
+        const apiMissing = input - exported;
+        const lines = text.split(/\r?\n/).map(line => line.trim()).filter(Boolean);
+        const byCode = new Map();
+        const lineQty = lines.reduce((n, line) => {
+            if (/^(Pok[eé]mon|Trainers?|Energy):\s*\d+$/i.test(line)) return n;
+            const end = line.match(/^Total Cards:\s*(\d+)$/i);
+            if (end && Number(end[1]) === exported) return n;
+            const match = line.match(/^([1-9]\d*)\s+(.+?\s+[A-Za-z0-9-]+\s+[A-Za-z0-9-]*\d[A-Za-z0-9-]*)$/);
+            if (!match) throw new Error("Live 牌表格式或總張數不符，不可複製。");
+            const qty = quantity(match[1]);
+            byCode.set(match[2], (byCode.get(match[2]) || 0) + qty);
+            return n + qty;
+        }, 0);
+        if (stats?.total_cards !== input || !Number.isSafeInteger(exported) || apiMissing < 0 || lineQty !== exported) {
+            throw new Error("Live 轉換的輸入和輸出張數不符，不可複製。");
+        }
+        const missing = asArray(data.unresolved ?? data.not_found ?? []);
+        if ((!apiMissing && missing.length) || (stats.unresolved_cards != null && stats.unresolved_cards !== apiMissing)) {
+            throw new Error("Live 未解統計與張數不符，不可複製。");
+        }
+        if (missing.every(row => typeof row === "object") && (data.unresolved || missing.length)) {
+            const count = missing.reduce((n, row) => n + liveQty(row), 0);
+            if (count !== apiMissing) throw new Error("Live 未解張數不符，不可複製。");
+        }
+        const mappings = asArray(data.resolutions ?? [...(data.resolved_local || []), ...(data.resolved_remote || [])]);
+        // 舊轉換器會移除 tw: 前綴。只接受相同 ID，並以快照的原編號向用戶展示。
+        const byId = new Map();
+        for (const line of snap.doc.lines) {
+            const id = line.printingId.replace(/^tw:/, "");
+            if (!byId.has(id)) byId.set(id, { ...line, qty: 0 });
+            byId.get(id).qty += line.qty;
+        }
+        const sourceLine = row => {
+            if (typeof row === "string") return row; // 舊版 not_found 沒有結構化 ID。
+            const id = String(row.printingId || row.card_id || "").replace(/^tw:/, "");
+            const source = byId.get(id);
+            if (!source || source.qty < liveQty(row)) throw new Error("Live 回應的印刷或張數與原表不符，不可複製。");
+            source.qty -= liveQty(row);
+            return liveLine({ ...row, printingId: source.printingId, name: source.name || row.name });
+        };
+        if (data.resolutions || data.resolved_local || data.resolved_remote) {
+            // 同一 Live 代碼可能合併多張不同印刷，應按代碼相加而非按行數核對。
+            for (const row of mappings) {
+                if (["name", "name_only", "same_name"].includes(row.method)) throw new Error("Live 只有同名對照，不能確認卡片規則，不可複製。");
+                const code = row.ptcgl_code;
+                byCode.set(code, (byCode.get(code) || 0) - liveQty(row));
+            }
+            if ([...byCode.values()].some(qty => qty !== 0)) throw new Error("Live 代碼與對照明細不符，不可複製。");
+        } else if (exported) {
+            ioOutput.value.warnings.push("伺服器未提供逐張對照，無法確認是否使用替代印刷。");
+        }
+        liveMappings.value = mappings.map(row => `${sourceLine(row)} → ${row.ptcgl_code}（${liveMethod(row)}）`);
+        liveNotFound.value = [...snap.doc.unresolved.map(liveLine), ...missing.map(sourceLine)];
+        if (apiMissing && !missing.length) liveNotFound.value.push(`沒有 Live 對照：${apiMissing} 張（伺服器未提供明細）`);
+        ioOutput.value.warnings.push(...asArray(data.warnings ?? []).map(describe));
+        liveStats.value = { total, exported, missing: total - exported };
+        liveDeckString.value = exported ? text : "";
+        if (!exported) outputMessage.value = data.message || "沒有可轉換的卡片，不能複製。";
+    };
+    const openLiveModal = async () => {
+        const pending = openOutput("live");
+        isConverting.value = true;
+        const snap = output;
+        try {
+            if (!await pending || !outputCurrent(snap)) return;
+            // 未解行不送外部轉換，不憑同名補卡；僅傳有印刷編號的數量行。
+            const data = snap.cards.length ? await request("/api/tools/convert-live", snap.task.signal, {
+                deck: { schemaVersion: 2, lines: snap.doc.lines.map(({printingId, qty}) => ({printingId, qty})), unresolved: [] }
+            }) : { resolution_stats: { total_cards: 0, exported_cards: 0 } };
+            if (outputCurrent(snap)) applyLiveResult(snap, data);
         } catch (e) {
-            alert("牌組載入失敗");
-        }
+            if (outputCurrent(snap)) outputError.value = errorText(e);
+        } finally { if (outputCurrent(snap)) isConverting.value = false; }
     };
 
-    const openPrintModal = () => {
-        if (deck.value.length === 0) return alert("牌組是空的");
-        showPrintModal.value = true;
-    };
-
-    const generateDeckImage = async (format) => {
-        generating.value = true;
-        const isA4 = format === "A4";
-        const cardsPerPage = isA4 ? 9 : 18;
-        const cols = isA4 ? 3 : 6;
-        const totalCards = deck.value.length;
-        const pages = Math.ceil(totalCards / cardsPerPage);
-        totalGenPages.value = pages;
-
-        const loadedResults = await Promise.all(deck.value.map((c, i) => new Promise(res => {
-            const img = new Image();
-            img.crossOrigin = "Anonymous";
-            img.onload = () => res({ img, i, status: "ok" });
-            img.onerror = () => res({ img: null, i, status: "error" });
-            img.src = c.image_url;
-        })));
-
-        const validImg = loadedResults.find(r => r.img);
-        let cardW = 734;
-        let cardH = 1024;
-        if (validImg && validImg.img.naturalWidth > 100) {
-            cardW = validImg.img.naturalWidth;
-            cardH = validImg.img.naturalHeight;
-        }
-
-        for (let p = 0; p < pages; p++) {
+    const openPrintModal = () => openOutput("print");
+    const loadImage = (url, signal) => new Promise(resolve => {
+        if (!url || signal?.aborted) return resolve(null);
+        const img = new Image();
+        const finish = result => {
+            clearTimeout(timer);
+            signal?.removeEventListener("abort", cancel);
+            img.onload = img.onerror = null;
+            if (!result) img.removeAttribute?.("src");
+            resolve(result);
+        };
+        const cancel = () => finish(null);
+        const timer = setTimeout(cancel, 20000);
+        signal?.addEventListener("abort", cancel, { once: true });
+        img.crossOrigin = "anonymous";
+        img.onload = () => finish(img);
+        img.onerror = cancel;
+        img.src = url;
+    });
+    const drawPages = async (snap, images, format) => {
+        const cols = format === "A4" ? 3 : 6;
+        const perPage = cols * 3;
+        totalGenPages.value = Math.ceil(images.length / perPage);
+        const sample = images[0];
+        const w = sample.naturalWidth > 100 ? sample.naturalWidth : 734;
+        const h = sample.naturalWidth > 100 ? sample.naturalHeight : 1024;
+        for (let p = 0; p < totalGenPages.value; p++) {
+            if (!outputCurrent(snap)) return;
             currentGenPage.value = p + 1;
             const canvas = document.createElement("canvas");
+            canvas.width = w * cols;
+            canvas.height = h * 3;
             const ctx = canvas.getContext("2d");
-            const pageCardsCount = Math.min(cardsPerPage, totalCards - p * cardsPerPage);
-            canvas.width = cardW * cols;
-            canvas.height = cardH * 3;
             ctx.fillStyle = "#ffffff";
             ctx.fillRect(0, 0, canvas.width, canvas.height);
-            for (let i = 0; i < pageCardsCount; i++) {
-                const globalIdx = p * cardsPerPage + i;
-                const item = loadedResults[globalIdx];
-                if (item && item.img) {
-                    const col = i % cols;
-                    const row = Math.floor(i / cols);
-                    ctx.drawImage(item.img, col * cardW, row * cardH, cardW, cardH);
-                }
-            }
-            const link = document.createElement("a");
-            const pageSuffix = pages > 1 ? `_page_${p + 1}` : "";
-            link.download = `deck_${format}${pageSuffix}.png`;
-            link.href = canvas.toDataURL("image/png");
-            link.click();
-            await new Promise(r => setTimeout(r, 800));
-        }
-        generating.value = false;
-        showPrintModal.value = false;
-    };
-
-    const openJpDeckLibrary = async () => {
-        showJpDeckLibrary.value = true;
-        await searchJpDecks(jpDeckPage.value || 1);
-    };
-
-    const searchJpDecks = async (page = 1) => {
-        const seq = ++jpListSeq;
-        jpDecksLoading.value = true;
-        try {
-            const q = encodeURIComponent(jpDeckSearchQuery.value.trim());
-            const sort = jpDeckSortMode.value;
-            const res = await fetch(`/api/decks/japanese/list?q=${q}&page=${page}&sort=${sort}`);
-            const data = await res.json();
-            if (seq !== jpListSeq) return;
-            if (data.success) {
-                jpDecks.value = data.decks || [];
-                jpDeckPage.value = data.page || 1;
-                jpDeckTotalPages.value = data.pages || 1;
-                jpSuggestion.value = data.suggestion || null;
-            }
-        } catch (e) {
-            console.error(e);
-        } finally {
-            if (seq === jpListSeq) jpDecksLoading.value = false;
-        }
-    };
-
-    const loadJpDeck = async (code) => {
-        const seq = ++jpLoadSeq;
-        jpDecksLoading.value = true;
-        try {
-            const res = await fetch(`/api/decks/japanese/${encodeURIComponent(code)}`);
-            const data = await res.json();
-            if (seq !== jpLoadSeq) return;
-            if (data.success) {
-                const title = data.name || `日本牌組 ${code}`;
-                const missing = Array.isArray(data.missing_cards) ? data.missing_cards : [];
-                const payload = {
-                    source: "japanese",
-                    title,
-                    cards: data.deck || [],
-                    meta: {
-                        code,
-                        missing_cards: missing.map(normalizeMissingImportCard),
-                    },
-                };
-                jpImportMissing.value = missing;
-                if (missing.length) {
-                    openImportMissingNotice({
-                        source: "japanese",
-                        title,
-                        importedCount: data.imported_count || (data.deck || []).length,
-                        missing,
-                        pendingConfirm: true,
-                        onConfirm: () => {
-                            openDeckInTab(payload, "匯入日本牌組");
-                            showJpDeckLibrary.value = false;
-                        },
-                    });
-                } else {
-                    openDeckInTab(payload, "匯入日本牌組");
-                    showJpDeckLibrary.value = false;
-                }
-            } else {
-                alert("載入失敗: " + data.error);
-            }
-        } catch (e) {
-            if (seq !== jpLoadSeq) return;
-            console.error(e);
-            alert("連線失敗");
-        } finally {
-            if (seq === jpLoadSeq) jpDecksLoading.value = false;
-        }
-    };
-
-    const openLiveModal = async () => {
-        if (deck.value.length === 0) return alert("牌組是空的");
-        showLiveModal.value = true;
-        liveDeckString.value = "";
-        liveNotFound.value = [];
-        isConverting.value = true;
-        try {
-            const res = await fetch("/api/tools/convert-live", {
-                method: "POST",
-                headers: { "Content-Type": "application/json" },
-                body: JSON.stringify({ deck: deck.value })
+            images.slice(p * perPage, (p + 1) * perPage).forEach((img, i) => {
+                ctx.drawImage(img, (i % cols) * w, Math.floor(i / cols) * h, w, h);
             });
-            const data = await res.json();
-            if (data.success) {
-                liveDeckString.value = data.deck_string;
-                liveNotFound.value = data.not_found || [];
-            } else {
-                alert("轉換失敗: " + data.error);
-                showLiveModal.value = false;
-            }
-        } catch (e) {
-            alert("連線失敗");
-            showLiveModal.value = false;
-        } finally {
-            isConverting.value = false;
+            const suffix = totalGenPages.value > 1 ? `_page_${p + 1}` : "";
+            const url = canvas.toDataURL("image/png");
+            if (!url.startsWith("data:image/png")) throw new Error("無法產生 PNG。");
+            download(url, `deck_${format}${suffix}.png`);
+            if (p + 1 < totalGenPages.value) await new Promise(resolve => setTimeout(resolve, 800));
         }
+        if (outputCurrent(snap)) closeOutput();
     };
-
-    const copyLiveString = () => navigator.clipboard.writeText(liveDeckString.value).then(() => alert("已複製"));
-    const prevJpPage = () => { if (jpDeckPage.value > 1) searchJpDecks(jpDeckPage.value - 1); };
-    const nextJpPage = () => { if (jpDeckPage.value < jpDeckTotalPages.value) searchJpDecks(jpDeckPage.value + 1); };
-
+    const generateDeckImage = async (format, partial = false) => {
+        const snap = output;
+        if (!outputCurrent(snap) || !ioOutput.value || snap.kind !== "print" || generating.value) return;
+        if (partial && (!snap.print || !snap.print.images.length)) return;
+        generating.value = true;
+        currentGenPage.value = totalGenPages.value = 0;
+        outputError.value = "";
+        try {
+            if (partial) return await drawPages(snap, snap.print.images, snap.print.format);
+            printMissing.value = [];
+            printAvailable.value = 0;
+            snap.print = null;
+            const cache = new Map();
+            const loaded = await Promise.all(snap.cards.map(card => {
+                const url = card.image_url;
+                if (!cache.has(url)) cache.set(url, loadImage(url, snap.task.signal));
+                return cache.get(url);
+            }));
+            if (!outputCurrent(snap)) return;
+            const images = loaded.filter(Boolean);
+            printAvailable.value = images.length;
+            printMissing.value = [...displayLines(snap.cards.filter((card, i) => !loaded[i])), ...snap.doc.unresolved];
+            if (printMissing.value.length) {
+                snap.print = { images, format };
+                return;
+            }
+            await drawPages(snap, images, format);
+        } catch (e) {
+            if (outputCurrent(snap)) outputError.value = `合成失敗（第 ${currentGenPage.value || 1} 頁）：${errorText(e)}`;
+        } finally { if (outputCurrent(snap)) generating.value = false; }
+    };
+    const confirmPartialImage = () => generateDeckImage(null, true);
 
     const fillBriefDraft = (brief) => {
         const analysis = (brief && brief.analysis) || {};
@@ -948,26 +1224,31 @@ function useIOManager(deck, addToDeck, currentDeckName, workspaceAPI = null) {
 
     const openBriefEditor = async (comboKey, fallback = {}) => {
         if (!comboKey) return;
+        const task = beginRequest("brief");
         showBriefEditor.value = true;
         briefChatLog.value = [];
         briefChatInput.value = "";
         editingBrief.value = { combo_key: comboKey, label_zh: fallback.label_zh || comboKey };
         fillBriefDraft(editingBrief.value);
         try {
-            const res = await fetch(`/api/limitless-meta/briefs/${encodeURIComponent(comboKey)}`);
+            const res = await fetch(`/api/limitless-meta/briefs/${encodeURIComponent(comboKey)}`, { signal: task.signal });
             const data = await res.json();
-            if (data.success && data.brief) {
+            if (task.current() && data.success && data.brief) {
                 editingBrief.value = data.brief;
                 fillBriefDraft(data.brief);
             }
         } catch (e) {
-            console.error(e);
-        }
+            if (task.current()) briefChatLog.value = [{ role: "assistant", text: "讀取分析失敗" }];
+        } finally { task.finish(); }
     };
 
     const closeBriefEditor = () => {
+        cancelRequest("brief");
         showBriefEditor.value = false;
         editingBrief.value = null;
+        briefChatLog.value = [];
+        briefChatInput.value = "";
+        fillBriefDraft(null);
     };
 
     const analysisFromDraft = () => {
@@ -989,11 +1270,11 @@ function useIOManager(deck, addToDeck, currentDeckName, workspaceAPI = null) {
     };
 
     const saveBriefEditor = async () => {
-        if (!editingBrief.value || briefSaving.value) return;
-        briefSaving.value = true;
+        if (!editingBrief.value || briefSaving.value || briefRevising.value) return;
+        const task = beginRequest("brief", briefSaving);
         try {
             const res = await fetch(`/api/admin/limitless-meta/briefs/${encodeURIComponent(editingBrief.value.combo_key)}`, {
-                method: "PUT",
+                method: "PUT", signal: task.signal,
                 headers: { "Content-Type": "application/json" },
                 body: JSON.stringify({
                     label_zh: briefDraft.value.label_zh,
@@ -1002,26 +1283,26 @@ function useIOManager(deck, addToDeck, currentDeckName, workspaceAPI = null) {
                 }),
             });
             const data = await res.json();
+            if (!task.current()) return;
             if (!data.success) return alert(data.error || "儲存失敗");
             editingBrief.value = data.brief;
             fillBriefDraft(data.brief);
             await loadLimitlessField();
-            alert("已儲存分析");
+            if (task.current()) alert("已儲存分析");
         } catch (e) {
-            alert("儲存失敗");
-        } finally {
-            briefSaving.value = false;
-        }
+            if (task.current()) alert("儲存失敗");
+        } finally { task.finish(); }
     };
 
     const annotateOpenBrief = async () => {
-        if (!editingBrief.value || briefRevising.value) return;
+        if (!editingBrief.value || briefRevising.value || briefSaving.value) return;
         const comboKey = editingBrief.value.combo_key;
-        briefRevising.value = true;
+        const task = beginRequest("brief", briefRevising);
         briefChatLog.value = [...briefChatLog.value, { role: "user", text: "請用目錄整理打法／優缺／斬殺線" }];
         try {
-            const res = await fetch(`/api/admin/limitless-meta/briefs/${encodeURIComponent(comboKey)}/annotate`, { method: "POST" });
+            const res = await fetch(`/api/admin/limitless-meta/briefs/${encodeURIComponent(comboKey)}/annotate`, { method: "POST", signal: task.signal });
             const data = await res.json();
+            if (!task.current()) return;
             if (!data.success && !data.started) {
                 briefChatLog.value = [...briefChatLog.value, { role: "assistant", text: data.error || data.message || "無法開始整理" }];
                 return;
@@ -1048,8 +1329,10 @@ function useIOManager(deck, addToDeck, currentDeckName, workspaceAPI = null) {
             const deadline = Date.now() + 12 * 60 * 1000;
             while (Date.now() < deadline) {
                 await new Promise((resolve) => setTimeout(resolve, 2000));
-                const statusRes = await fetch("/api/admin/limitless-meta/annotate/status");
+                if (!task.current()) return;
+                const statusRes = await fetch("/api/admin/limitless-meta/annotate/status", { signal: task.signal });
                 const statusData = await statusRes.json();
+                if (!task.current()) return;
                 const status = statusData.status || {};
                 pushStatusLogs(status);
                 const finishedThis = status.last_key === comboKey && (!status.running || status.current !== comboKey);
@@ -1058,8 +1341,9 @@ function useIOManager(deck, addToDeck, currentDeckName, workspaceAPI = null) {
                         briefChatLog.value = [...briefChatLog.value, { role: "assistant", text: status.last_error || "整理失敗", error: status.last_error || "" }];
                         return;
                     }
-                    const briefRes = await fetch(`/api/limitless-meta/briefs/${encodeURIComponent(comboKey)}`);
+                    const briefRes = await fetch(`/api/limitless-meta/briefs/${encodeURIComponent(comboKey)}`, { signal: task.signal });
                     const briefData = await briefRes.json();
+                    if (!task.current()) return;
                     if (briefData.success && briefData.brief) {
                         editingBrief.value = briefData.brief;
                         fillBriefDraft(briefData.brief);
@@ -1070,25 +1354,25 @@ function useIOManager(deck, addToDeck, currentDeckName, workspaceAPI = null) {
             }
             briefChatLog.value = [...briefChatLog.value, { role: "assistant", text: "前端停止自動刷新（12 分鐘）。背景可能仲跑緊，上面 log 係目前睇到嘅步驟／輸出／error。稍後再開 brief 睇有冇寫入。" }];
         } catch (e) {
+            if (!task.current()) return;
             briefChatLog.value = [...briefChatLog.value, { role: "assistant", text: "整理連線失敗" }];
-        } finally {
-            briefRevising.value = false;
-        }
+        } finally { task.finish(); }
     };
 
     const sendBriefRevision = async () => {
-        if (!editingBrief.value || !briefChatInput.value.trim() || briefRevising.value) return;
+        if (!editingBrief.value || !briefChatInput.value.trim() || briefRevising.value || briefSaving.value) return;
         const message = briefChatInput.value.trim();
         briefChatLog.value = [...briefChatLog.value, { role: "user", text: message }];
         briefChatInput.value = "";
-        briefRevising.value = true;
+        const task = beginRequest("brief", briefRevising);
         try {
             const res = await fetch(`/api/admin/limitless-meta/briefs/${encodeURIComponent(editingBrief.value.combo_key)}/revise`, {
-                method: "POST",
+                method: "POST", signal: task.signal,
                 headers: { "Content-Type": "application/json" },
                 body: JSON.stringify({ message }),
             });
             const data = await res.json();
+            if (!task.current()) return;
             if (!data.success) {
                 briefChatLog.value = [...briefChatLog.value, { role: "assistant", text: data.error || "修正失敗" }];
                 return;
@@ -1098,34 +1382,60 @@ function useIOManager(deck, addToDeck, currentDeckName, workspaceAPI = null) {
             briefChatLog.value = [...briefChatLog.value, { role: "assistant", text: data.reply || (data.brief && data.brief.analysis && data.brief.analysis.reply) || "已更新分析，請檢查傷害線同 quirks。" }];
             await loadLimitlessField();
         } catch (e) {
+            if (!task.current()) return;
             briefChatLog.value = [...briefChatLog.value, { role: "assistant", text: "連線失敗" }];
-        } finally {
-            briefRevising.value = false;
-        }
+        } finally { task.finish(); }
     };
 
+    const resetIOSession = () => {
+        for (const key of requests.keys()) cancelRequest(key);
+        cancelImport();
+        closeOutput();
+        clearTournaments();
+        closeBriefEditor();
+        showJpDeckLibrary.value = showDeckLibrary.value = showLimitlessDeckLibrary.value = false;
+        showJpPreviewModal.value = false;
+        currentJpPreviewImage.value = jpDeckSearchQuery.value = publicDeckSearchQuery.value = "";
+        publicDecks.value = jpDecks.value = limitlessBriefs.value = [];
+        jpSuggestion.value = limitlessField.value = null;
+        publicError.value = jpError.value = fieldError.value = "";
+        limitlessDeckSearchQuery.value = limitlessDeckRegion.value = limitlessDeckFormat.value = "";
+        jpDeckSortMode.value = "match_count";
+        limitlessDeckSortMode.value = "date";
+        jpDeckPage.value = jpDeckTotalPages.value = limitlessTournamentPage.value = limitlessTournamentTotalPages.value = 1;
+        limitlessLang.value = "tw";
+        limitlessMode.value = "normal";
+        importFormat.value = "text";
+        importIntoNewTab.value = true;
+    };
+    if (workspaceAPI?.getSessionId) onChange(sessionId, resetIOSession);
+
     return {
-        showImportModal, importText, isImporting, importStatus, conflictQueue, notFoundList, importIntoNewTab,
-        showExportModal, exportTextContent, exportWithId,
-        showPrintModal, generating, currentGenPage, totalGenPages,
-        showSaveModal, saveDeckName, saveIsPublic, isSaving, showShareModal, savedDeckId, shareUrl,
-        showDeckLibrary, publicDecks, publicDecksLoading, publicDeckSearchQuery,
-        openImportModal, startImport, resolveConflict, skipConflict,
-        openExportModal, regenerateExportText, copyExportText,
-        openPrintModal, generateDeckImage,
-        openSaveModal, submitSaveDeck, copyShareLink,
-        openDeckLibrary, searchPublicDecks, loadPublicDeck,
-        showJpDeckLibrary, jpDecks, jpDecksLoading, jpDeckSearchQuery, jpDeckSortMode, jpDeckPage, jpDeckTotalPages, jpSuggestion, jpImportMissing,
+        resetIOSession, showImportModal, importText, importFormat, importTargetName, importFromForm,
+        isImporting, importStatus, importError, conflictQueue, notFoundList, importIntoNewTab,
+        openImportModal, startImport, importJSONFile, resolveConflict, skipConflict, importPrintingId: printingId,
+        cancelImport, confirmImport, editImport: resetImport, importMissingNotice,
+        closeImportMissingNotice: cancelImport, confirmPendingMissingImport: confirmImport,
+        ioOutput, outputError, outputMessage, closeOutput,
+        showExportModal, exportTextContent, exportWithId, openExportModal, regenerateExportText, copyExportText, downloadDeckJSON,
+        showPrintModal, generating, currentGenPage, totalGenPages, printMissing, printAvailable,
+        openPrintModal, generateDeckImage, confirmPartialImage,
+        showLiveModal, liveDeckString, liveNotFound, isConverting, liveStats, liveMappings,
+        livePartialConfirmed, canCopyLive, openLiveModal, copyLiveString,
+        showDeckLibrary, publicDecks, publicDecksLoading, publicDeckSearchQuery, publicError,
+        openDeckLibrary, searchPublicDecks, refreshPublicDecks, loadPublicDeck, loadListedPublicDeck,
+        showJpDeckLibrary, jpDecks, jpDecksLoading, jpDeckSearchQuery, jpDeckSortMode, jpDeckPage, jpDeckTotalPages, jpSuggestion, jpImportMissing, jpError,
         openJpDeckLibrary, searchJpDecks, loadJpDeck, prevJpPage, nextJpPage, searchTag,
-        showLimitlessDeckLibrary, limitlessTournaments, limitlessTournamentsLoading,
+        showJpPreviewModal, currentJpPreviewImage, openJpPreview,
+        showLimitlessDeckLibrary, limitlessTournaments, limitlessTournamentsLoading, limitlessError, fieldError,
         selectedLimitlessTournament, limitlessDecks, limitlessDecksLoading, limitlessDeckSearchQuery,
         limitlessDeckSortMode, limitlessDeckRegion, limitlessDeckFormat, limitlessDeckPage,
         limitlessDeckTotalPages, limitlessTournamentPage, limitlessTournamentTotalPages,
         selectedLimitlessDeck, selectedLimitlessEntry, limitlessDetailLoading, limitlessCardsLoading, limitlessLang,
-        limitlessMode, isLimitlessModeAvailable, openLimitlessDeckLibrary, searchLimitlessDecks, openLimitlessDeck,
+        limitlessMode, isLimitlessModeAvailable, hasLimitlessVersion, hasLimitlessPreview,
+        openLimitlessDeckLibrary, searchLimitlessDecks, openLimitlessDeck,
         searchLimitlessTournaments, openLimitlessTournament, importLimitlessDeck,
-        limitlessImporting, limitlessImportMissing, importMissingNotice, closeImportMissingNotice, confirmPendingMissingImport,
-        limitlessMobileTab, setLimitlessMobileTab,
+        limitlessImporting, limitlessImportMissing, limitlessMobileTab, setLimitlessMobileTab,
         limitlessField, limitlessFieldLoading, limitlessFieldDays, loadLimitlessField,
         limitlessPieSlices, limitlessPieGradient, limitlessBriefs, selectedLimitlessCombo,
         showBriefEditor, editingBrief, briefDraft, briefSaving, briefRevising, briefChatInput, briefChatLog,
@@ -1133,9 +1443,6 @@ function useIOManager(deck, addToDeck, currentDeckName, workspaceAPI = null) {
         loadLimitlessCards, setLimitlessLang, setLimitlessMode,
         closeLimitlessDeckDetail, getLimitlessCards, getLimitlessSectionCards,
         getLimitlessSectionCount, getLimitlessDeckName, getLimitlessTagName,
-        getLimitlessSectionName, prevLimitlessPage, nextLimitlessPage,
-        showJpPreviewModal, currentJpPreviewImage, openJpPreview,
-        showLiveModal, liveDeckString, liveNotFound, isConverting,
-        openLiveModal, copyLiveString
+        getLimitlessSectionName, prevLimitlessPage, nextLimitlessPage
     };
 }

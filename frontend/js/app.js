@@ -32,22 +32,19 @@ const WorkspaceTreeNode = {
         const handleClick = () => props.item.type === "folder"
             ? emit("toggle-folder", props.item.id)
             : emit("open-deck", props.item);
-        const handleDoubleClick = () => {
-            if (props.item.type === "deck") emit("open-deck", props.item);
-        };
         const onDragOver = (e) => {
             if (props.item.type === "folder") {
                 isDragOver.value = true;
-                emit("drag-over", e, props.item);
+                emit("drag-over", { event: e, item: props.item });
             }
         };
         const onDragLeave = () => { isDragOver.value = false; };
         const onDrop = (e) => {
             isDragOver.value = false;
-            emit("drop", e, props.item);
+            emit("drop", { event: e, item: props.item });
         };
 
-        return { isDragOver, isExpanded, handleClick, handleDoubleClick, onDragOver, onDragLeave, onDrop };
+        return { isDragOver, isExpanded, handleClick, onDragOver, onDragLeave, onDrop };
     }
 };
 
@@ -57,7 +54,7 @@ createApp({
         "workspace-tree-node": WorkspaceTreeNode
     },
     setup() {
-        const auth = useAuth();
+        const auth = useAuth({ prepareLeave: () => workspace.prepareLeave() });
         const deckManager = useDeckManager();
         const currentLang = ref("tw");
         const showMenu = ref(false);
@@ -65,7 +62,8 @@ createApp({
         const isDesktop = ref(window.innerWidth >= 768);
         const activeActivity = ref("workspace");
         const sidePanelVisible = ref(true);
-        const sidePanelWidth = ref(Number(localStorage.getItem("ptcg.sidePanelWidth")) || 320);
+        const sidePanelWidth = ref(320);
+        try { sidePanelWidth.value = Number(localStorage.getItem("ptcg.sidePanelWidth")) || 320; } catch { /* optional */ }
         const mobileTab = ref("deck");
         const isResizingSidePanel = ref(false);
 
@@ -103,7 +101,7 @@ createApp({
             };
             const onUp = () => {
                 isResizingSidePanel.value = false;
-                localStorage.setItem("ptcg.sidePanelWidth", String(sidePanelWidth.value));
+                try { localStorage.setItem("ptcg.sidePanelWidth", String(sidePanelWidth.value)); } catch { /* optional */ }
                 window.removeEventListener("mousemove", onMove);
                 window.removeEventListener("mouseup", onUp);
             };
@@ -112,6 +110,7 @@ createApp({
         };
 
         const cardManager = useCardManager({
+            deckSession: deckManager,
             addToDeck: deckManager.addToDeck,
             removeCardInstance: deckManager.removeCardInstance,
             currentLang
@@ -126,7 +125,8 @@ createApp({
             {
                 consumeTimelineAction: deckManager.consumeTimelineAction,
                 resetHistory: deckManager.resetHistory,
-                deckSession: deckManager
+                deckSession: deckManager,
+                refreshPublicDecks: () => ioManager.refreshPublicDecks()
             }
         );
 
@@ -135,6 +135,8 @@ createApp({
             deckManager.addToDeck,
             deckManager.currentDeckName,
             {
+                deckSession: deckManager,
+                getSessionId: workspace.getSessionId,
                 hasItem: () => !!workspace.currentItem.value,
                 save: workspace.saveCurrentDeck,
                 close: workspace.closeCurrent,
@@ -148,6 +150,8 @@ createApp({
         const aiAssistant = useAIAssistant(
             (card, context) => cardManager.openModal(card, context),
             {
+                deckSession: deckManager,
+                getSessionId: workspace.getSessionId,
                 getDeck: () => deckManager.deck.value,
                 getDeckTabs: () => deckManager.deckTabs.value,
                 getActiveDeckTabId: () => deckManager.activeDeckTabId.value,
@@ -205,40 +209,22 @@ createApp({
             if (activity === "ai") aiAssistant.openAIPanel();
         });
 
+        let openingWorkspace;
         onMounted(async () => {
             window.addEventListener("resize", handleResize);
             window.addEventListener("click", handleGlobalClick);
             window.addEventListener("contextmenu", handleGlobalClick);
             window.addEventListener("keydown", handleKeydown);
 
-            const match = window.location.pathname.match(/\/card\/([A-Z0-9]{6})/);
+            const checked = await auth.checkAuth();
+            if (!checked) return;
+            const match = window.location.pathname.match(/^\/card\/([A-Za-z0-9]{6})$/);
             if (match) {
-                const deckId = match[1];
-                cardManager.loading.value = true;
-                try {
-                    const res = await fetch(`/api/deck/${deckId}`);
-                    const data = await res.json();
-                    if (data.success) {
-                        deckManager.openImportedDeckTab({
-                            source: "public",
-                            title: data.name || "公開牌組",
-                            cards: data.deck || [],
-                            meta: { deck_id: deckId, is_public: !!data.is_public }
-                        });
-                        ioManager.saveDeckName.value = data.name || "";
-                        if (data.is_public) ioManager.saveIsPublic.value = true;
-                    } else {
-                        alert("找不到牌組。");
-                    }
-                } catch (e) {
-                    console.error(e);
-                    alert("牌組載入失敗。");
-                } finally {
-                    cardManager.loading.value = false;
-                }
+                const identity = workspace.getSessionId();
+                // Reopening clean tabs must not invalidate the URL import's target.
+                await openingWorkspace;
+                if (identity === workspace.getSessionId()) await ioManager.loadPublicDeck(match[1]);
             }
-
-            if (auth.isAuthenticated.value) workspace.loadWorkspace();
         });
 
         onUnmounted(() => {
@@ -248,19 +234,38 @@ createApp({
             window.removeEventListener("keydown", handleKeydown);
         });
 
-        watch(auth.isAuthenticated, (newVal) => {
-            if (newVal) workspace.loadWorkspace();
-        });
+        watch(auth.authGeneration, generation => {
+            openingWorkspace = workspace.setAccount(auth.user.value);
+            if (generation === 1) return;
+            showMenu.value = false;
+            activeActivity.value = "workspace";
+            // G watches the reactive getSessionId() synchronously to reset IO.
+            cardManager.resetCardSession();
+            cardManager.searchQuery.value = "";
+            deckManager.closeDeckContextMenu();
+            aiAssistant.closeAIPanel();
+            aiAssistant.clearAIChat();
+            simulation.showSimModal.value = false;
+            simulation.mathTargets.clear();
+            simulation.simResults.prizeTargets.clear();
+            Object.assign(simulation.simResults, { lastHand: [], lastPrizes: [], prizeStats: [], isMulligan: false,
+                stats: { totalRuns: 0, mulliganCount: 0, mulliganRate: 0, cardStats: {} } });
+            for (const [name, value] of Object.entries(adminFunction)) {
+                if (name.startsWith("show") && Vue.isRef(value) && typeof value.value === "boolean") value.value = false;
+            }
+            adminFunction.adminUsers.value = [];
+            adminFunction.adminDecks.value = [];
+        }, { flush: "sync" });
 
         function handleKeydown(e) {
-            if ((e.ctrlKey || e.metaKey) && e.key === "z") {
-                e.preventDefault();
-                if (e.shiftKey) deckManager.redo();
-                else deckManager.undo();
-            } else if ((e.ctrlKey || e.metaKey) && e.key === "y") {
-                e.preventDefault();
-                deckManager.redo();
-            }
+            if (e.defaultPrevented || e.isComposing || e.altKey || !(e.ctrlKey || e.metaKey)) return;
+            if (e.target?.closest?.('input, textarea, select, [contenteditable]:not([contenteditable="false"])')) return;
+            if (workspace.wsModal.visible || workspace.showSaveModal.value || auth.showAuthModal.value) return;
+            const key = e.key.toLowerCase();
+            if (key !== "z" && key !== "y") return;
+            e.preventDefault();
+            if (key === "y" || e.shiftKey) deckManager.redo();
+            else deckManager.undo();
         }
 
         return {

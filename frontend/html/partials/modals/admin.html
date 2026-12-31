@@ -639,21 +639,8 @@
                                 建立於: [[ formatDate(deck.created_at) ]]
                             </div>
                             
-                            <!-- 操作按鈕 -->
-                            <div class="flex gap-2">
-                                <button @click="openEditDeckModal(deck)" 
-                                        class="flex-1 bg-blue-600 hover:bg-blue-500 text-white py-1.5 rounded text-sm transition">
-                                    <span class="ms mr-1" aria-hidden="true">edit</span>編輯
-                                </button>
-                                <button @click="toggleDeckPublic(deck)" 
-                                        class="px-3 py-1.5 rounded text-sm transition"
-                                        :class="deck.is_public ? 'bg-yellow-600 hover:bg-yellow-500 text-white' : 'bg-green-600 hover:bg-green-500 text-white'">
-                                    <span class="ms" aria-hidden="true">[[ deck.is_public ? 'visibility_off' : 'visibility' ]]</span>
-                                </button>
-                                <button @click="deleteAdminDeck(deck)"
-                                        class="px-3 py-1.5 bg-red-600 hover:bg-red-500 text-white rounded text-sm transition">
-                                    <span class="ms" aria-hidden="true">delete</span>
-                                </button>
+                            <div class="text-xs text-gray-400">
+                                [[ deck.release_id ? '已發佈版本' : '舊分享' ]] · 只供查閱，僅擁有人可更新或撤回
                             </div>
                         </div>
                     </div>
@@ -667,65 +654,6 @@
                 </div>
                 <button @click="showDeckManager = false" class="bg-gray-700 hover:bg-gray-600 text-white px-6 py-2 rounded-lg transition">
                     關閉
-                </button>
-            </div>
-        </div>
-    </div>
-
-
-<!-- === 編輯牌組彈窗 === -->
-
-    <div v-if="showEditDeckModal" class="fixed inset-0 z-[90] flex items-center justify-center bg-black bg-opacity-95 backdrop-blur p-4">
-        <div class="modal-panel bg-gray-900 rounded-xl w-full max-w-md border border-gray-700 shadow-2xl overflow-hidden">
-            <!-- Header -->
-            <div class="p-4 border-b border-gray-700 bg-gray-800 flex justify-between items-center">
-                <h2 class="text-lg font-bold text-white">
-                    <span class="ms mr-2 text-blue-400" aria-hidden="true">edit</span>編輯牌組
-                </h2>
-                <button @click="showEditDeckModal = false" class="text-gray-400 hover:text-white">
-                    <span class="ms" aria-hidden="true">close</span>
-                </button>
-            </div>
-
-            <!-- 表單 -->
-            <div class="p-6 space-y-4">
-                <div>
-                    <label class="block text-gray-400 text-sm mb-2">牌組名稱</label>
-                    <input v-model="editDeckData.name" 
-                           type="text" 
-                           class="w-full bg-gray-800 text-white border border-gray-600 rounded-lg px-4 py-2 focus:outline-none focus:ring-2 focus:ring-blue-500">
-                </div>
-                
-                <div class="flex items-center gap-3">
-                    <label class="flex items-center cursor-pointer">
-                        <input type="checkbox" v-model="editDeckData.is_public" class="w-4 h-4 rounded bg-gray-700 border-gray-500 text-green-600 mr-2">
-                        <span class="text-gray-300">公開到推薦列表</span>
-                    </label>
-                </div>
-
-                <div class="bg-gray-800 rounded-lg p-3 text-sm text-gray-400">
-                    <div class="flex justify-between mb-1">
-                        <span>牌組 ID:</span>
-                        <span class="text-gray-300 font-mono">[[ editDeckData.id ]]</span>
-                    </div>
-                    <div class="flex justify-between">
-                        <span>卡片數量:</span>
-                        <span class="text-gray-300">[[ editDeckData.count ]] 張</span>
-                    </div>
-                </div>
-            </div>
-
-            <!-- Footer -->
-            <div class="p-4 border-t border-gray-700 bg-gray-800 flex justify-end gap-3">
-                <button @click="showEditDeckModal = false" 
-                        class="px-4 py-2 text-gray-400 hover:text-white transition">
-                    取消
-                </button>
-                <button @click="saveEditDeck" 
-                        :disabled="editDeckSaving"
-                        class="bg-blue-600 hover:bg-blue-500 disabled:bg-gray-600 text-white px-6 py-2 rounded-lg font-bold transition">
-                    <span v-if="editDeckSaving" class="ms mr-2 animate-spin" aria-hidden="true">progress_activity</span>
-                    [[ editDeckSaving ? '儲存中...' : '儲存變更' ]]
                 </button>
             </div>
         </div>

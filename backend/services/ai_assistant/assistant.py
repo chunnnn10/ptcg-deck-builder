@@ -1880,14 +1880,23 @@ def _normalize_final(
             continue
         if action.get("type") not in ("add_card", "add") or action.get("card"):
             continue
+        requested_id = str(action.get("printingId") or action.get("printing_id") or action.get("card_id") or "").strip()
         name = str(action.get("card_name") or action.get("name") or "").strip()
-        if not name:
+        if not name and not requested_id:
             continue
-        matches = semantic_search_cards(name, 3, {"language": context.get("language") or "tw", "standard_marks": _normalize_marks(context)})
+        matches = semantic_search_cards(name or requested_id, 5, {"language": context.get("language") or "tw", "standard_marks": _normalize_marks(context)})
+        if requested_id:
+            raw_id = requested_id.split(":", 1)[-1] if requested_id.startswith(("tw:", "jp:", "prov:")) else requested_id
+            by_id = [card for card in matches if str(card.get("card_id") or "").strip() in (requested_id, raw_id)]
+            if len(by_id) == 1:
+                action["card"] = by_id[0]
+            continue
         exact = [card for card in matches if str(card.get("name") or "").strip() == name]
-        card = (exact or matches or [None])[0]
-        if card:
-            action["card"] = card
+        if len(exact) == 1:
+            action["card"] = exact[0]
+        elif exact or matches:
+            action["ambiguous"] = True
+            action["candidate_count"] = len(exact) if exact else len(matches)
 
     seen_cards = set()
     merged_cards = []

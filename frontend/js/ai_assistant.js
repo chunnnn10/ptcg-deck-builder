@@ -1,5 +1,13 @@
 function useAIAssistant(openCardModal, options = {}) {
     const { ref, computed, nextTick } = Vue;
+    const dm = options.deckSession;
+    const codec = globalThis.DeckCodec;
+    let chatGeneration = 0;
+    let requestGeneration = 0;
+    let actionGeneration = 0;
+    const pendingActions = new WeakMap();
+    let controller = null;
+    let rejectPoll = null;
 
     const FALLBACK_STANDARD_MARKS = ['F', 'G', 'H', 'I', 'J'];
     const REGULATION_SETTINGS_ENDPOINTS = [
@@ -102,16 +110,19 @@ function useAIAssistant(openCardModal, options = {}) {
     let aiPollTimer = null;
 
     const getDeck = () => {
+        if (dm) return dm.deck.value;
         if (typeof options.getDeck === 'function') return options.getDeck() || [];
         return [];
     };
 
     const getDeckTabs = () => {
+        if (dm) return dm.deckTabs.value;
         if (typeof options.getDeckTabs === 'function') return options.getDeckTabs() || [];
         return [];
     };
 
     const getActiveDeckTabId = () => {
+        if (dm) return dm.activeDeckTabId.value;
         if (typeof options.getActiveDeckTabId === 'function') return options.getActiveDeckTabId();
         return null;
     };
@@ -128,7 +139,7 @@ function useAIAssistant(openCardModal, options = {}) {
 
     const compactCard = (card) => {
         if (!card || typeof card !== 'object') return null;
-        const cardId = card.card_id || card.id || '';
+        const cardId = codec?.printingId(card) || card.card_id || card.id || '';
         return {
             card_id: cardId,
             id: cardId,
@@ -141,7 +152,6 @@ function useAIAssistant(openCardModal, options = {}) {
             set_number: card.set_number || '',
             regulation_mark: card.regulation_mark || '',
             image_url: card.image_url || card.image || '',
-            count: card.count || undefined,
             skills: card.skills || undefined,
             description: card.description || ''
         };
@@ -204,11 +214,12 @@ function useAIAssistant(openCardModal, options = {}) {
         for (const match of matches) {
             const mention = normalizeReferenceText(match[1]);
             if (!mention) continue;
-            const tab = tabs.find(item => {
-                if (!item || !item.id) return false;
-                const title = normalizeReferenceText(item.title || '');
-                return title && (mention === title || mention.includes(title) || title.includes(mention));
+            const matching = tabs.filter(item => {
+                if (!item?.id) return false;
+                const title = normalizeReferenceText(item.title);
+                return title && (mention === title || mention.startsWith(title + ' '));
             });
+            const tab = matching.length === 1 ? matching[0] : null;
             if (!tab || seen.has(tab.id)) continue;
             seen.add(tab.id);
             refs.push({
@@ -274,7 +285,8 @@ function useAIAssistant(openCardModal, options = {}) {
         if (!raw) return;
         try {
             const payload = JSON.parse(raw);
-            if (payload && payload.card) addAICardReference(payload.card);
+            if (payload?.target && dm && !dm.matchesTarget(payload.target)) return;
+            if (payload?.card) addAICardReference(payload.card);
         } catch (e) {
             console.warn('AI drop parse failed', e);
         }
@@ -365,16 +377,16 @@ function useAIAssistant(openCardModal, options = {}) {
         }
     };
 
-    const normalizeMessage = (data) => ({
-        role: 'assistant',
+    const normalizeMessage = (data, target, title, sessionId) => ({
+        role: 'assistant', target, targetTitle: title, chatGeneration, sessionId,
         content: data.answer || '',
-        cards: data.cards || [],
-        meta_references: data.meta_references || [],
-        decklists: data.decklists || [],
-        deck_actions: data.deck_actions || [],
+        cards: Array.isArray(data.cards) ? data.cards.filter(Boolean) : [],
+        meta_references: Array.isArray(data.meta_references) ? data.meta_references.filter(Boolean) : [],
+        decklists: Array.isArray(data.decklists) ? data.decklists.filter(Boolean) : [],
+        deck_actions: Array.isArray(data.deck_actions) ? data.deck_actions : [],
         deck_diff: data.deck_diff || null,
-        tool_trace: data.tool_trace || data.steps || [],
-        steps: data.steps || data.tool_trace || [],
+        tool_trace: normalizeSteps(data.tool_trace || data.steps),
+        steps: normalizeSteps(data.steps || data.tool_trace),
         applied: false,
         error: !data.success
     });
@@ -383,6 +395,13 @@ function useAIAssistant(openCardModal, options = {}) {
         const text = aiInput.value.trim();
         if (!text || aiLoading.value) return;
 
+        const generation = ++requestGeneration;
+        const target = dm?.captureTarget();
+        const sessionId = options.getSessionId?.();
+        const isCurrent = () => generation === requestGeneration && sessionId === options.getSessionId?.();
+        const title = dm?.activeDeckTab.value?.title;
+        controller = globalThis.AbortController ? new AbortController() : null;
+        const signal = controller?.signal;
         aiMessages.value.push({ role: 'user', content: text });
         aiInput.value = '';
         aiLoading.value = true;
@@ -393,38 +412,46 @@ function useAIAssistant(openCardModal, options = {}) {
 
         try {
             const payloadMessages = aiMessages.value
-                .filter(m => m.role === 'user' || m.role === 'assistant')
+                .filter(m => !m.cancelled && !m.error && (m.role === 'user' || m.role === 'assistant'))
                 .slice(-10)
                 .map(m => ({ role: m.role, content: m.content }));
-            const activeStandardMarks = await loadAIStandardMarks();
-            const context = {
+            // 在第一次 await 前凍結來源；不可在取得規則後改讀另一頁。
+            const context = JSON.parse(JSON.stringify({
                 deck: getDeck(),
                 referenced_tabs: referencedTabPayloads(text),
                 referenced_cards: referencedCardPayloads(),
                 workspace_item_id: typeof options.getWorkspaceItemId === 'function' ? options.getWorkspaceItemId() : null,
                 language: typeof options.getLanguage === 'function' ? options.getLanguage() : 'tw',
-                standard_marks: activeStandardMarks,
                 deep_think: aiDeepThink.value,
                 max_agent_steps: aiDeepThink.value ? 12 : 6
-            };
+            }));
+            context.standard_marks = await loadAIStandardMarks();
+            if (!isCurrent()) return;
             const res = await fetch('/api/ai/chat/jobs', {
-                method: 'POST',
+                method: 'POST', signal,
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ messages: payloadMessages, context })
             });
             const job = await res.json();
-            if (!job.success || !job.job_id) throw new Error(job.error || 'AI job failed to start');
-            const data = await pollAIJob(job.job_id, aiDeepThink.value);
+            if (!isCurrent()) return;
+            if (!res.ok || !job.success || !job.job_id) throw new Error(job.error || '無法啟動 AI 工作');
+            const data = await pollAIJob(job.job_id, context.deep_think, isCurrent, signal);
+            if (!isCurrent()) return;
+            if (!data.success) throw new Error(data.error || 'AI 未能完成工作');
             aiToolSteps.value = data.steps || data.tool_trace || [];
             aiLastCards.value = data.cards || [];
-            aiMessages.value.push(normalizeMessage(data));
+            aiMessages.value.push(normalizeMessage(data, target, title, sessionId));
         } catch (e) {
+            if (!isCurrent()) return;
             aiError.value = e && e.message ? e.message : 'AI 連線失敗';
             aiMessages.value.push({ role: 'assistant', content: aiError.value, error: true });
         } finally {
-            stopPolling();
-            aiLoading.value = false;
-            scrollAIMessages();
+            if (generation === requestGeneration) {
+                stopPolling();
+                rejectPoll = controller = null;
+                aiLoading.value = false;
+                scrollAIMessages();
+            }
         }
     };
 
@@ -450,7 +477,8 @@ function useAIAssistant(openCardModal, options = {}) {
         scrollAIMessages();
     };
 
-    const pollAIJob = (jobId, deepThink = false) => new Promise((resolve, reject) => {
+    const pollAIJob = (jobId, deepThink, isCurrent, signal) => new Promise((resolve, reject) => {
+        rejectPoll = reject;
         const startedAt = Date.now();
         const timeoutMs = deepThink ? 900000 : 240000;
         let consecutiveErrors = 0;
@@ -461,11 +489,12 @@ function useAIAssistant(openCardModal, options = {}) {
 
         const poll = async () => {
             try {
-                const res = await fetch(`/api/ai/chat/jobs/${encodeURIComponent(jobId)}`, { cache: 'no-store' });
+                if (!isCurrent()) return reject(new Error('工作已過期'));
+                const res = await fetch(`/api/ai/chat/jobs/${encodeURIComponent(jobId)}`, { cache: 'no-store', signal });
                 const data = await res.json();
+                if (!isCurrent()) return reject(new Error('工作已過期'));
+                if (!res.ok || !data.success) throw new Error(data.error || '未能取得工作狀態');
                 consecutiveErrors = 0;
-
-                if (!data.success) throw new Error(data.error || 'AI job status failed');
 
                 applyJobSnapshot(data);
 
@@ -484,6 +513,7 @@ function useAIAssistant(openCardModal, options = {}) {
                 }
                 schedule();
             } catch (e) {
+                if (!isCurrent()) return reject(new Error('工作已過期'));
                 consecutiveErrors += 1;
                 if (consecutiveErrors > MAX_POLL_RETRIES) {
                     reject(new Error('AI 狀態連線中斷，請稍後再試'));
@@ -499,7 +529,30 @@ function useAIAssistant(openCardModal, options = {}) {
         poll();
     });
 
+    const cancelAIRequest = () => {
+        if (!aiLoading.value && !controller && !aiPollTimer) return false;
+        ++requestGeneration;
+        controller?.abort();
+        rejectPoll?.(new Error('已取消 AI 工作'));
+        stopPolling();
+        controller = rejectPoll = null;
+        aiLoading.value = false;
+        const last = aiMessages.value.at(-1);
+        if (last?.role === 'user') last.cancelled = true;
+        aiLoadingMessage.value = '';
+        aiError.value = '已停止等候 AI 回覆；牌組沒有修改。';
+        return true;
+    };
+
     const clearAIChat = () => {
+        ++chatGeneration;
+        ++actionGeneration;
+        cancelAIRequest();
+        aiInput.value = '';
+        aiReferencedTabs.value = [];
+        aiReferencedCards.value = [];
+        aiTabPickerOpen.value = aiDropActive.value = false;
+        pendingAIDeckImport.value = null;
         aiMessages.value = [
             {
                 role: 'assistant',
@@ -520,11 +573,12 @@ function useAIAssistant(openCardModal, options = {}) {
         }
     };
 
-    const actionLabel = (action) => {
-        if (!action) return '';
-        if (action.type === 'remove_card' || action.type === 'remove') return `移除 ${action.count || 0} 張 ${action.card_name || action.name || ''}`;
-        if (action.type === 'add_card' || action.type === 'add') return `加入 ${action.count || 0} 張 ${action.card_name || action.name || ''}`;
-        return `${action.type || 'action'} ${action.card_name || action.name || ''}`;
+    const actionLabel = action => {
+        if (!action) return '無效操作';
+        const type = ['remove_card', 'remove'].includes(action.type) ? '移除' :
+            ['add_card', 'add'].includes(action.type) ? '加入' : '未知操作';
+        const id = action.printingId || action.printing_id || action.card_id || codec.printingId(action.card) || action.instanceId || action.instance_id || action.uniqueId;
+        return `${type} ${quantity(action) || '?'} 張 ${action.card_name || action.name || action.card?.name || ''}（${id || '未指定印刷'}）`;
     };
 
     const metaTitle = (ref) => {
@@ -548,11 +602,23 @@ function useAIAssistant(openCardModal, options = {}) {
         ].filter(Boolean).join(' · ');
     };
 
-    const decklistTotal = (decklist) => (decklist && decklist.cards ? decklist.cards : [])
-        .reduce((sum, card) => sum + parseInt(card.count || 0), 0);
+    const quantity = row => {
+        if (!row || typeof row !== 'object' || Array.isArray(row)) return 0;
+        const values = ['count', 'qty', 'quantity'].filter(key => key in row).map(key => {
+            const n = row[key];
+            return key !== 'qty' && typeof n === 'string' && /^\d+$/.test(n.trim()) ? Number(n) : n;
+        });
+        const count = values[0];
+        return Number.isSafeInteger(count) && count > 0 && count <= 10000 && values.every(v => v === count) ? count : 0;
+    };
+    const decklistTotal = decklist => {
+        const rows = decklist?.cards;
+        if (!Array.isArray(rows) || !rows.every(quantity)) return 0;
+        return rows.reduce((sum, row) => sum + quantity(row), 0);
+    };
 
     const decklistSections = (decklist) => {
-        const cards = (decklist && decklist.cards) ? decklist.cards : [];
+        const cards = Array.isArray(decklist?.cards) ? decklist.cards.filter(Boolean) : [];
         const definitions = [
             { key: 'pokemon', label: 'Pokémon' },
             { key: 'trainer', label: 'Trainer' },
@@ -564,7 +630,7 @@ function useAIAssistant(openCardModal, options = {}) {
             return {
                 ...section,
                 cards: sectionCards,
-                total: sectionCards.reduce((sum, card) => sum + parseInt(card.count || 0), 0)
+                total: sectionCards.reduce((sum, card) => sum + quantity(card), 0)
             };
         }).filter(section => section.cards.length);
     };
@@ -578,197 +644,209 @@ function useAIAssistant(openCardModal, options = {}) {
         index
     ].filter(Boolean).join('-');
 
-    const expandDecklistCards = (decklist) => {
-        const cards = (decklist && decklist.cards) ? decklist.cards : [];
-        const expanded = [];
-        for (const card of cards) {
-            const count = parseInt(card && card.count || 0);
-            if (!card || !count) continue;
-            if (!card.card_id || card.missing) continue;
-            const base = { ...card };
-            delete base.count;
-            for (let i = 0; i < count; i++) expanded.push({ ...base });
-        }
-        return expanded;
+    const openAIDeckImportPayload = pending => {
+        const { title, expanded, missing, total, decklist } = pending;
+        if (!expanded.length || (dm && !dm.matchesTarget(pending.target))) return false;
+        const meta = {
+            sourceRef: { source: 'ai', deck_id: decklist.deck_id || null, original_total: total },
+            unresolved: missing.map(row => ({ name: row.name, qty: row.count }))
+        };
+        const open = options.openImportedDeckTab || dm?.openImportedDeckTab;
+        if (open) return open({ source: 'ai', title, cards: expanded, meta }) !== false;
+        if (options.replaceDeck && !missing.length) return options.replaceDeck(expanded, title) !== false;
+        throw new Error('編輯器未提供新分頁接口。');
     };
-
-    const unresolvedDecklistCards = (decklist) => (decklist && decklist.cards ? decklist.cards : [])
-        .filter(card => card && card.count && (!card.card_id || card.missing))
-        .map(card => ({
-            ...card,
-            name: cardDisplayName(card),
-            count: parseInt(card.count || 0),
-            image_url: card.image_url || card.image || '',
-            reason: card.reason || card.match_error || 'not matched'
-        }));
-
-    const buildAIDeckImportPayload = (decklist, expanded, title, extraMeta = {}) => ({
-        source: 'ai',
-        title,
-        cards: expanded,
-        meta: {
-            source: 'ai',
-            deck_id: decklist && decklist.deck_id ? decklist.deck_id : null,
-            ...(decklist && decklist.meta ? decklist.meta : {}),
-            ...extraMeta
-        }
-    });
-
-    const openAIDeckImportPayload = (payload) => {
-        if (!payload || !Array.isArray(payload.cards) || !payload.cards.length) return false;
-        if (typeof options.openImportedDeckTab === 'function') {
-            options.openImportedDeckTab(payload);
-            return true;
-        }
-        if (typeof options.replaceDeck === 'function') {
-            options.replaceDeck(payload.cards, payload.title);
-            return true;
-        }
-
-        const deck = getDeck();
-        if (Array.isArray(deck)) {
-            deck.splice(0, deck.length, ...payload.cards.map(card => ({
-                ...card,
-                uniqueId: Date.now() + Math.random().toString(36).substr(2, 9)
-            })));
-            return true;
-        }
-        return false;
-    };
-
-    const importAIDecklistNew = (decklist) => {
-        const expanded = expandDecklistCards(decklist);
-        const total = decklistTotal(decklist);
-        const title = decklistTitle(decklist);
-        const missing = unresolvedDecklistCards(decklist);
-
-        if (missing.length || !expanded.length || expanded.length !== total) {
-            pendingAIDeckImport.value = {
-                decklist,
-                title,
-                total,
-                resolved: expanded.length,
-                expanded,
-                missing,
-                reason: missing.length
-                    ? 'missing'
-                    : (!expanded.length ? 'empty' : 'count_mismatch')
-            };
-            return;
-        }
-
-        openAIDeckImportPayload(buildAIDeckImportPayload(decklist, expanded, title));
-    };
-
-    const cancelAIDeckImport = () => {
+    const importAIDecklistNew = decklist => {
         pendingAIDeckImport.value = null;
+        try {
+            const total = decklistTotal(decklist);
+            if (!total || total > 10000) throw new Error('牌表張數無效。');
+            const rows = [], missing = [];
+            for (const card of decklist.cards) {
+                const count = quantity(card);
+                if (card.missing || !explicitId(card)) {
+                    const name = cardDisplayName(card);
+                    if (!name) throw new Error('缺少卡名，無法保留未解行。');
+                    missing.push({ name, count, reason: card.reason || card.match_error || '未能對應印刷',
+                        set_code: card.set_code, set_number: card.set_number, image_url: card.image_url || card.image });
+                } else rows.push(card);
+            }
+            const expanded = codec.expand(rows, { lines: true });
+            if (expanded.length + missing.reduce((n, row) => n + row.count, 0) !== total) throw new Error('牌表張數不符。');
+            const pending = { decklist, title: decklistTitle(decklist), total, resolved: expanded.length,
+                expanded, missing, target: dm?.captureTarget() };
+            if (missing.length) { pendingAIDeckImport.value = pending; return false; }
+            return openAIDeckImportPayload(pending);
+        } catch (error) { alert(`無法開啟牌表：${error.message}`); return false; }
     };
-
+    const cancelAIDeckImport = () => { pendingAIDeckImport.value = null; };
     const confirmAIDeckPartialImport = () => {
         const pending = pendingAIDeckImport.value;
-        if (!pending || !pending.expanded || !pending.expanded.length) {
-            pendingAIDeckImport.value = null;
-            return;
-        }
-        const payload = buildAIDeckImportPayload(
-            pending.decklist,
-            pending.expanded,
-            pending.title,
-            {
-                partial_import: true,
-                original_total: pending.total,
-                resolved_total: pending.resolved,
-                missing_cards: pending.missing
-            }
-        );
-        openAIDeckImportPayload(payload);
-        pendingAIDeckImport.value = null;
+        if (!pending) return false;
+        try {
+            if (!openAIDeckImportPayload(pending)) throw new Error('來源已變更或沒有可用的印刷。');
+            cancelAIDeckImport();
+            return true;
+        } catch (error) { alert(error.message); return false; }
     };
-
     const addAIDecklistCard = (card, count = 1) => {
-        if (!card || !card.card_id || card.missing) {
-            alert('這張牌尚未對應到本地卡池，暫不能直接加入。');
-            return;
-        }
-        const run = () => {
-            for (let i = 0; i < count; i++) {
-                if (typeof options.addToDeck === 'function') options.addToDeck(card);
-            }
-        };
-        if (typeof options.withTimelineBatch === 'function') {
-            options.withTimelineBatch('AI 加入牌表卡片', run);
-        } else {
-            run();
-            if (typeof options.markTimelineAction === 'function') options.markTimelineAction('AI 加入牌表卡片');
-        }
+        try {
+            if (!card || card.missing || !explicitId(card)) throw new Error('這張牌尚未對應到卡庫，暫不能加入。');
+            if (dm) return dm.addCopies(card, count, null, 'AI 加入牌表卡片');
+            return count === 1 && !!options.addToDeck?.(codec.instance(card));
+        } catch (error) { alert(error.message); return false; }
     };
 
-    const applyAIMessageActions = (message) => {
-        if (!message || message.applied || !message.deck_actions || !message.deck_actions.length) return;
-        const diff = message.deck_diff || {};
-        const warnings = (diff.warnings || []).join('\n');
-        const lines = [
-            `目前張數：${diff.current_total ?? getDeck().length}`,
-            `套用後張數：${diff.projected_total ?? getDeck().length}`,
-            ...(diff.removals || []).map(item => `- 移除 ${item.count} 張 ${item.card_name}`),
-            ...(diff.additions || []).map(item => `+ 加入 ${item.count} 張 ${item.card_name}`),
-            warnings ? `\n注意：\n${warnings}` : ''
-        ].filter(Boolean);
-        if (!confirm(`套用 AI 建議變更？\n\n${lines.join('\n')}`)) return;
-
-        const unresolved = message.deck_actions
-            .filter(action => action.type === 'add_card' || action.type === 'add')
-            .filter(action => {
-                const name = action.card_name || action.name;
-                return !action.card && !(message.cards || []).find(c => c.name === name);
+    const staleSuggestion = '原分頁或版本已變更，請在目標牌組重新要求建議。';
+    const canApplyAI = message => {
+        const tab = dm?.activeDeckTab.value;
+        return !!tab && !tab.locked && !tab.readOnly && !message.error && message.sessionId === options.getSessionId?.() &&
+            message.chatGeneration === chatGeneration && dm.matchesTarget(message.target);
+    };
+    const explicitId = (row, isAction = false) => {
+        if (!row) return '';
+        const fields = ['printingId', 'printing_id', 'card_id'];
+        if (!isAction) fields.push('id');
+        const values = fields.filter(k => row[k] != null).map(k => {
+            if (!(typeof row[k] === 'string' || Number.isSafeInteger(row[k])) || !String(row[k]).trim()) throw new Error('印刷 ID 無效。');
+            return String(row[k]).trim();
+        });
+        const pid = values[0] || '';
+        if (values.some(v => v !== pid && v !== pid.replace(/^(tw|jp|prov):/, ''))) throw new Error('建議的印刷 ID 互相矛盾。');
+        return pid;
+    };
+    // 先從原副本扣除所有指定的印刷／實例，不能用稍後加入的牌「補」不存在的移除。
+    const planAIChanges = (message, deck) => {
+        const remaining = deck.slice(), removals = [], additions = [];
+        let countToAdd = 0;
+        for (const action of message.deck_actions) {
+            const count = quantity(action);
+            if (!count) throw new Error('每項修改須指定正整數張數。');
+            const id = explicitId(action, true), nested = explicitId(action.card);
+            const base = pid => pid.replace(/^(tw|jp|prov):/, '');
+            if (id && nested && id !== nested && id !== base(nested) && nested !== base(id)) {
+                throw new Error('建議與所附卡面的印刷 ID 不符。');
+            }
+            const printingId = id !== base(id) ? id : nested || id;
+            const instances = [action, action.card].flatMap(row => [row?.instanceId, row?.instance_id, row?.uniqueId])
+                .filter(value => value != null);
+            const instanceId = instances[0];
+            if (instances.some(value => typeof value !== 'string' || !value.trim() || value !== instanceId)) {
+                throw new Error('實例 ID 無效或互相矛盾。');
+            }
+            if (action.missing || action.card?.missing) throw new Error('建議仍有未解行。');
+            if (action.type === 'remove' || action.type === 'remove_card') {
+                if ((!printingId && !instanceId) || (instanceId && count !== 1)) throw new Error('移除須指定印刷 ID 或單一實例。');
+                const matches = remaining.filter(card => (!printingId || codec.printingId(card) === printingId) &&
+                    (!instanceId || card.uniqueId === instanceId));
+                if (matches.length < count) throw new Error(`指定印刷或實例 ${printingId || instanceId} 不足 ${count} 張。`);
+                const removed = new Set(matches.slice(0, count).map(card => card.uniqueId));
+                removals.push({ card: matches[0], count });
+                for (let i = remaining.length - 1; i >= 0; i--) if (removed.has(remaining[i].uniqueId)) remaining.splice(i, 1);
+            } else if (action.type === 'add' || action.type === 'add_card') {
+                if (!printingId || instanceId) throw new Error('加入須指定印刷 ID，不可重用舊實例。');
+                countToAdd += count;
+                if (countToAdd > 10000) throw new Error('加入張數超出上限。');
+                additions.push({ printingId, count });
+            } else throw new Error('不支援的牌組操作。');
+        }
+        return { remaining, removals, additions };
+    };
+    const cancelAIApplication = message => {
+        if (!message?.applying) return;
+        pendingActions.delete(message);
+        message.applying = false;
+        message.applyError = '已取消核對，牌組沒有修改。';
+    };
+    const applyAIMessageActions = async message => {
+        if (!message || message.applied || message.applying || !Array.isArray(message.deck_actions) || !message.deck_actions.length) return false;
+        message.applyError = '';
+        if (!canApplyAI(message)) { message.applyError = staleSuggestion; return false; }
+        const ticket = {};
+        const generation = actionGeneration;
+        pendingActions.set(message, ticket);
+        const owns = () => pendingActions.get(message) === ticket;
+        const current = () => owns() && generation === actionGeneration && canApplyAI(message);
+        message.applying = true;
+        try {
+            const tab = dm.activeDeckTab.value;
+            const { remaining, removals, additions } = planAIChanges(message, tab.deck);
+            // 不信任 AI 的名稱、能量豁免或預計張數。僅用印刷 ID 重新取得卡庫資料。
+            const faces = additions.length ? await codec.hydrate(additions.map(({ printingId }) => codec.instance({ printingId }))) : [];
+            if (!current()) throw new Error(staleSuggestion);
+            const after = remaining.slice();
+            const lines = removals.map(({ card, count }) => `− ${count} 張 ${cardDisplayName(card)}（${codec.printingId(card)}）`);
+            for (const [i, { printingId, count }] of additions.entries()) {
+                const card = faces[i];
+                if (!card || card.catalogMissing || codec.printingId(card) !== printingId) throw new Error(`未能核實印刷 ${printingId}。`);
+                lines.push(`＋ ${count} 張 ${cardDisplayName(card)}（${printingId}）`);
+                for (let n = 0; n < count; ++n) after.push(codec.instance(card));
+            }
+            const limit = dm.checkDeckLimits(after, tab.meta);
+            if (limit) throw new Error(limit);
+            const result = await codec.validate(codec.encode(after, tab.meta));
+            if (!current()) throw new Error(staleSuggestion);
+            if (result?.structure_ok !== true || !Array.isArray(result.violations)) throw new Error('無法核實建議的牌表結構。');
+            // 允許編輯不足 60 張的草稿，但不能以 AI 繞過標準模式的其他限制。
+            const pending = (tab.meta.unresolved || []).reduce((n, row) => n + row.qty, 0);
+            const total = after.length + pending;
+            if (result.total_cards != null && result.total_cards !== total) throw new Error('核對結果的張數與實際修改不符。');
+            const violations = result.violations.filter(v => !(total < 60 && ['deck_size', 'no_basic_pokemon'].includes(v.code)));
+            const unverified = result.unverified_cards || [];
+            if (!Array.isArray(unverified) || (result.ok === false && !result.violations.length && !unverified.length)) {
+                throw new Error('核對結果不完整，沒有套用修改。');
+            }
+            if (dm.isStandardMode.value && (violations.length || unverified.length)) {
+                throw new Error(`未通過標準規則核對：${[...violations, ...unverified].map(v => v.code || v.reason).join('、')}`);
+            }
+            const warnings = [...result.violations, ...unverified, ...(result.warnings || [])];
+            const notes = [...new Set(warnings.map(w => w.message || w.code || w.reason))];
+            if (notes.length) lines.push(`仍需核對：${notes.join('、')}`);
+            if (!confirm(`套用 AI 建議至「${tab.title}」？\n${tab.deck.length + pending} → ${total} 張\n${lines.join('\n')}`)) return false;
+            if (!current() || !dm.applyDeckDiff(message.target, after, 'AI 套用建議')) throw new Error('沒有套用修改，請核對目標及內容。');
+            message.applied = true;
+            return true;
+        } catch (error) {
+            if (owns()) message.applyError = error.message || '未能核實 AI 建議。';
+            return false;
+        } finally {
+            if (owns()) {
+                pendingActions.delete(message);
+                message.applying = false;
+            }
+        }
+    };
+    if (dm) {
+        // 對話及未送出的輸入屬於原分頁，不把 A 的內容當成 B 下一次提問的上下文。
+        const chats = new WeakMap();
+        Vue.watch(dm.activeDeckTab, (tab, previous) => {
+            ++actionGeneration;
+            cancelAIRequest();
+            cancelAIDeckImport();
+            if (previous) chats.set(previous, {
+                messages: aiMessages.value, input: aiInput.value, error: aiError.value,
+                tabs: aiReferencedTabs.value, cards: aiReferencedCards.value, lastCards: aiLastCards.value, chatGeneration
             });
-        if (unresolved.length) {
-            alert(`以下卡片尚未解析，暫不能套用：\n${unresolved.map(action => action.card_name || action.name).join('\n')}`);
-            return;
-        }
-
-        const run = () => {
-            const deck = getDeck();
-            for (const action of message.deck_actions) {
-                const type = action.type;
-                const name = action.card_name || action.name;
-                const count = parseInt(action.count || 0);
-                if (!name || !count) continue;
-                if (type === 'remove_card' || type === 'remove') {
-                    for (let i = 0; i < count; i++) {
-                        const found = deck.find(c => c.name === name);
-                        if (!found) break;
-                        if (typeof options.removeCardInstance === 'function') {
-                            options.removeCardInstance(found.uniqueId);
-                        }
-                    }
-                } else if (type === 'add_card' || type === 'add') {
-                    const card = action.card || (message.cards || []).find(c => c.name === name);
-                    if (!card) continue;
-                    for (let i = 0; i < count; i++) {
-                        if (typeof options.addToDeck === 'function') options.addToDeck(card);
-                    }
-                }
-            }
-        };
-
-        if (typeof options.withTimelineBatch === 'function') {
-            options.withTimelineBatch('AI 套用建議', run);
-        } else {
-            run();
-            if (typeof options.markTimelineAction === 'function') options.markTimelineAction('AI 套用建議');
-        }
-        message.applied = true;
-        if (!options.hasWorkspaceItem || !options.hasWorkspaceItem()) {
-            alert('已套用到目前牌組。此牌組尚未連到 workspace item，請記得保存。');
-        }
-    };
+            const chat = chats.get(tab);
+            chatGeneration = chat?.chatGeneration ?? 0;
+            aiMessages.value = chat?.messages || [{ role: 'assistant', isWelcome: true, content: buildWelcomeMessage(aiStandardMarks.value) }];
+            aiInput.value = chat?.input || '';
+            aiError.value = chat?.error || '';
+            aiLastCards.value = chat?.lastCards || [];
+            aiToolSteps.value = [];
+            aiTabPickerOpen.value = aiDropActive.value = false;
+            aiReferencedTabs.value = chat?.tabs || [];
+            aiReferencedCards.value = chat?.cards || [];
+            scrollAIMessages();
+        }, { flush: 'sync' });
+    }
 
     return {
         aiPanelOpen,
         aiStandardMarks,
         aiStandardMarksLabel,
         aiMessages,
+        cancelAIRequest,
         aiInput,
         aiLoading,
         aiError,
@@ -812,6 +890,6 @@ function useAIAssistant(openCardModal, options = {}) {
         cancelAIDeckImport,
         confirmAIDeckPartialImport,
         addAIDecklistCard,
-        applyAIMessageActions
+        canApplyAI, applyAIMessageActions, cancelAIApplication
     };
 }

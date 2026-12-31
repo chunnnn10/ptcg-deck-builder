@@ -6,38 +6,52 @@
              @click.stop>
             <div class="p-4 border-b border-gray-700 bg-gray-800 flex justify-between items-center">
                 <h2 class="text-xl font-bold text-white">
-                    <span class="ms mr-2 text-green-400" aria-hidden="true">add_circle</span>Add Card
+                    <span class="ms mr-2 text-green-400" aria-hidden="true">add_circle</span>新增卡片
                 </h2>
-                <button @click="showAddCardModal = false" class="text-gray-400 hover:text-white">
+                <button @click="closeAddCardModal" :disabled="isSubmittingCard" aria-label="關閉" class="text-gray-400 hover:text-white">
                     <span class="ms ms-lg" aria-hidden="true">close</span>
                 </button>
             </div>
 
             <div class="flex border-b border-gray-700 bg-gray-850">
-                <button @click="addCardMode = 'new'"
+                <button :disabled="formBusy" @click="addCardMode = 'new'"
                         :class="addCardMode === 'new' ? 'border-b-2 border-green-500 text-green-400' : 'text-gray-400 hover:text-white'"
                         class="flex-1 py-3 text-sm font-bold transition">
-                    New card
+                    新卡／未發售卡
                 </button>
-                <button @click="addCardMode = 'variant'"
+                <button :disabled="formBusy" @click="addCardMode = 'variant'"
                         :class="addCardMode === 'variant' ? 'border-b-2 border-green-500 text-green-400' : 'text-gray-400 hover:text-white'"
                         class="flex-1 py-3 text-sm font-bold transition">
-                    Variant / reprint
+                    異圖／再版
                 </button>
             </div>
 
-            <div class="p-6 overflow-y-auto custom-scroll flex-1 space-y-5">
+            <fieldset :disabled="formBusy" class="p-5 min-w-0 overflow-y-auto custom-scroll flex-1 space-y-5">
+                <div class="pb-4 border-b border-gray-700">
+                    <span class="block text-gray-400 text-xs font-bold mb-2">卡圖</span>
+                    <div class="flex items-center gap-4">
+                        <label class="cursor-pointer bg-gray-800 hover:bg-gray-700 border border-gray-600 px-4 py-2 rounded transition flex items-center">
+                            <span class="ms mr-2" aria-hidden="true">upload</span>上傳圖片
+                            <input type="file" @change="handleFileUpload" class="hidden" accept="image/*">
+                        </label>
+                        <button v-if="addCardMode === 'new'" @click="extractCardWithAI" class="px-3 py-2 rounded text-sm bg-indigo-700 hover:bg-indigo-600">AI 讀圖填資料</button>
+                        <span v-if="newCardData.imageFile" class="text-sm text-gray-300 truncate">[[ newCardData.imageFile.name ]]</span>
+                    </div>
+                    <div v-if="previewImage" class="mt-4 flex justify-center bg-gray-800 p-2 rounded border border-gray-700 border-dashed">
+                        <img :src="previewImage" class="max-h-48 object-contain">
+                    </div>
+                </div>
                 <div v-if="addCardMode === 'new'" class="space-y-4">
                     <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
                         <label class="block">
-                            <span class="block text-gray-400 text-xs font-bold mb-1">Name</span>
+                            <span class="block text-gray-400 text-xs font-bold mb-1">卡名</span>
                             <input v-model="newCardData.name"
                                    type="text"
                                    class="w-full bg-gray-800 border border-gray-600 rounded px-3 py-2 text-white focus:border-green-500 outline-none"
-                                   placeholder="Card name">
+                                   placeholder="卡名">
                         </label>
                         <label class="block">
-                            <span class="block text-gray-400 text-xs font-bold mb-1">Card ID</span>
+                            <span class="block text-gray-400 text-xs font-bold mb-1">卡牌 ID（臨時卡可自動產生）</span>
                             <input v-model="newCardData.id"
                                    type="text"
                                    class="w-full bg-gray-800 border border-gray-600 rounded px-3 py-2 text-white focus:border-green-500 outline-none"
@@ -47,7 +61,7 @@
 
                     <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
                         <label class="block">
-                            <span class="block text-gray-400 text-xs font-bold mb-1">Type</span>
+                            <span class="block text-gray-400 text-xs font-bold mb-1">類別</span>
                             <select v-model="newCardData.type"
                                     class="w-full bg-gray-800 border border-gray-600 rounded px-3 py-2 text-white focus:border-green-500 outline-none">
                                 <option value="Pokémon">Pokémon</option>
@@ -56,7 +70,7 @@
                             </select>
                         </label>
                         <label class="block">
-                            <span class="block text-gray-400 text-xs font-bold mb-1">Subtype</span>
+                            <span class="block text-gray-400 text-xs font-bold mb-1">子類別</span>
                             <input v-model="newCardData.subType"
                                    type="text"
                                    class="w-full bg-gray-800 border border-gray-600 rounded px-3 py-2 text-white focus:border-green-500 outline-none"
@@ -64,7 +78,7 @@
                         </label>
                     </div>
 
-                    <div v-if="newCardData.type === 'Pokémon'" class="grid grid-cols-1 md:grid-cols-2 gap-4">
+                    <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
                         <label class="block">
                             <span class="block text-gray-400 text-xs font-bold mb-1">HP</span>
                             <input v-model="newCardData.hp"
@@ -72,9 +86,11 @@
                                    class="w-full bg-gray-800 border border-gray-600 rounded px-3 py-2 text-white focus:border-green-500 outline-none">
                         </label>
                         <label class="block">
-                            <span class="block text-gray-400 text-xs font-bold mb-1">Element</span>
+                            <span class="block text-gray-400 text-xs font-bold mb-1">屬性</span>
                             <select v-model="newCardData.element"
                                     class="w-full bg-gray-800 border border-gray-600 rounded px-3 py-2 text-white focus:border-green-500 outline-none">
+                                <option value="">無</option>
+                                <option value="Fairy">Fairy</option>
                                 <option value="Grass">Grass</option>
                                 <option value="Fire">Fire</option>
                                 <option value="Water">Water</option>
@@ -89,12 +105,24 @@
                         </label>
                     </div>
 
+                    <div class="grid grid-cols-2 gap-3 text-sm">
+                        <label>系列代號<input v-model="newCardData.set_code" class="w-full bg-gray-800 border border-gray-600 rounded p-2"></label>
+                        <label>卡面編號<input v-model="newCardData.set_number" class="w-full bg-gray-800 border border-gray-600 rounded p-2"></label>
+                        <label>系列名稱<input v-model="newCardData.set_name" class="w-full bg-gray-800 border border-gray-600 rounded p-2"></label>
+                        <label>稀有度<input v-model="newCardData.rarity" class="w-full bg-gray-800 border border-gray-600 rounded p-2"></label>
+                        <label>日文名稱<input v-model="newCardData.japanese_name" class="w-full bg-gray-800 border border-gray-600 rounded p-2"></label>
+                        <label>英文名稱<input v-model="newCardData.english_name" class="w-full bg-gray-800 border border-gray-600 rounded p-2"></label>
+                    </div>
+                    <label class="block text-sm">卡片效果說明
+                        <textarea v-model="newCardData.description" rows="3" class="w-full bg-gray-800 border border-gray-600 rounded p-2"></textarea>
+                    </label>
+
                     <div class="bg-gray-850 border border-gray-700 rounded-lg p-4 space-y-3">
                         <div class="flex items-center justify-between gap-3">
-                            <h3 class="text-sm font-bold text-gray-200">Skills / text</h3>
+                            <h3 class="text-sm font-bold text-gray-200">招式／文字</h3>
                             <button @click="addSkill"
                                     class="text-xs bg-gray-700 hover:bg-gray-600 text-white px-3 py-1.5 rounded">
-                    <span class="ms mr-1" aria-hidden="true">add</span>Add line
+                    <span class="ms mr-1" aria-hidden="true">add</span>新增一行
                             </button>
                         </div>
                         <div class="flex flex-wrap gap-2">
@@ -111,23 +139,23 @@
                                 <input v-model="skill.name"
                                        type="text"
                                        class="bg-gray-800 border border-gray-600 rounded px-3 py-2 text-white text-sm outline-none focus:border-green-500"
-                                       placeholder="Name / ability">
+                                       placeholder="名稱／特性">
                                 <input v-model="skill.damage"
                                        type="text"
                                        class="bg-gray-800 border border-gray-600 rounded px-3 py-2 text-white text-sm outline-none focus:border-green-500"
-                                       placeholder="Damage">
+                                       placeholder="傷害">
                                 <label class="flex items-center gap-2 text-xs text-gray-300">
                                     <input type="checkbox" v-model="skill.isAbility" class="rounded bg-gray-700 border-gray-500">
-                                    Ability
+                                    特性
                                 </label>
                             </div>
                             <textarea v-model="skill.effect"
                                       rows="2"
                                       class="w-full bg-gray-800 border border-gray-600 rounded px-3 py-2 text-white text-sm outline-none resize-none focus:border-green-500"
-                                      placeholder="Effect text"></textarea>
+                                      placeholder="效果說明"></textarea>
                             <div class="flex items-center justify-between gap-3">
                                 <div class="flex flex-wrap items-center gap-1">
-                                    <span class="text-xs text-gray-500 mr-1">Cost</span>
+                                    <span class="text-xs text-gray-500 mr-1">所需能量</span>
                                     <button v-for="energy in ['Grass','Fire','Water','Lightning','Psychic','Fighting','Darkness','Metal','Colorless']"
                                             :key="energy"
                                             @click="addSkillCost(idx, energy)"
@@ -137,7 +165,7 @@
                                     </button>
                                     <button @click="removeLastSkillCost(idx)"
                                             class="w-6 h-6 rounded bg-gray-800 hover:bg-gray-700 border border-gray-700 text-gray-400"
-                                            title="Remove last cost">
+                                            title="移除最後一個能量">
                                         <span class="ms text-xs" aria-hidden="true">backspace</span>
                                     </button>
                                     <span class="ml-2 flex">
@@ -149,7 +177,7 @@
                                 </div>
                                 <button @click="removeSkill(idx)"
                                         class="text-xs text-red-300 hover:text-red-200">
-                                    Remove
+                                    移除
                                 </button>
                             </div>
                         </div>
@@ -158,16 +186,16 @@
 
                 <div v-else class="space-y-4">
                     <div class="bg-blue-900/20 border border-blue-800 rounded p-3 text-sm text-blue-200">
-                        Search an existing card and upload a new image or card number as a variant.
+                        選取有系列及編號的官方中文印刷，另填新 ID 及上傳異圖。新卡沿用來源的規則及系列資料，不會覆蓋原圖。
                     </div>
                     <label class="block relative">
-                        <span class="block text-gray-400 text-xs font-bold mb-1">Source card</span>
+                        <span class="block text-gray-400 text-xs font-bold mb-1">來源印刷</span>
                         <div class="flex">
                             <input v-model="sourceSearchQuery"
                                    @keyup.enter="searchSourceCard"
                                    type="text"
                                    class="flex-1 bg-gray-800 border border-gray-600 rounded-l px-3 py-2 text-white focus:border-green-500 outline-none"
-                                   placeholder="Search source card">
+                                   placeholder="搜尋來源卡名或編號">
                             <button @click="searchSourceCard" class="bg-gray-700 hover:bg-gray-600 px-4 rounded-r border border-l-0 border-gray-600">
                                 <span class="ms" aria-hidden="true">search</span>
                             </button>
@@ -189,16 +217,16 @@
                     <div v-if="newCardData.sourceCardId" class="bg-gray-800 border border-green-500/50 rounded p-3 flex items-center">
                         <span class="ms text-green-500 mr-3" aria-hidden="true">check_circle</span>
                         <div class="min-w-0">
-                            <div class="text-xs text-gray-400">Selected source</div>
-                            <div class="font-bold text-green-400 truncate">[[ newCardData.sourceName ]]</div>
+                            <div class="text-xs text-gray-400">已選取來源</div>
+                            <div class="font-bold text-green-400 truncate">[[ newCardData.sourceName ]] · [[ newCardData.sourceCardId ]]</div>
                         </div>
-                        <button @click="newCardData.sourceCardId = ''; newCardData.sourceName = ''"
+                        <button @click="clearSourceCard"
                                 class="ml-auto text-gray-500 hover:text-white text-sm">
-                            Clear
+                            清除
                         </button>
                     </div>
                     <label class="block">
-                        <span class="block text-gray-400 text-xs font-bold mb-1">New card ID</span>
+                        <span class="block text-gray-400 text-xs font-bold mb-1">新印刷 ID</span>
                         <input v-model="newCardData.id"
                                type="text"
                                class="w-full bg-gray-800 border border-gray-600 rounded px-3 py-2 text-white focus:border-green-500 outline-none"
@@ -206,32 +234,19 @@
                     </label>
                 </div>
 
-                <div class="pt-4 border-t border-gray-700">
-                    <span class="block text-gray-400 text-xs font-bold mb-2">Card image</span>
-                    <div class="flex items-center gap-4">
-                        <label class="cursor-pointer bg-gray-800 hover:bg-gray-700 border border-gray-600 px-4 py-2 rounded transition flex items-center">
-                            <span class="ms mr-2" aria-hidden="true">upload</span>Upload image
-                            <input type="file" @change="handleFileUpload" class="hidden" accept="image/*">
-                        </label>
-                        <span v-if="newCardData.imageFile" class="text-sm text-gray-300 truncate">[[ newCardData.imageFile.name ]]</span>
-                    </div>
-                    <div v-if="previewImage" class="mt-4 flex justify-center bg-gray-800 p-2 rounded border border-gray-700 border-dashed">
-                        <img :src="previewImage" class="max-h-48 object-contain">
-                    </div>
+            </fieldset>
+            <div class="p-4 border-t border-gray-700 bg-gray-800 space-y-2">
+                <p v-if="extractMessage" role="status" class="text-sm text-amber-200 break-words">[[ extractMessage ]]</p>
+                <p v-if="addCardMode === 'new'" class="text-xs text-gray-300">兩個儲存選項都會使用以上修正，不會再次讀圖。臨時卡可留空 ID，新增到中文牌庫須自訂 ID。</p>
+                <div class="flex justify-end gap-2 flex-wrap">
+                    <button @click="closeAddCardModal" :disabled="isSubmittingCard" class="px-3 py-2 text-gray-300 hover:text-white">取消</button>
+                    <button v-if="addCardMode === 'new'" @click="saveAsProvisionalCard" :disabled="formBusy"
+                            class="bg-amber-700 hover:bg-amber-600 disabled:bg-gray-600 px-3 py-2 rounded font-bold">存成未發售卡</button>
+                    <button @click="submitNewCard" :disabled="formBusy"
+                            class="bg-green-700 hover:bg-green-600 disabled:bg-gray-600 text-white px-3 py-2 rounded font-bold">
+                        [[ addCardMode === 'new' ? '新增到中文牌庫' : '新增異圖' ]]
+                    </button>
                 </div>
-            </div>
-
-            <div class="p-4 border-t border-gray-700 bg-gray-800 flex justify-end">
-                <button @click="showAddCardModal = false" class="px-4 py-2 text-gray-400 hover:text-white mr-2">
-                    Cancel
-                </button>
-                <button @click="submitNewCard"
-                        :disabled="isSubmittingCard"
-                        class="bg-green-600 hover:bg-green-500 disabled:bg-gray-600 text-white px-6 py-2 rounded font-bold transition flex items-center">
-                    <span v-if="isSubmittingCard" class="ms animate-spin mr-2" aria-hidden="true">progress_activity</span>
-                    [[ isSubmittingCard ? 'Saving...' : 'Save card' ]]
-                </button>
             </div>
         </div>
     </div>
-

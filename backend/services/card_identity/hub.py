@@ -454,7 +454,8 @@ class CardIdentityHub:
 
     def resolve_to_ptcgl(self, tw_card_id: str | None = None, logical_card_key: str | None = None,
                          jp_set_code: str | None = None, jp_set_number: str | None = None,
-                         tw_name: str | None = None, card_type: str | None = None) -> LiveCode | None:
+                         tw_name: str | None = None, card_type: str | None = None,
+                         *, allow_name_fallback: bool = True) -> LiveCode | None:
         """Local-only Live lookup. A known printing never borrows a code on name alone."""
         basic = classify_basic_energy(tw_name, card_type)
         if basic and basic.ptcgl_code:
@@ -471,7 +472,7 @@ class CardIdentityHub:
         key = origin.get('logical_card_key') or logical_card_key
         if not key and tw_card_id:
             key = self.resolve_to_logical(card_id=tw_card_id)
-        if not key and tw_name and not pivot:
+        if allow_name_fallback and not key and tw_name and not pivot:
             key = self.resolve_to_logical(tw_name=tw_name)
         if key:
             builtin = basic_live_code(key)

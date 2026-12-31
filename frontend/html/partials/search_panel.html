@@ -97,9 +97,12 @@
                      class="rounded w-full object-cover aspect-[2.5/3.5] bg-gray-800"
                      loading="lazy"
                      @error="handleImageError">
-                <div v-if="getCardCountById(card.card_id) > 0"
-                     class="absolute top-1 right-1 bg-blue-600 text-white text-[10px] font-bold w-5 h-5 rounded-full flex items-center justify-center shadow border border-white">
-                    [[ getCardCountById(card.card_id) ]]
+                <div v-if="getSameNameCount(card) > 0 || getCardCountById(card.card_id) > 0"
+                     :title="getCardLimitLabel(card)"
+                     :aria-label="getCardLimitLabel(card)"
+                     class="absolute top-1 right-1 left-1 text-white text-[10px] leading-tight font-bold px-1.5 py-0.5 rounded text-center truncate shadow border"
+                     :class="getCardCountById(card.card_id) > 0 ? 'bg-blue-600/95 border-white' : 'bg-amber-700/95 border-amber-300'">
+                    [[ getCardLimitLabel(card) ]]
                 </div>
             </div>
         </div>

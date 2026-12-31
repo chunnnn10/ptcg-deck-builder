@@ -1,0 +1,94 @@
+<!-- Wave 4.5 editor/save/publication dialogs. They are rooted outside side panels,
+     and keep the source tab fixed while network requests are pending. -->
+<div v-if="wsModal.visible" class="fixed inset-0 z-[120] flex items-center justify-center bg-black/80 backdrop-blur p-4" @keydown.esc="!wsModal.busy && cancelWsModal()">
+  <div class="modal-panel max-h-[90dvh] overflow-auto bg-gray-800 rounded-xl w-full max-w-lg border border-gray-700 shadow-2xl p-5" role="dialog" aria-modal="true" @click.stop>
+    <div class="flex items-center justify-between mb-4">
+      <h2 class="font-bold text-lg">
+        <span v-if="wsModal.mode === 'rename'">重新命名</span>
+        <span v-else-if="wsModal.mode === 'createFolder'">新增資料夾</span>
+        <span v-else-if="wsModal.mode === 'save'">[[ wsModal.boundId ? '另存副本到 Workspace' : '儲存到 Workspace' ]]</span>
+        <span v-else-if="wsModal.mode === 'local'">保存本機草稿</span>
+        <span v-else>新增牌組</span>
+      </h2>
+      <button :disabled="wsModal.busy" @click="cancelWsModal" aria-label="關閉" class="text-gray-400 hover:text-white disabled:opacity-40"><span class="ms" aria-hidden="true">close</span></button>
+    </div>
+    <p v-if="wsModal.tabId" class="text-xs text-gray-400 mb-3">來源：[[ wsModal.title ]] · 編輯序號 [[ wsModal.seq ]] · 不會因切頁改變</p>
+    <label class="block text-sm text-gray-300 mb-1">名稱</label>
+    <input v-model="wsModal.name" maxlength="256" :disabled="wsModal.busy || wsModal.uncertain" class="w-full bg-gray-900 border border-gray-600 rounded px-3 py-2 outline-none focus:border-blue-500" @keyup.enter="submitWsModal" autofocus>
+    <p v-if="wsModal.mode === 'local' || wsModal.mode === 'localNew'" class="mt-3 text-xs text-blue-200">只寫入此瀏覽器的本機草稿，不會自動上載或覆蓋同名文件。其他使用此瀏覽器的人也可開啟訪客草稿。</p>
+    <p v-else-if="wsModal.mode === 'save'" class="mt-3 text-xs text-gray-300">[[ wsModal.boundId ? '會建立新文件。來源分頁仍保留原文件及待存狀態。' : '會建立新文件，並綁定來源分頁。' ]] [[ wsModal.thenShare ? '儲存後請再確認分享方式。' : '' ]]</p>
+    <p v-if="wsModal.uncertain" class="mt-3 text-xs text-amber-200">伺服器回應不確定。請不要改用另一個要求；請按下方「原要求重試」。</p>
+    <p v-if="wsModal.error" class="mt-3 p-2 rounded bg-red-950 border border-red-800 text-sm text-red-200">[[ wsModal.error ]]</p>
+    <div class="flex justify-end gap-2 mt-5">
+      <button :disabled="wsModal.busy" @click="cancelWsModal" class="px-4 py-2 text-gray-300 hover:text-white disabled:opacity-40">取消</button>
+      <button :disabled="wsModal.busy" @click="submitWsModal" class="bg-blue-600 hover:bg-blue-500 disabled:bg-gray-600 px-4 py-2 rounded font-bold">
+        [[ wsModal.busy ? '處理中…' : wsModal.uncertain ? '原要求重試' : wsModal.mode === 'rename' ? '改名' : '確認' ]]
+      </button>
+    </div>
+  </div>
+</div>
+
+<div v-if="showSaveModal" class="fixed inset-0 z-[125] flex items-center justify-center bg-black/80 backdrop-blur p-4" @keydown.esc="closeSharing">
+  <div class="modal-panel max-h-[90dvh] overflow-auto bg-gray-800 rounded-xl w-full max-w-xl border border-gray-700 shadow-2xl p-5 text-sm" role="dialog" aria-modal="true" aria-label="發佈及管理分享" @click.stop>
+    <div class="flex items-center justify-between mb-3">
+      <h2 class="font-bold text-lg">[[ share.itemId ? '發佈及管理分享' : '按碼管理我的分享' ]]</h2>
+      <button :disabled="isSaving" @click="closeSharing" aria-label="關閉" class="text-gray-400 hover:text-white disabled:opacity-40"><span class="ms" aria-hidden="true">close</span></button>
+    </div>
+    <template v-if="share.itemId">
+      <p class="text-gray-300 mb-3 break-words">來源：[[ share.title ]] · 已確認 v[[ shareSource?.baseRevision || share.base ]]</p>
+      <div v-if="share.result" class="my-3 p-3 rounded border border-green-700 bg-green-950/40" role="status">
+        <strong class="text-green-200">已發佈文件 v[[ share.result.source_revision ]] · [[ share.result.is_public ? '公開列出' : '私人，只有你可讀' ]]</strong>
+        <div class="mt-2 flex gap-2"><input readonly :value="shareUrl" aria-label="已發佈連結" class="min-w-0 flex-1 bg-gray-900 rounded px-2 py-1 text-xs" @click="$event.target.select()"><button @click="copyShareLink()" class="bg-blue-600 px-3 py-1 rounded text-xs">複製</button></div>
+      </div>
+      <p v-if="share.loading" class="text-gray-300 py-3">正在讀取分享紀錄…</p>
+      <button v-else-if="!share.loaded" @click="readShares(true)" class="text-blue-300 underline">重新讀取分享紀錄</button>
+      <template v-else>
+        <template v-if="!share.result">
+          <p v-if="shareBlocked && !isSaving" class="text-amber-300 mb-2">來源已變更、唯讀或未同步。請先處理草稿，再重新開啟此視窗。</p>
+          <p v-else class="text-xs text-gray-300 mb-2">先等候此分頁的儲存確認。公開及私人分享都必須通過標準賽驗證。</p>
+          <label class="block mb-1">可見度
+            <select v-model="saveIsPublic" :disabled="isSaving || !!share.retry" class="mt-1 w-full bg-gray-900 border border-gray-600 rounded px-3 py-2">
+              <option :value="false">私人（只有你可讀，知道連結也不能讀）</option><option :value="true">公開列出（任何人可讀）</option>
+            </select>
+          </label>
+        </template>
+        <div class="mt-3 border border-gray-700 rounded p-3">
+          <p class="mb-2">[[ share.result ? '分享紀錄' : '選擇發佈方式' ]]</p>
+          <label v-if="!share.shares.length" class="flex gap-2"><input type="radio" value="create" v-model="share.choice" :disabled="isSaving || !!share.retry"> 建立第一條分享連結</label>
+          <div v-for="row in share.shares" :key="row.share_id" class="border-b border-gray-700 py-2 text-xs">
+            <div class="flex gap-2 flex-wrap items-center">
+              <label class="flex items-center gap-1">
+                <input v-if="!share.result && !row.revoked" type="radio" :value="'update:' + row.share_id" v-model="share.choice" :disabled="isSaving || !!share.retry">
+                <span v-if="!share.result && !row.revoked">更新同碼</span>
+                <strong class="font-mono">[[ row.share_id ]]</strong> v[[ row.share_revision ]] · 文件 v[[ row.source_revision ]]
+              </label>
+              <span :class="row.revoked ? 'text-red-300' : row.is_public ? 'text-green-300' : 'text-gray-300'">[[ row.revoked ? '已撤回' : row.is_public ? '公開' : '私人' ]]</span>
+              <button class="ml-auto text-blue-300 underline" :disabled="isSaving" @click="readReleases(row.share_id)">紀錄</button>
+              <button v-if="!row.revoked" class="text-red-300 underline" :disabled="isSaving || !!share.retry" @click="revokeShare(row)">撤回</button>
+            </div>
+            <div v-if="existingLink(row)" class="flex gap-2 mt-1">
+              <input readonly :value="existingLink(row)" aria-label="現有連結" class="min-w-0 flex-1 bg-gray-900 rounded px-2 py-1" @click="$event.target.select()">
+              <button @click="copyShareLink(row)" class="text-blue-300 underline">複製</button>
+            </div>
+          </div>
+          <label v-if="share.shares.length && !share.result" class="flex gap-2 mt-2"><input type="radio" value="new" v-model="share.choice" :disabled="isSaving || !!share.retry"> 另發連結（不改舊連結）</label>
+        </div>
+        <p v-if="share.validation && !share.result" class="mt-3 text-xs text-amber-200 break-words">驗證：[[ validationDetails(share.validation).join('；') || (share.validation.ok ? '通過' : '待處理') ]]</p>
+        <button v-if="!share.result" :disabled="isSaving || !share.choice || !isWorkspaceAvailable || shareBlocked" @click="submitSaveDeck" class="mt-4 w-full bg-green-700 hover:bg-green-600 disabled:bg-gray-600 py-2 rounded font-bold">[[ isSaving ? '處理中…' : share.retry ? '原要求重試' : '確認發佈' ]]</button>
+      </template>
+    </template>
+    <form v-else @submit.prevent="readReleases(share.historyCode)" class="flex gap-2">
+      <input v-model.trim="share.historyCode" :disabled="isSaving || share.historyBusy" placeholder="輸入你的分享碼（包括舊碼）" aria-label="分享碼" class="min-w-0 flex-1 rounded bg-gray-900 px-2 py-2">
+      <button :disabled="isSaving || share.historyBusy" class="bg-blue-600 px-3 py-1 rounded">查閱</button>
+    </form>
+    <p v-if="share.copyStatus" role="status" class="text-xs mt-2 text-blue-200">[[ share.copyStatus ]]</p>
+    <div v-if="share.error || share.historyError" class="mt-3 p-2 rounded bg-red-950 border border-red-800 text-red-200" role="alert">[[ share.error ]] [[ share.historyError ]]</div>
+    <p v-if="share.historyBusy" class="mt-2 text-gray-300">正在讀取發佈紀錄…</p>
+    <div v-if="share.history" class="mt-3 border-t border-gray-700 pt-2 text-xs">
+      <strong class="break-all">[[ share.history.share_id ]] · 分享 v[[ share.history.share_revision ]] · [[ share.history.revoked ? '已撤回' : '有效' ]]</strong>
+      <button v-if="!share.itemId && !share.history.revoked" :disabled="isSaving" class="text-red-300 underline ml-2" @click="revokeShare(share.history)">永久撤回此碼</button>
+      <p v-if="share.history.legacy" class="mt-2 text-amber-200">舊分享碼，沒有可核對的發佈版本，亦不會自動綁定同名文件。</p>
+      <div v-for="release in share.history.releases" :key="release.release_id" class="py-1 border-b border-gray-700">分享 v[[ release.share_revision ]] · 文件 v[[ release.source_revision ]] · [[ release.name ]] · [[ formatTimelineTime(release.created_at) ]]</div>
+    </div>
+  </div>
+</div>

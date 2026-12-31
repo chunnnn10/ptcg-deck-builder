@@ -33,12 +33,12 @@
             </div>
 
             <div class="hidden md:flex items-center bg-gray-900 border border-gray-600 rounded-full p-1 gap-1">
-                <button @click="isStandardMode = true" :class="{'bg-blue-600 text-white shadow-sm': isStandardMode, 'text-gray-400 hover:text-white': !isStandardMode}" class="px-3 py-1.5 rounded-full text-xs font-bold">標準</button>
-                <button @click="isStandardMode = false" :class="{'bg-blue-600 text-white shadow-sm': !isStandardMode, 'text-gray-400 hover:text-white': isStandardMode}" class="px-3 py-1.5 rounded-full text-xs font-bold">自由</button>
+                <button :disabled="activeDeckTab?.readOnly || activeDeckTab?.locked" @click="isStandardMode = true" :class="{'bg-blue-600 text-white shadow-sm': isStandardMode, 'text-gray-400 hover:text-white': !isStandardMode}" class="px-3 py-1.5 rounded-full text-xs font-bold">標準</button>
+                <button :disabled="activeDeckTab?.readOnly || activeDeckTab?.locked" @click="isStandardMode = false" :class="{'bg-blue-600 text-white shadow-sm': !isStandardMode, 'text-gray-400 hover:text-white': isStandardMode}" class="px-3 py-1.5 rounded-full text-xs font-bold">自由</button>
             </div>
 
-            <div class="hidden lg:flex gap-3 rounded-full bg-gray-900 border border-gray-700 px-4 py-2">
-                <span :class="getCountColorClass"><span class="ms" aria-hidden="true">style</span> [[ totalCards ]]<span v-if="isStandardMode">/60</span></span>
+            <div v-if="activeDeckTab && !activeDeckTab.readOnly" class="hidden lg:flex gap-3 rounded-full bg-gray-900 border border-gray-700 px-4 py-2">
+                <span :class="activeDeckTab.meta.unresolved?.length ? 'text-amber-300' : getCountColorClass"><span class="ms" aria-hidden="true">style</span> [[ tabCount(activeDeckTab) ]]<span v-if="isStandardMode">/60</span></span>
                 <span class="text-blue-300"><span class="ms" aria-hidden="true">pets</span> [[ stats.pokemon ]]</span>
                 <span class="text-green-300"><span class="ms" aria-hidden="true">school</span> [[ stats.trainers ]]</span>
                 <span class="text-yellow-300"><span class="ms" aria-hidden="true">bolt</span> [[ stats.energy ]]</span>
@@ -48,7 +48,7 @@
                 <span class="ms mr-1" aria-hidden="true">swords</span>對戰沙盒
             </a>
 
-            <button @click="openSimModal" class="hidden md:flex bg-teal-500 hover:bg-teal-400 text-gray-950 px-3 py-2 rounded-full font-bold transition items-center">
+            <button :disabled="activeDeckTab?.readOnly || activeDeckTab?.hydrating || activeDeckTab?.meta.unresolved?.length" @click="openSimModal" class="hidden md:flex bg-teal-500 hover:bg-teal-400 text-gray-950 px-3 py-2 rounded-full font-bold transition items-center">
                 <span class="ms md:mr-2" aria-hidden="true">science</span><span class="hidden md:inline">模擬</span>
             </button>
 
@@ -100,6 +100,7 @@
                         </button>
                     </div>
 
+                    <button v-if="isAuthenticated" class="md:hidden mx-4 my-2 text-red-300" @click="logout(); showMenu=false">登出（[[ user.username ]]）</button>
                     <template v-if="user && user.is_admin">
                         <div class="text-xs text-gray-500 px-4 py-1 uppercase font-bold">Admin</div>
                         <a @click="openAdminPanel(); showMenu = false" class="mx-2 my-0.5 block px-4 py-2 rounded-full hover:bg-gray-700 cursor-pointer text-yellow-400">
@@ -134,22 +135,28 @@
                     <a @click="openSaveModal(); showMenu = false" class="mx-2 my-0.5 block px-4 py-3 rounded-full hover:bg-gray-700 cursor-pointer text-yellow-400 border-b border-gray-700">
                         <span class="ms mr-2" aria-hidden="true">share</span> 分享牌組
                     </a>
-                    <a @click="saveAsNewDeck(null); showMenu = false" class="mx-2 my-0.5 block px-4 py-2 rounded-full hover:bg-gray-700 cursor-pointer text-blue-400">
-                        <span class="ms mr-2" aria-hidden="true">create_new_folder</span> 儲存到 Workspace
+                    <a v-if="isAuthenticated" @click="openShareManagement(); showMenu = false" class="mx-2 my-0.5 block px-4 py-2 rounded-full hover:bg-gray-700 cursor-pointer text-gray-300">
+                        <span class="ms mr-2" aria-hidden="true">link</span> 按碼管理我的分享
+                    </a>
+                    <a v-if="currentItem && !activeDeckTab.readOnly" @click="saveCurrentDeck(); showMenu = false" class="mx-2 my-0.5 block px-4 py-2 rounded-full hover:bg-gray-700 cursor-pointer text-blue-400">
+                        <span class="ms mr-2" aria-hidden="true">save</span> 更新目前文件
+                    </a>
+                    <a v-if="!activeDeckTab?.readOnly" @click="saveAsNewDeck(null); showMenu = false" class="mx-2 my-0.5 block px-4 py-2 rounded-full hover:bg-gray-700 cursor-pointer text-blue-400">
+                        <span class="ms mr-2" aria-hidden="true">create_new_folder</span> [[ currentItem ? '另存副本到 Workspace' : isAuthenticated ? '儲存到 Workspace' : '儲存於本機' ]]
                     </a>
                     <a @click="openImportModal(); showMenu = false" class="mx-2 my-0.5 block px-4 py-2 rounded-full hover:bg-gray-700 cursor-pointer text-green-400">
                         <span class="ms mr-2" aria-hidden="true">input</span> 導入文字列表
                     </a>
-                    <a @click="openExportModal(); showMenu = false" class="mx-2 my-0.5 block px-4 py-2 rounded-full hover:bg-gray-700 cursor-pointer">
+                    <a v-if="!activeDeckTab?.readOnly" @click="openExportModal(); showMenu = false" class="mx-2 my-0.5 block px-4 py-2 rounded-full hover:bg-gray-700 cursor-pointer">
                         <span class="ms mr-2" aria-hidden="true">output</span> 導出文字列表
                     </a>
-                    <a @click="openPrintModal(); showMenu = false" class="mx-2 my-0.5 block px-4 py-2 rounded-full hover:bg-gray-700 cursor-pointer text-blue-400">
+                    <a v-if="!activeDeckTab?.readOnly" @click="openPrintModal(); showMenu = false" class="mx-2 my-0.5 block px-4 py-2 rounded-full hover:bg-gray-700 cursor-pointer text-blue-400">
                         <span class="ms mr-2" aria-hidden="true">print</span> 列印 / 圖片
                     </a>
-                    <a @click="openLiveModal(); showMenu = false" class="mx-2 my-0.5 block px-4 py-2 rounded-full hover:bg-gray-700 cursor-pointer text-indigo-400">
+                    <a v-if="!activeDeckTab?.readOnly" @click="openLiveModal(); showMenu = false" class="mx-2 my-0.5 block px-4 py-2 rounded-full hover:bg-gray-700 cursor-pointer text-indigo-400">
                         <span class="ms mr-2" aria-hidden="true">sports_esports</span> PTCG Live
                     </a>
-                    <a @click="clearDeck(); showMenu = false" class="mx-2 my-0.5 block px-4 py-2 rounded-full hover:bg-gray-700 cursor-pointer text-red-400 border-t border-gray-700 mt-1">
+                    <a v-if="!activeDeckTab?.readOnly" @click="clearDeck(); showMenu = false" class="mx-2 my-0.5 block px-4 py-2 rounded-full hover:bg-gray-700 cursor-pointer text-red-400 border-t border-gray-700 mt-1">
                         <span class="ms mr-2" aria-hidden="true">delete</span> 清空目前分頁
                     </a>
                 </div>

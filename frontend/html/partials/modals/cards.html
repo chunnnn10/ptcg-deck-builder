@@ -1,14 +1,24 @@
+    <div v-if="contextMenu.visible && contextMenu.card" @click.stop
+         class="fixed z-[100] bg-gray-800 border border-gray-600 rounded-xl shadow-2xl p-2 w-52 text-sm"
+         :style="{ left: contextMenu.x + 'px', top: contextMenu.y + 'px' }">
+        <p class="truncate font-bold px-2">[[ contextMenu.card.name ]]</p>
+        <p class="text-xs px-2 py-1 text-gray-300">[[ getCardLimitLabel(contextMenu.card) ]]</p>
+        <button class="block w-full text-left px-2 py-2 hover:bg-gray-700 rounded" @click="contextAction('copy')">加入一張</button>
+        <button class="block w-full text-left px-2 py-2 hover:bg-gray-700 rounded" @click="contextAction('detail')">查看印刷版本</button>
+        <button class="block w-full text-left px-2 py-2 hover:bg-gray-700 rounded" @click="contextAction('search')">搜尋同名卡</button>
+    </div>
+
 <!-- === 詳情彈窗 === -->
 
     <div v-if="showModal" class="fixed inset-0 z-50 flex items-center justify-center bg-black bg-opacity-80 backdrop-blur-sm p-4" @click.self="closeModal">
         <div class="modal-panel bg-gray-800 rounded-2xl shadow-2xl w-full max-w-4xl overflow-hidden flex flex-col md:flex-row max-h-[90vh]">
             <div class="md:w-1/2 bg-gray-900 p-6 flex items-center justify-center flex-col">
-                <img :src="selectedCard.image_url" class="max-h-[65vh] rounded-lg shadow-lg object-contain" @load="checkResolution">
+                <img :src="selectedCard.image_url" class="max-h-[25vh] md:max-h-[65vh] rounded-lg shadow-lg object-contain" @load="checkResolution">
                 <div v-if="isLowResolution" class="mt-3 px-3 py-2 bg-yellow-900 text-yellow-200 text-xs rounded flex items-center border border-yellow-700">
                     <span class="ms mr-2" aria-hidden="true">warning</span>注意：此圖片解析度較低 ([[ resolutionInfo ]])，打印可能會模糊。
                 </div>
             </div>
-            <div class="md:w-1/2 p-6 flex flex-col overflow-y-auto">
+            <div class="md:w-1/2 p-4 md:p-6 flex flex-col overflow-y-auto">
                 <div class="flex justify-between items-start mb-4">
                     <div>
                         <h2 class="text-2xl font-bold text-white">[[ selectedCard.name ]]</h2>
@@ -36,22 +46,26 @@
                              </span>
                         </div>
 
-                        <!-- 跨語言版本切換 -->
-                        <div v-if="(cardVariants.tw && (selectedCard.card_id || selectedCard.id) !== cardVariants.tw.card_id) || (cardVariants.jp && (selectedCard.card_id || selectedCard.id) !== cardVariants.jp.card_id)" class="mt-2 flex items-center gap-2 text-xs">
-                            <span class="text-gray-500">其他語言：</span>
-                            <button v-if="cardVariants.tw && cardVariants.tw.card_id !== (selectedCard.card_id || selectedCard.id)"
-                                    @click="switchCardVariant(cardVariants.tw.card_id)"
-                                    class="px-2 py-0.5 bg-blue-900/50 text-blue-300 border border-blue-700/50 rounded hover:bg-blue-800 transition"
-                                    title="[[ cardVariants.tw.name ]]">🇹🇼 中文</button>
-                            <button v-if="cardVariants.jp && cardVariants.jp.card_id !== (selectedCard.card_id || selectedCard.id)"
-                                    @click="switchCardVariant(cardVariants.jp.card_id)"
-                                    class="px-2 py-0.5 bg-red-900/50 text-red-300 border border-red-700/50 rounded hover:bg-red-800 transition"
-                                    title="[[ cardVariants.jp.name ]]">🇯🇵 日本語</button>
+                        <div class="mt-2 text-sm text-blue-200 break-all">[[ previewId ]] · [[ getCardLimitLabel(selectedCard) ]]</div>
+                        <div v-if="variantChoices.length > 1" class="mt-3 text-xs">
+                            <p class="font-bold text-gray-200">預覽其他印刷 <span v-if="modalContext === 'deck'">（原卡：[[ originalId ]]）</span></p>
+                            <div class="mt-1 flex gap-2 flex-wrap max-h-32 overflow-y-auto">
+                                <button v-for="variant in variantChoices" :key="variant.printingId || variant.card_id"
+                                        @click="switchCardVariant(variant.printingId || variant.card_id)"
+                                        :aria-pressed="previewId === (variant.printingId || variant.card_id)"
+                                        :class="previewId === (variant.printingId || variant.card_id) ? 'border-blue-300 bg-blue-900' : 'border-gray-600 hover:bg-gray-700'"
+                                        class="border rounded p-1.5 flex gap-1 items-center text-left">
+                                    <img v-if="variant.image_url" :src="variant.image_url" class="w-8 rounded" alt="">
+                                    <span>[[ variant.language === 'jp' ? '日' : '中' ]] [[ variant.set_code ]] [[ variant.set_number ]]<br>[[ variant.printingId || variant.card_id ]]</span>
+                                </button>
+                            </div>
                         </div>
+                        <div v-if="detailBusy" role="status" class="text-sm mt-2 text-gray-300">正在核對印刷…</div>
+                        <div v-if="detailError" role="alert" class="text-sm mt-2 text-amber-300">[[ detailError ]]</div>
                     </div>
                     <button @click="closeModal" class="text-gray-400 hover:text-white"><span class="ms ms-lg" aria-hidden="true">close</span></button>
                 </div>
-                <div class="flex-1 space-y-4 mb-6 overflow-y-auto pr-2 custom-scroll">
+                <div class="space-y-4 mb-4 pr-2 custom-scroll">
                     <div v-if="selectedCard.skills && selectedCard.skills.length > 0">
                         <div v-for="(skill, idx) in selectedCard.skills" :key="idx" class="bg-gray-750 p-3 rounded border border-gray-700">
                             <div class="flex justify-between items-baseline mb-1" v-if="skill.name || (skill.cost && skill.cost.length > 0) || skill.damage">
@@ -75,28 +89,20 @@
                     <div v-if="(!selectedCard.skills || selectedCard.skills.length === 0) && !selectedCard.description && !selectedCard.text && !selectedCard.effect" class="text-gray-500 italic text-sm text-center py-4">此卡片暫無詳細技能或效果説明文字。</div>
                 </div>
                 <div class="mt-auto space-y-3 border-t border-gray-700 pt-4">
-                    <!-- 操作按鈕區 -->
-                    <div class="flex space-x-2">
-                        <!-- 搜尋情境: 只有加入 -->
-                        <button v-if="modalContext === 'search'" 
-                                @click="addToDeck(selectedCard); closeModal()" 
-                                class="flex-1 bg-green-600 hover:bg-green-500 text-white py-3 rounded-lg font-bold transition flex items-center justify-center shadow-lg active:transform active:scale-95">
-                            <span class="ms mr-2" aria-hidden="true">add</span> 加入牌組
+                    <p v-if="previewReadOnly" class="text-xs text-amber-200">目前分頁暫時不能編輯，只供預覽。</p>
+                    <p v-else-if="previewingVariant && modalContext === 'deck'" class="text-xs text-amber-200">
+                        [[ sameRules ? '同規則印刷' : '規則不同或未核實，請先核對卡面' ]]。只會更換原位的一張，張數不變。
+                    </p>
+                    <div class="flex gap-2">
+                        <button v-if="modalContext === 'deck' && !previewingVariant" @click="applyCardPreview('remove')" :disabled="detailBusy || previewReadOnly"
+                                class="flex-1 bg-red-700 hover:bg-red-600 disabled:opacity-50 py-3 rounded-lg font-bold">移除這張</button>
+                        <button v-if="modalContext === 'deck' && previewingVariant" @click="applyCardPreview('replace')" :disabled="detailBusy || previewReadOnly"
+                                class="flex-1 bg-blue-600 hover:bg-blue-500 disabled:opacity-50 py-3 rounded-lg font-bold">原位更換印刷</button>
+                        <button @click="applyCardPreview('add')" :disabled="detailBusy || previewReadOnly || !previewId || selectedCard.missing"
+                                class="flex-1 bg-green-700 hover:bg-green-600 disabled:opacity-50 py-3 rounded-lg font-bold">
+                            [[ modalContext === 'search' ? '加入牌組' : '再加一張' ]]
                         </button>
-                        
-                        <!-- 牌組情境: 刪除或增加 -->
-                        <div v-else class="flex-1 flex gap-2">
-                            <button @click="removeCardInstance(selectedCard.uniqueId); closeModal()" 
-                                    class="flex-1 bg-red-600 hover:bg-red-500 text-white py-3 rounded-lg font-bold transition flex items-center justify-center shadow-lg active:transform active:scale-95">
-                                <span class="ms mr-2" aria-hidden="true">delete</span> 移除這張
-                            </button>
-                            <button @click="addToDeck(selectedCard); closeModal()" 
-                                    class="flex-1 bg-green-600 hover:bg-green-500 text-white py-3 rounded-lg font-bold transition flex items-center justify-center shadow-lg active:transform active:scale-95">
-                                <span class="ms mr-2" aria-hidden="true">add</span> 再加一張
-                            </button>
-                        </div>
                     </div>
-                    
                     <div class="grid grid-cols-2 gap-2">
                         <button @click="searchSameName(selectedCard.name)" class="bg-gray-700 hover:bg-gray-600 text-gray-200 py-2 rounded-lg text-sm transition"><span class="ms mr-1" aria-hidden="true">search</span> 搜同名卡</button>
                         <a :href="selectedCard.image_url" download target="_blank" class="bg-gray-700 hover:bg-gray-600 text-gray-200 py-2 rounded-lg text-sm transition text-center block decoration-0"><span class="ms mr-1" aria-hidden="true">download</span> 下載圖片</a>
@@ -105,35 +111,3 @@
             </div>
         </div>
     </div>
-
-    <div v-if="showAddCardModal" class="fixed inset-0 z-[80] flex items-center justify-center bg-black bg-opacity-95 backdrop-blur p-4">
-        <div class="modal-panel bg-gray-900 rounded-2xl w-full max-w-xl border border-gray-700 shadow-2xl overflow-hidden">
-            <div class="p-4 border-b border-gray-700 bg-gray-800 flex justify-between items-center">
-                <h2 class="text-lg font-bold text-white">新增／未發售卡</h2>
-                <button @click="showAddCardModal = false" class="text-gray-400 hover:text-white"><span class="ms" aria-hidden="true">close</span></button>
-            </div>
-            <div class="p-5 space-y-3">
-                <input type="file" accept="image/*" @change="handleFileUpload" class="block w-full text-sm text-gray-300">
-                <img v-if="previewImage" :src="previewImage" class="max-h-48 mx-auto rounded">
-                <div class="flex gap-2">
-                    <button @click="extractCardWithAI" :disabled="isExtractingCard" class="bg-indigo-600 hover:bg-indigo-500 disabled:bg-gray-700 text-white px-3 py-2 rounded text-sm">AI 讀圖填資料</button>
-                    <button @click="saveAsProvisionalCard" :disabled="isExtractingCard" class="bg-amber-600 hover:bg-amber-500 disabled:bg-gray-700 text-white px-3 py-2 rounded text-sm">存成未發售卡</button>
-                </div>
-                <div v-if="extractMessage" class="text-xs text-amber-300">[[ extractMessage ]]</div>
-                <input v-model="newCardData.id" class="w-full bg-gray-800 border border-gray-700 rounded px-3 py-2 text-sm" placeholder="卡牌 ID">
-                <input v-model="newCardData.name" class="w-full bg-gray-800 border border-gray-700 rounded px-3 py-2 text-sm" placeholder="卡名">
-                <div class="grid grid-cols-2 gap-2">
-                    <select v-model="newCardData.type" class="bg-gray-800 border border-gray-700 rounded px-3 py-2 text-sm">
-                        <option>Pokémon</option><option>Trainer</option><option>Energy</option>
-                    </select>
-                    <input v-model="newCardData.subType" class="bg-gray-800 border border-gray-700 rounded px-3 py-2 text-sm" placeholder="子類型">
-                </div>
-                <div class="grid grid-cols-2 gap-2">
-                    <input v-model="newCardData.hp" class="w-full bg-gray-800 border border-gray-700 rounded px-3 py-2 text-sm" placeholder="HP">
-                    <input v-model="newCardData.element" class="w-full bg-gray-800 border border-gray-700 rounded px-3 py-2 text-sm" placeholder="屬性">
-                </div>
-                <button @click="submitNewCard" :disabled="isSubmittingCard" class="w-full bg-green-600 hover:bg-green-500 text-white py-2 rounded font-bold">新增到中文牌庫</button>
-            </div>
-        </div>
-    </div>
-

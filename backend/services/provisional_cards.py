@@ -193,7 +193,7 @@ def add_with_image(form, raw, actor):
                     raise ValueError('Missing official source printing')
                 card = dict(source, card_id=key, source='variant', image_file=filename, image_url='', image_status='ready')
             else:
-                card = {k: (form.get(k) or '').strip() for k in ('name','sub_type','card_type','element_type',
+                card = {k: (form.get(k) or '').strip() for k in ('name','japanese_name','english_name','sub_type','card_type','element_type',
                          'set_number','set_code','set_name','description','rarity')}
                 card['hp'] = int(form.get('hp') or 0)
                 card['skills'] = json.loads(form.get('skills_data') or '[]')

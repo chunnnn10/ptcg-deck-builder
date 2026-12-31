@@ -52,7 +52,7 @@ _CSP = (
 
 @app.after_request
 def apply_security_headers(resp):
-    if request.path.startswith(('/api/workspace', '/api/deck/', '/api/decks/public', '/api/admin/deck/', '/api/admin/decks')):
+    if request.path.startswith(('/api/auth/user', '/api/workspace', '/api/deck/', '/api/decks/public', '/api/admin/deck/', '/api/admin/decks')):
         resp.headers['Cache-Control'] = 'private, no-store'
     resp.headers.setdefault('Content-Security-Policy', _CSP)
     resp.headers.setdefault('X-Content-Type-Options', 'nosniff')

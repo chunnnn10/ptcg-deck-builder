@@ -4,60 +4,70 @@ function useDeckManager() {
     const { ref, computed } = Vue;
 
     const makeId = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 10);
-    const cloneCard = (card) => ({
-        ...card,
-        uniqueId: makeId()
+    const codec = globalThis.DeckCodec;
+    const copy = value => JSON.parse(JSON.stringify(value));
+    const cloneDeckCards = (cards, meta = {}) => {
+        codec.encode(cards, meta); // 只接受逐張實例，不重複展開數量行
+        if (meta.unresolved?.some(row => 'image_file' in row || !row.name?.trim())) throw new Error('未解行格式不正確。');
+        if (cards.some(card => card.missing)) throw new Error('未解行請放在待核對清單。');
+        return cards.map(codec.instance);
+    };
+    const snapshot = (tab, action) => ({
+        deck: copy(tab.deck), meta: copy(tab.meta), title: tab.title, action, time: Date.now()
     });
-    const cloneDeckCards = (cards) => (Array.isArray(cards) ? cards : []).map(card => cloneCard(card));
-    const snapshotDeck = (cards) => JSON.parse(JSON.stringify(cards || []));
-
+    const resetHistory = (tab = activeDeckTab.value) => {
+        if (!tab) return;
+        tab.history = [snapshot(tab, '載入牌組')];
+        tab.historyIndex = 0;
+        tab.selectedCards.clear();
+        tab.pendingTimelineAction = null;
+        tab.historyToken = makeId(); // 還原到相同序號也不可沿用舊對話框
+    };
     const createDeckTab = ({
-        title = '新牌組',
-        source = 'scratch',
-        cards = [],
-        workspaceItem = null,
-        workspaceItemId = null,
-        meta = {},
-        dirty = false
+        title = '新牌組', source = 'scratch', cards = [], workspaceItem = null,
+        workspaceItemId = null, meta = {}, dirty = false, readOnly = false, locked = false
     } = {}) => {
-        const deck = cloneDeckCards(cards);
-        return {
-            id: makeId(),
-            title,
-            source,
-            deck,
-            workspaceItem,
-            workspaceItemId: workspaceItemId || (workspaceItem ? workspaceItem.id : null),
-            dirty,
-            meta,
-            selectedCards: new Set(),
-            history: [{ deck: snapshotDeck(deck), action: '載入牌組', time: Date.now() }],
-            historyIndex: 0
-        };
+        const tab = Vue.reactive({
+            id: makeId(), title, source, deck: cloneDeckCards(cards, { ...meta, title }), workspaceItem,
+            workspaceItemId: workspaceItemId ?? workspaceItem?.id ?? null,
+            baseRevision: workspaceItem?.revision || 0, editSeq: dirty ? 1 : 0, ackedSeq: 0,
+            meta: copy(meta || {}), dirty, locked, readOnly: readOnly || !!workspaceItem?.read_only,
+            selectedCards: new Set()
+        });
+        resetHistory(tab);
+        return tab;
     };
 
     const deckTabs = ref([createDeckTab()]);
     const activeDeckTabId = ref(deckTabs.value[0].id);
-    const isStandardMode = ref(true);
     const isDragOver = ref(false);
     const isLeftDragOver = ref(false);
     let longPressTimer = null;
     let isLongPressEvent = false;
-
-    const pendingTimelineAction = ref(null);
-    let suppressTimelineActions = false;
-    let batchDepth = 0;
-    let batchTouched = false;
-
-    const activeDeckTab = computed(() => {
-        let tab = deckTabs.value.find(item => item && item.id === activeDeckTabId.value);
-        if (!tab) {
-            tab = deckTabs.value.find(Boolean);
-            if (tab) activeDeckTabId.value = tab.id;
+    let activationSeq = 0;
+    const activeDeckTab = computed(() => deckTabs.value.find(tab => tab?.id === activeDeckTabId.value) || null);
+    const deckTabsForDisplay = computed(() => deckTabs.value.filter(tab => tab?.id));
+    const editable = tab => !!tab && !tab.locked && !tab.readOnly && tab === activeDeckTab.value;
+    const captureTarget = () => {
+        const tab = activeDeckTab.value;
+        return tab && { id: tab.id, sessionId: tab.sessionId, editSeq: tab.editSeq, baseRevision: tab.baseRevision,
+            workspaceItemId: tab.workspaceItemId, historyToken: tab.historyToken };
+    };
+    const matchesTarget = target => {
+        const tab = activeDeckTab.value;
+        return !!target && !!tab && target.id === tab.id && target.sessionId === tab.sessionId && target.historyToken === tab.historyToken &&
+            target.editSeq === tab.editSeq && target.baseRevision === tab.baseRevision &&
+            target.workspaceItemId === tab.workspaceItemId;
+    };
+    const isStandardMode = computed({
+        get: () => activeDeckTab.value?.meta.format !== 'free',
+        set(value) {
+            if (!!value === isStandardMode.value) return;
+            const meta = { ...state()?.meta, format: value ? 'standard' : 'free' };
+            delete meta.rulesVersion;
+            commit(activeDeckTab.value, { meta }, value ? '轉為標準模式' : '轉為自由模式');
         }
-        return tab || null;
     });
-    const deckTabsForDisplay = computed(() => deckTabs.value.filter(tab => tab && tab.id));
 
     const deck = computed({
         get() {
@@ -65,9 +75,13 @@ function useDeckManager() {
         },
         set(value) {
             const tab = activeDeckTab.value;
-            if (!tab) return;
-            tab.deck = Array.isArray(value) ? value : [];
-            markActiveTabDirty();
+            if (!editable(tab) || value === tab.deck) return;
+            try {
+                const next = cloneDeckCards(value, state().meta);
+                const error = checkDeckLimits(next);
+                if (error) return reject(error);
+                if (next.length || tab.deck.length) commit(tab, { deck: next }, '更換牌組');
+            } catch (error) { reject(error.message); }
         }
     });
 
@@ -77,8 +91,8 @@ function useDeckManager() {
         },
         set(value) {
             const tab = activeDeckTab.value;
-            if (!tab) return;
-            tab.title = value || '未命名牌組';
+            const title = value || '未命名牌組';
+            if (title !== state()?.title) commit(tab, { title }, '重新命名牌組');
         }
     });
 
@@ -98,7 +112,7 @@ function useDeckManager() {
             return activeDeckTab.value ? activeDeckTab.value.history : [];
         },
         set(value) {
-            if (activeDeckTab.value) activeDeckTab.value.history = value || [];
+            if (editable(activeDeckTab.value)) activeDeckTab.value.history = value || [];
         }
     });
 
@@ -107,7 +121,7 @@ function useDeckManager() {
             return activeDeckTab.value ? activeDeckTab.value.historyIndex : 0;
         },
         set(value) {
-            if (activeDeckTab.value) activeDeckTab.value.historyIndex = value;
+            if (editable(activeDeckTab.value)) activeDeckTab.value.historyIndex = value;
         }
     });
 
@@ -117,109 +131,102 @@ function useDeckManager() {
         return tab && tab.source === 'workspace' ? tab.workspaceItem : null;
     });
 
-    const markTimelineAction = (actionName) => {
-        if (!suppressTimelineActions && actionName) {
-            pendingTimelineAction.value = actionName;
-        }
+    let editListener = null;
+    const onEdit = callback => {
+        editListener = callback;
+        return () => { if (editListener === callback) editListener = null; };
     };
-
-    const markActiveTabDirty = (actionName = null) => {
-        const tab = activeDeckTab.value;
-        if (!tab) return;
-        tab.dirty = true;
-        if (actionName) markTimelineAction(actionName);
+    const notify = (tab, action) => {
+        tab.pendingTimelineAction = action;
+        try { editListener?.(tab, action); }
+        catch (error) { console.error('編輯已保留，但未能通知儲存服務', error); }
     };
-
-    const clearActiveTabDirty = () => {
-        const tab = activeDeckTab.value;
-        if (tab) tab.dirty = false;
+    const markTimelineAction = action => {
+        if (editable(activeDeckTab.value) && action) activeDeckTab.value.pendingTimelineAction = action;
     };
-
     const consumeTimelineAction = () => {
-        const action = pendingTimelineAction.value || '修改牌組';
-        pendingTimelineAction.value = null;
+        const tab = activeDeckTab.value;
+        const action = tab?.pendingTimelineAction || '修改牌組';
+        if (tab) tab.pendingTimelineAction = null;
         return action;
     };
-
-    const recordHistory = (actionName = '修改牌組', { dirty = true } = {}) => {
+    const markActiveTabDirty = (action = '修改牌組') => {
         const tab = activeDeckTab.value;
-        if (!tab) return;
-
-        if (tab.historyIndex < tab.history.length - 1) {
-            tab.history = tab.history.slice(0, tab.historyIndex + 1);
-        }
-
-        tab.history.push({
-            deck: snapshotDeck(tab.deck),
-            action: actionName,
-            time: Date.now()
-        });
-        tab.historyIndex++;
-
-        if (tab.history.length > 50) {
-            tab.history.shift();
-            tab.historyIndex--;
-        }
-
-        if (dirty) {
-            tab.dirty = true;
-            markTimelineAction(actionName);
-        }
-    };
-
-    const noteDeckMutation = (actionName) => {
-        const tab = activeDeckTab.value;
-        if (!tab) return;
+        if (!editable(tab)) return false;
+        tab.editSeq++;
         tab.dirty = true;
-        if (batchDepth > 0) {
-            batchTouched = true;
-            markTimelineAction(actionName);
-            return;
-        }
-        recordHistory(actionName);
+        notify(tab, action);
+        return true;
+    };
+    const clearActiveTabDirty = () => {
+        if (editable(activeDeckTab.value)) activeDeckTab.value.dirty = false;
+    };
+    const recordHistory = (action = '修改牌組', { dirty = true } = {}) => {
+        const tab = activeDeckTab.value;
+        if (!editable(tab)) return false;
+        tab.history.splice(tab.historyIndex + 1);
+        tab.history.push(snapshot(tab, action));
+        if (tab.history.length > 50) tab.history.shift();
+        tab.historyIndex = tab.history.length - 1;
+        return !dirty || markActiveTabDirty(action);
     };
 
-    const withTimelineBatch = (actionName, callback) => {
-        batchDepth++;
-        suppressTimelineActions = true;
-        try {
+    // 命令先建立最終內容。舊同步批次入口在失敗、切頁或例外時棄掉整個暫存。
+    let batch = null;
+    const state = () => batch ? batch.draft : activeDeckTab.value;
+    const reject = message => {
+        if (batch) batch.failed = true;
+        if (message) alert(message);
+        return false;
+    };
+    const commit = (tab, changes, action) => {
+        if (!editable(tab) || (batch && batch.tab !== tab)) return reject();
+        if (batch) {
+            Object.assign(batch.draft, changes);
+            batch.changed = true;
+            return true;
+        }
+        // 伺服器補面、改名或載入 meta 不另記一筆，但復原應回到操作前的實際值。
+        const previous = tab.history[tab.historyIndex];
+        tab.history[tab.historyIndex] = snapshot(tab, previous?.action || '載入牌組');
+        Object.assign(tab, changes);
+        const ids = new Set(tab.deck.map(card => card.uniqueId));
+        for (const id of tab.selectedCards) if (!ids.has(id)) tab.selectedCards.delete(id);
+        return recordHistory(action);
+    };
+    const withTimelineBatch = (action, callback) => {
+        const tab = activeDeckTab.value;
+        if (!editable(tab)) return reject();
+        if (batch) {
             const result = callback();
+            if (result === false) batch.failed = true;
             return result;
-        } finally {
-            batchDepth--;
-            suppressTimelineActions = false;
-            if (batchDepth === 0 && batchTouched) {
-                batchTouched = false;
-                recordHistory(actionName);
-            }
-            markTimelineAction(actionName);
         }
+        const target = captureTarget();
+        const tx = { tab, draft: { deck: tab.deck.slice(), meta: copy(tab.meta), title: tab.title } };
+        batch = tx;
+        let result;
+        try { result = callback(); }
+        finally { batch = null; }
+        if (tx.failed || result === false || !matchesTarget(target)) return false;
+        if (tx.changed && !commit(tab, tx.draft, action)) return false;
+        return result;
     };
-
-    const resetHistory = () => {
+    const moveHistory = delta => {
         const tab = activeDeckTab.value;
-        if (!tab) return;
-        tab.history = [{ deck: snapshotDeck(tab.deck), action: '載入牌組', time: Date.now() }];
-        tab.historyIndex = 0;
-    };
-
-    const undo = () => {
-        const tab = activeDeckTab.value;
-        if (!tab || tab.historyIndex <= 0) return;
-        tab.historyIndex--;
-        tab.deck = snapshotDeck(tab.history[tab.historyIndex].deck);
+        if (!editable(tab) || batch) return reject();
+        const entry = tab.history[tab.historyIndex + delta];
+        if (!entry) return false;
+        const current = tab.history[tab.historyIndex];
+        tab.historyIndex += delta;
+        tab.deck = copy(entry.deck);
+        tab.meta = copy(entry.meta);
+        if (tab.title === current.title && current.title !== entry.title) tab.title = entry.title;
         tab.selectedCards.clear();
-        tab.dirty = true;
+        return markActiveTabDirty(delta < 0 ? `復原：${current.action}` : `重做：${entry.action}`);
     };
-
-    const redo = () => {
-        const tab = activeDeckTab.value;
-        if (!tab || tab.historyIndex >= tab.history.length - 1) return;
-        tab.historyIndex++;
-        tab.deck = snapshotDeck(tab.history[tab.historyIndex].deck);
-        tab.selectedCards.clear();
-        tab.dirty = true;
-    };
+    const undo = () => moveHistory(-1);
+    const redo = () => moveHistory(1);
 
     const activateDeckTab = (tabId) => {
         if (deckTabs.value.some(tab => tab && tab.id === tabId)) {
@@ -233,16 +240,16 @@ function useDeckManager() {
         if (!item || item.type !== 'deck') return null;
         const existing = deckTabs.value.find(tab => tab && tab.source === 'workspace' && tab.workspaceItemId === item.id);
         if (existing) {
-            existing.workspaceItem = item;
-            existing.title = item.name || existing.title;
             activeDeckTabId.value = existing.id;
             return existing;
         }
 
+        const decoded = cards == null ? codec.decode(item.content) : { cards };
         const tab = createDeckTab({
             title: item.name || 'Workspace 牌組',
             source: 'workspace',
-            cards: cards || item.content || [],
+            cards: decoded.cards,
+            meta: decoded.meta,
             workspaceItem: item,
             workspaceItemId: item.id,
             dirty: false
@@ -258,22 +265,25 @@ function useDeckManager() {
             source,
             cards,
             meta,
-            dirty: source !== 'workspace'
+            dirty: true
         });
         deckTabs.value.push(tab);
         activeDeckTabId.value = tab.id;
+        notify(tab, '匯入牌組');
         return tab;
     };
 
     const bindActiveTabToWorkspace = (item) => {
         const tab = activeDeckTab.value;
-        if (!tab || !item) return null;
+        if (!editable(tab) || !item) return null;
         tab.source = 'workspace';
         tab.workspaceItem = item;
         tab.workspaceItemId = item.id;
         tab.title = item.name || tab.title;
+        tab.baseRevision = item.revision || 0;
+        tab.ackedSeq = tab.editSeq;
         tab.dirty = false;
-        resetHistory();
+        resetHistory(tab);
         return tab;
     };
 
@@ -326,26 +336,37 @@ function useDeckManager() {
             : 'text-purple-400'
     );
 
-    const groupedDeck = computed(() => {
-        const groups = { 'Pokemon': [], 'Trainer': [], 'Energy': [] };
-        deck.value.forEach(card => {
-            let typeKey = 'Trainer';
-            const cType = card.card_type ? card.card_type.toLowerCase() : '';
-            if (cType.includes('pokemon') || cType.includes('pokémon')) typeKey = 'Pokemon';
-            else if (cType.includes('energy')) typeKey = 'Energy';
-            groups[typeKey].push(card);
-        });
-        for (const key in groups) groups[key].sort((a, b) => (a.name || '').localeCompare(b.name || ''));
-        if (groups.Pokemon.length === 0) delete groups.Pokemon;
-        if (groups.Trainer.length === 0) delete groups.Trainer;
-        if (groups.Energy.length === 0) delete groups.Energy;
-        return groups;
-    });
-
-    const getCardDisplayName = (card) => String(card && (card.name || card.card_name || card.card_id || card.id) || '');
-    const getSameNameCount = (card) => {
-        const name = getCardDisplayName(card);
-        return deck.value.filter(item => getCardDisplayName(item) === name).length;
+    const getCardDisplayName = card => String(card?.name || card?.card_name || codec.printingId(card) || '卡片');
+    // 雙語卡面可提供本頁別名。譯名有歧義不猜；發佈始終由伺服器判定。
+    const countCopies = cards => {
+        const aliases = new Map(), counts = new Map(), limited = new Map();
+        for (const card of cards) {
+            const canonical = codec.copyKey(card);
+            for (const name of [card.name, card.chinese_name, card.japanese_name, card.canonical_jp_name, card.english_name]) {
+                if (!name) continue;
+                const key = codec.copyKey({ name });
+                if (key !== canonical) aliases.set(key, aliases.has(key) && aliases.get(key) !== canonical ? null : canonical);
+            }
+        }
+        const resolve = card => {
+            const key = codec.copyKey(card);
+            return aliases.get(key) || key;
+        };
+        for (const card of cards) {
+            const key = resolve(card);
+            counts.set(key, (counts.get(key) || 0) + 1);
+            if (!codec.isBasicEnergy(card)) limited.set(key, (limited.get(key) || 0) + 1);
+        }
+        return { resolve, counts, limited };
+    };
+    const copyCounts = computed(() => countCopies(deck.value));
+    const getSameNameCount = card => {
+        const { counts, resolve } = copyCounts.value;
+        const keys = new Set([resolve(card)]);
+        for (const name of [card.name, card.chinese_name, card.japanese_name, card.canonical_jp_name, card.english_name]) {
+            if (name) keys.add(resolve({ name }));
+        }
+        return [...keys].reduce((n, key) => n + (counts.get(key) || 0), 0);
     };
     const getDeckDisplayGroup = (card) => {
         const cardType = String(card && card.card_type || '').toLowerCase();
@@ -395,44 +416,121 @@ function useDeckManager() {
     });
 
     const getGroupCount = (arr) => arr.length;
-    const getCardCountInDeck = (name) => deck.value.filter(c => c.name === name).length;
-    const getCardCountById = (cardId) => deck.value.filter(c => c.card_id === cardId).length;
-
-    const addToDeck = (card) => {
-        if (!card) return false;
-        if (isStandardMode.value) {
-            if (deck.value.length >= 60) {
-                alert('標準牌組最多 60 張。');
-                return false;
-            }
-            const currentCount = getCardCountInDeck(card.name);
-            const type = card.card_type || '';
-            if (currentCount >= 4 && !type.includes('Energy')) {
-                alert(`${card.name} 已達 4 張上限。`);
-                return false;
-            }
-        }
-        deck.value.push(cloneCard(card));
-        noteDeckMutation(`加入 ${card.name || '卡片'}`);
-        return true;
+    const getCardCountInDeck = name => getSameNameCount(typeof name === 'object' ? name : { name });
+    const normPrintId = id => String(id || '').trim().replace(/^tw:/, '');
+    const getCardCountById = cardId => {
+        const target = normPrintId(cardId);
+        return target ? deck.value.filter(c => normPrintId(codec.printingId(c)) === target).length : 0;
     };
-
-    const removeCardInstance = (uniqueId) => {
-        const idx = deck.value.findIndex(c => c.uniqueId === uniqueId);
-        if (idx !== -1) {
-            const removedName = deck.value[idx].name || '卡片';
-            deck.value.splice(idx, 1);
-            if (selectedCards.value.has(uniqueId)) selectedCards.value.delete(uniqueId);
-            noteDeckMutation(`移除 ${removedName}`);
-        }
+    const getCardLimitLabel = card => {
+        const limit = codec.isBasicEnergy(card) || !isStandardMode.value ? '' : ' / 4';
+        return `本印刷 ${getCardCountById(codec.printingId(card))} · 同名 ${getSameNameCount(card)}${limit}`;
     };
-
+    const checkDeckLimits = (cards, meta = state()?.meta) => {
+        const total = cards.length + (meta?.unresolved || []).reduce((n, row) => n + row.qty, 0);
+        if (total > 10000) return '牌組超出可儲存的張數。';
+        if (meta?.format === 'free') return '';
+        if (total > 60) return '標準牌組最多 60 張（包括未解行）。';
+        const { limited, resolve } = countCopies(cards);
+        const excess = cards.find(card => limited.get(resolve(card)) > 4);
+        return excess ? `${getCardDisplayName(excess)} 超出同名 4 張上限。` : '';
+    };
+    const appendInstances = (tabId, cards, meta = {}) => {
+        const tab = activeDeckTab.value;
+        if (!editable(tab) || tab.id !== tabId) return reject('分頁已切換或暫時不能編輯。');
+        try {
+            const extra = meta.unresolved ?? [];
+            if (!Array.isArray(extra) || extra.some(row => !row || 'image_file' in row || !row.name?.trim())) {
+                return reject('未解行格式不正確。');
+            }
+            const added = cloneDeckCards(cards);
+            if (!added.length && !extra.length) return reject('沒有可追加的卡片。');
+            const next = state().deck.concat(added);
+            const merged = { ...state().meta };
+            if (extra.length) merged.unresolved = [...(merged.unresolved || []), ...copy(extra)];
+            codec.encode(next, { ...merged, title: tab.title });
+            const error = checkDeckLimits(next, merged);
+            if (error) return reject(`${error}請改用新分頁匯入。`);
+            return commit(tab, { deck: next, meta: merged }, '追加匯入牌組');
+        } catch (error) { return reject(error.message); }
+    };
+    const addCopies = (card, count, afterId = null, action = '') => {
+        const tab = activeDeckTab.value;
+        if (!editable(tab)) return reject('目前分頁不能編輯。');
+        if (!card || card.missing || !codec.printingId(card)) return reject('未能辨識卡片的印刷 ID。');
+        const cards = state().deck.slice();
+        const index = afterId == null ? cards.length : cards.findIndex(c => c.uniqueId === afterId) + 1;
+        if (afterId != null && !index) return reject();
+        if (!Number.isSafeInteger(count) || count < 1 || cards.length + count > 10000) return reject('張數無效。');
+        if (state().meta.format !== 'free' && cards.length + count > 60) return reject('標準牌組最多 60 張。');
+        const added = Array.from({ length: count }, () => codec.instance(card));
+        cards.splice(index, 0, ...added);
+        const error = checkDeckLimits(cards);
+        if (error) return reject(error);
+        return commit(tab, { deck: cards }, action || `加入 ${count} 張 ${getCardDisplayName(card)}`);
+    };
+    const addToDeck = card => addCopies(card, 1);
+    const removeCardInstance = uniqueId => {
+        const cards = state()?.deck.slice() || [];
+        const index = cards.findIndex(c => c.uniqueId === uniqueId);
+        if (index < 0) return reject();
+        const [card] = cards.splice(index, 1);
+        return commit(activeDeckTab.value, { deck: cards }, `移除 ${getCardDisplayName(card)}`);
+    };
+    const samePrintingRules = (source, card) => {
+        const key = c => c?.logical_card_key || c?.logicalKey;
+        if (card?.same_rules === false || card?.sameRules === false) return false;
+        if (key(source) && key(card)) return key(source) === key(card);
+        return card?.same_rules === true || card?.sameRules === true;
+    };
+    const replacePrinting = (tabId, instanceId, targetPrintingId, targetCard = null) => {
+        const tab = activeDeckTab.value;
+        if (!editable(tab) || tab.id !== tabId) return reject('分頁已切換或不能編輯。');
+        const index = state().deck.findIndex(c => c.uniqueId === instanceId);
+        if (index < 0) return reject('原卡已不存在。');
+        const original = state().deck[index];
+        const id = typeof targetPrintingId === 'object' ? codec.printingId(targetPrintingId) : String(targetPrintingId || '').trim();
+        if (!id || id === codec.printingId(original)) return reject();
+        const card = targetCard || (typeof targetPrintingId === 'object' ? targetPrintingId : null);
+        if (!card) {
+            const target = captureTarget();
+            const visit = activationSeq;
+            return codec.hydrate([codec.instance({ printingId: id })]).then(([fresh]) => {
+                if (visit !== activationSeq || !matchesTarget(target)) return false;
+                if (!fresh?.name || fresh.catalogMissing) return reject('未能取得指定印刷。');
+                return replacePrinting(tabId, instanceId, id, fresh);
+            }).catch(error => visit === activationSeq && matchesTarget(target) && reject(error.message));
+        }
+        if (card.missing || card.catalogMissing || codec.printingId(card) !== id) return reject('指定印刷與卡面不符。');
+        const cards = state().deck.slice();
+        cards[index] = { ...codec.instance(card), uniqueId: instanceId };
+        // 規則比對是「此候選相對原印刷」的結果，不能帶到下一次更換。
+        delete cards[index].same_rules;
+        delete cards[index].sameRules;
+        const error = checkDeckLimits(cards);
+        if (error) return reject(error);
+        if (!samePrintingRules(original, card) && !confirm(`兩張卡的規則不同或未能核實。確定要以 ${getCardDisplayName(card)}（${id}）取代 ${getCardDisplayName(original)}（${codec.printingId(original)}）嗎？`)) return reject();
+        return commit(tab, { deck: cards }, `更換印刷 ${codec.printingId(original)} → ${id}`);
+    };
+    const applyDeckDiff = (target, cards, action) => {
+        const tab = activeDeckTab.value;
+        if (!matchesTarget(target) || !editable(tab) || !Array.isArray(cards)) return reject();
+        const seen = new Set();
+        for (const card of cards) {
+            if (!card?.uniqueId || card.missing || seen.has(card.uniqueId)) return reject('卡片實例有誤。');
+            seen.add(card.uniqueId);
+        }
+        try { codec.encode(cards, tab.meta); } catch (error) { return reject(error.message); }
+        if (cards.length === tab.deck.length && cards.every((card, i) => codec.printingId(card) === codec.printingId(tab.deck[i]))) return reject('牌組沒有變動。');
+        const error = checkDeckLimits(cards);
+        if (error) return reject(error);
+        return commit(tab, { deck: cards.slice() }, action);
+    };
     const clearDeck = () => {
-        if (confirm('確定要清空目前分頁的牌組嗎？')) {
-            deck.value = [];
-            selectedCards.value.clear();
-            noteDeckMutation('清空牌組');
-        }
+        const tab = activeDeckTab.value;
+        if (!editable(tab) || (!state().deck.length && !state().meta.unresolved?.length)) return reject();
+        if (!confirm('確定要清空目前分頁的牌組及未解行嗎？')) return reject();
+        return commit(tab, { deck: [], meta: { ...state().meta, unresolved: [] } }, '清空牌組');
     };
 
     const toggleSelection = (uniqueId) => {
@@ -454,8 +552,11 @@ function useDeckManager() {
     };
 
     const handleMouseDown = (uniqueId) => {
+        handleMouseUp();
+        const tab = activeDeckTab.value;
         isLongPressEvent = false;
         longPressTimer = setTimeout(() => {
+            if (!editable(tab) || !tab.deck.some(c => c.uniqueId === uniqueId)) return;
             if (!selectedCards.value.has(uniqueId)) toggleSelection(uniqueId);
             isLongPressEvent = true;
             if (navigator.vibrate) navigator.vibrate(50);
@@ -478,82 +579,69 @@ function useDeckManager() {
         x: 0,
         y: 0,
         card: null,
-        index: -1
+        index: -1,
+        tabId: null
     });
-
     const openDeckContextMenu = (event, card, index) => {
-        if (event) event.stopPropagation();
-        deckContextMenu.visible = true;
-        deckContextMenu.x = event.clientX;
-        deckContextMenu.y = event.clientY;
-        deckContextMenu.card = card;
-        deckContextMenu.index = index;
+        event?.stopPropagation();
+        handleMouseUp();
+        if (!editable(activeDeckTab.value)) return;
+        Object.assign(deckContextMenu, { visible: true, card, index, tabId: activeDeckTabId.value,
+            x: Math.max(0, Math.min(event.clientX, window.innerWidth - 180)),
+            y: Math.max(0, Math.min(event.clientY, window.innerHeight - 190)) });
     };
-
     const closeDeckContextMenu = () => {
-        deckContextMenu.visible = false;
-        deckContextMenu.card = null;
-        deckContextMenu.index = -1;
+        Object.assign(deckContextMenu, { visible: false, card: null, index: -1, tabId: null });
     };
-
-    const handleDeckContextAction = (action) => {
-        if (!deckContextMenu.card || deckContextMenu.index === -1) return;
-        const { card, index } = deckContextMenu;
-
-        switch (action) {
-            case 'delete':
-                if (selectedCards.value.has(card.uniqueId)) {
-                    if (confirm(`刪除選取的 ${selectedCards.value.size} 張卡片？`)) {
-                        deck.value = deck.value.filter(c => !selectedCards.value.has(c.uniqueId));
-                        selectedCards.value.clear();
-                        noteDeckMutation('移除選取卡片');
-                    }
-                } else {
-                    deck.value.splice(index, 1);
-                    noteDeckMutation(`移除 ${card.name || '卡片'}`);
-                }
-                break;
-            case 'addOne':
-                // 統一走 addToDeck 入口（恢復 60 張 / 同名 4 張限制），成功後移到原插入位置
-                if (addToDeck(card)) {
-                    const added = deck.value.pop();
-                    if (added) deck.value.splice(index + 1, 0, added);
-                }
-                break;
-            case 'addMultiple': {
-                const countStr = prompt(`要新增幾張 ${card.name || '卡片'}？`, '3');
-                const count = parseInt(countStr);
-                if (!isNaN(count) && count > 0) {
-                    let addedCount = 0;
-                    for (let i = 0; i < count; i++) {
-                        if (!addToDeck(card)) break;  // 達上限時 addToDeck 會 alert
-                        addedCount++;
-                    }
-                    if (addedCount > 0) {
-                        const added = deck.value.splice(deck.value.length - addedCount, addedCount);
-                        deck.value.splice(index + 1, 0, ...added);
-                    }
-                }
-                break;
-            }
-        }
+    const handleDeckContextAction = action => {
+        const { card: menuCard, tabId } = deckContextMenu;
         closeDeckContextMenu();
+        const tab = activeDeckTab.value;
+        if (!editable(tab) || tab.id !== tabId || !menuCard) return false;
+        const card = tab.deck.find(c => c.uniqueId === menuCard.uniqueId);
+        if (!card || codec.printingId(card) !== codec.printingId(menuCard)) return false;
+        switch (action) {
+            case 'delete': {
+                const selected = tab.selectedCards;
+                if (!selected.has(card.uniqueId)) return removeCardInstance(card.uniqueId);
+                if (!confirm(`刪除選取的 ${selected.size} 張卡片？`)) return false;
+                return commit(tab, { deck: tab.deck.filter(c => !selected.has(c.uniqueId)) }, '移除選取卡片');
+            }
+            case 'addOne': return addCopies(card, 1, card.uniqueId);
+            case 'addMultiple': {
+                const input = prompt(`要新增幾張 ${getCardDisplayName(card)}？`, '3');
+                if (input == null || !input.trim()) return false;
+                if (!/^\d+$/.test(input.trim())) return reject('請輸入正整數。');
+                return editable(tab) && addCopies(card, Number(input), card.uniqueId);
+            }
+            default: return false;
+        }
     };
-
     const handleDragStart = (e, card, source) => {
-        e.dataTransfer.setData('application/json', JSON.stringify({ card, source }));
+        handleMouseUp();
+        e.dataTransfer.setData('application/json', JSON.stringify({ card, source, target: captureTarget(), visit: activationSeq }));
         e.dataTransfer.effectAllowed = source === 'deck' ? 'move' : 'copy';
     };
+    const droppedCard = (e, expected) => {
+        try {
+            const { card, source, target, visit } = JSON.parse(e.dataTransfer.getData('application/json'));
+            return source === expected && visit === activationSeq && matchesTarget(target) ? card : null;
+        } catch { return null; }
+    };
+    Vue.watch(activeDeckTab, () => {
+        ++activationSeq;
+        handleMouseUp();
+        isLongPressEvent = isDragOver.value = isLeftDragOver.value = false;
+        closeDeckContextMenu();
+    }, { flush: 'sync' });
 
     const handleDragOver = () => { isDragOver.value = true; };
     const handleDragLeave = () => { isDragOver.value = false; };
 
     const handleDrop = (e) => {
         isDragOver.value = false;
-        const raw = e.dataTransfer.getData('application/json');
-        if (!raw) return;
-        const { card, source } = JSON.parse(raw);
-        if (source === 'search') addToDeck(card);
+        const card = droppedCard(e, 'search');
+        if (card) addToDeck(card);
     };
 
     const handleLeftDragOver = (e) => {
@@ -564,13 +652,14 @@ function useDeckManager() {
 
     const handleLeftDrop = (e) => {
         isLeftDragOver.value = false;
-        const raw = e.dataTransfer.getData('application/json');
-        if (!raw) return;
-        const { card, source } = JSON.parse(raw);
-        if (source === 'deck') removeCardInstance(card.uniqueId);
+        const card = droppedCard(e, 'deck');
+        if (card) removeCardInstance(card.uniqueId);
     };
 
     return {
+        createDeckTab, onEdit, captureTarget, matchesTarget,
+        addCopies, appendInstances, replacePrinting, samePrintingRules, checkDeckLimits, applyDeckDiff,
+        getCardLimitLabel, getSameNameCount,
         deckTabs,
         deckTabsForDisplay,
         activeDeckTabId,

@@ -743,16 +743,6 @@ function useAdminUpdate() {
     const deckManagerSearch = ref('');
     const deckManagerShowAll = ref(false);
     
-    // 編輯牌組相關
-    const showEditDeckModal = ref(false);
-    const editDeckData = reactive({
-        id: '',
-        name: '',
-        is_public: false,
-        count: 0
-    });
-    const editDeckSaving = ref(false);
-
     // 過濾後的牌組列表
     const filteredAdminDecks = computed(() => {
         if (!deckManagerSearch.value.trim()) return adminDecks.value;
@@ -793,101 +783,6 @@ function useAdminUpdate() {
             alert("連線錯誤");
         } finally {
             deckManagerLoading.value = false;
-        }
-    };
-
-    // 開啟編輯牌組彈窗
-    const openEditDeckModal = (deck) => {
-        editDeckData.id = deck.id;
-        editDeckData.name = deck.name;
-        editDeckData.is_public = deck.is_public;
-        editDeckData.count = deck.count;
-        showEditDeckModal.value = true;
-    };
-
-    // 儲存編輯
-    const saveEditDeck = async () => {
-        if (!editDeckData.name.trim()) {
-            alert('請輸入牌組名稱');
-            return;
-        }
-        editDeckSaving.value = true;
-        try {
-            const res = await fetch(`/api/admin/deck/${editDeckData.id}`, {
-                method: 'PUT',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({
-                    name: editDeckData.name.trim(),
-                    is_public: editDeckData.is_public
-                })
-            });
-            const data = await res.json();
-            if (data.success) {
-                // 更新本地數據
-                const deck = adminDecks.value.find(d => d.id === editDeckData.id);
-                if (deck) {
-                    deck.name = editDeckData.name.trim();
-                    deck.is_public = editDeckData.is_public;
-                }
-                showEditDeckModal.value = false;
-                alert('牌組已更新');
-            } else {
-                alert("更新失敗: " + data.error);
-            }
-        } catch (e) {
-            alert("連線錯誤");
-        } finally {
-            editDeckSaving.value = false;
-        }
-    };
-
-    // 切換公開狀態
-    const toggleDeckPublic = async (deck) => {
-        const newStatus = !deck.is_public;
-        const action = newStatus ? '公開' : '設為私密';
-        
-        if (!confirm(`確定要將 "${deck.name}" ${action}嗎？`)) return;
-        
-        try {
-            const res = await fetch(`/api/admin/deck/${deck.id}`, {
-                method: 'PUT',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ is_public: newStatus })
-            });
-            const data = await res.json();
-            if (data.success) {
-                deck.is_public = newStatus;
-                alert(`已將 "${deck.name}" ${action}`);
-            } else {
-                alert("操作失敗: " + data.error);
-            }
-        } catch (e) {
-            alert("連線錯誤");
-        }
-    };
-
-    // 刪除牌組
-    const deleteAdminDeck = async (deck) => {
-        if (!confirm(`⚠️ 警告：確定要刪除牌組 "${deck.name}"？\n\n此操作無法撤銷！`)) return;
-        if (!confirm(`再次確認：刪除 "${deck.name}"？`)) return;
-        
-        try {
-            const res = await fetch(`/api/admin/deck/${deck.id}`, {
-                method: 'DELETE'
-            });
-            const data = await res.json();
-            if (data.success) {
-                // 從列表移除
-                const idx = adminDecks.value.findIndex(d => d.id === deck.id);
-                if (idx !== -1) {
-                    adminDecks.value.splice(idx, 1);
-                }
-                alert(`已刪除牌組 "${deck.name}"`);
-            } else {
-                alert("刪除失敗: " + data.error);
-            }
-        } catch (e) {
-            alert("連線錯誤");
         }
     };
 
@@ -2278,15 +2173,8 @@ function useAdminUpdate() {
         deckManagerSearch,
         deckManagerShowAll,
         filteredAdminDecks,
-        showEditDeckModal,
-        editDeckData,
-        editDeckSaving,
         openDeckManager,
         loadAdminDecks,
-        openEditDeckModal,
-        saveEditDeck,
-        toggleDeckPublic,
-        deleteAdminDeck,
 
         // 牌組管理（日本/美國/City Leagues）
         showDeckAdmin,

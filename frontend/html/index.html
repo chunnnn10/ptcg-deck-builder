@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="zh-TW">
+<html lang="zh-HK">
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
@@ -22,6 +22,15 @@
 <body class="bg-gray-900 text-gray-100 font-sans overflow-hidden h-[100dvh]">
     <div id="app" class="h-full flex flex-col" v-cloak>
         {% include 'partials/header.html' %}
+        <div v-if="!authGeneration" class="fixed inset-0 z-[160] grid place-items-center bg-gray-950 text-sm" role="status">正在確認帳戶…</div>
+        <div v-if="authError || workspaceError || storageWarning || sessionExpired" class="px-4 py-2 text-sm text-amber-100 bg-amber-950 border-b border-amber-800 max-h-32 overflow-auto" role="alert">
+            <div v-if="authError">[[ authError ]] <button class="underline" @click="checkAuth">重新核對</button></div>
+            <div v-if="storageWarning">[[ storageWarning ]]</div>
+            <div v-if="workspaceError" class="flex items-start gap-3 justify-between">
+                <span>[[ workspaceError ]]</span><button class="underline shrink-0" @click="workspaceError = ''">關閉</button>
+            </div>
+            <div v-if="sessionExpired">已暫停同步，請用同一帳戶 <button class="font-bold underline" @click="openAuthModal('login')">重新登入</button>。</div>
+        </div>
 
         <div class="flex flex-1 min-h-0 overflow-hidden relative">
             <nav class="w-12 bg-gray-950 border-r border-gray-800 flex flex-col items-center py-2 gap-1 shrink-0 z-40">
@@ -68,6 +77,7 @@
         </div>
 
         {% include 'partials/overlay.html' %}
+        {% include 'partials/modals/editor.html' %}
         {% include 'partials/modals/auth.html' %}
         {% include 'partials/modals/simulation.html' %}
         {% include 'partials/modals/admin.html' %}
@@ -81,13 +91,12 @@
                  :class="{ 'active': currentItem && currentItem.id === item.id, 'drag-over': isDragOver }"
                  :style="{ paddingLeft: (depth * 12 + 8) + 'px' }"
                  @click="handleClick"
-                 @contextmenu.prevent="$emit('context-menu', $event, item)"
-                 @dblclick="handleDoubleClick"
+                 @contextmenu.stop.prevent="$emit('context-menu', { event: $event, item })"
                  draggable="true"
-                 @dragstart="$emit('drag-start', $event, item)"
-                 @dragover.prevent="onDragOver"
+                 @dragstart.stop="$emit('drag-start', { event: $event, item })"
+                 @dragover.stop.prevent="onDragOver"
                  @dragleave="onDragLeave"
-                 @drop.prevent="onDrop">
+                 @drop.stop.prevent="onDrop">
                 <span v-if="item.type === 'folder'" class="w-4 mr-1 text-gray-500">
                     <span class="ms text-xs" aria-hidden="true">[[ isExpanded ? 'expand_more' : 'chevron_right' ]]</span>
                 </span>
@@ -95,11 +104,14 @@
                 <span v-if="item.type === 'folder'" class="ms mr-2 text-yellow-500" aria-hidden="true">[[ isExpanded ? 'folder_open' : 'folder' ]]</span>
                 <span v-else class="ms mr-2 text-green-400" aria-hidden="true">description</span>
                 <span class="flex-1 truncate" :title="item.name">[[ item.name ]]</span>
+                <span v-if="item.invalid_parent || item.read_only" class="text-xs text-amber-300 ml-1" :title="item.classification">[[ item.invalid_parent ? '父層異常' : '唯讀' ]]</span>
+                <span class="ml-1 text-[10px] text-gray-400">v[[ item.revision ]]</span>
+                <button class="text-gray-400 hover:text-white px-1" aria-label="項目選單" @click.stop="$emit('context-menu', { event: $event, item })"><span class="ms" aria-hidden="true">more_horiz</span></button>
                 <span v-if="currentItem && currentItem.id === item.id && hasUnsavedChanges" class="text-yellow-400 ml-1" title="未儲存">
                     <span class="ms ms-fill text-[6px]" aria-hidden="true">circle</span>
                 </span>
                 <span v-if="item.type === 'deck' && item.card_count !== undefined" class="text-xs text-gray-500 ml-1">
-                    [[ item.card_count ]]
+                    [[ item.card_count ?? '待核' ]]
                 </span>
             </div>
 
@@ -114,10 +126,10 @@
                     :has-unsaved-changes="hasUnsavedChanges"
                     @toggle-folder="$emit('toggle-folder', $event)"
                     @open-deck="$emit('open-deck', $event)"
-                    @context-menu="$emit('context-menu', $event, arguments[1])"
-                    @drag-start="$emit('drag-start', $event, arguments[1])"
-                    @drag-over="$emit('drag-over', $event, arguments[1])"
-                    @drop="$emit('drop', $event, arguments[1])">
+                    @context-menu="$emit('context-menu', $event)"
+                    @drag-start="$emit('drag-start', $event)"
+                    @drag-over="$emit('drag-over', $event)"
+                    @drop="$emit('drop', $event)">
                 </workspace-tree-node>
             </div>
 
@@ -131,10 +143,13 @@
 
     <script src="/static/js/auth.js"></script>
     <script src="/static/js/admin_function.js"></script>
+    <script src="/static/js/deck_codec.js"></script>
     <script src="/static/js/deck_manager.js"></script>
     <script src="/static/js/card_manager.js"></script>
     <script src="/static/js/simulation.js"></script>
     <script src="/static/js/io_manager.js"></script>
+    <script src="/static/js/editor_session.js"></script>
+    <script src="/static/js/editor_sharing.js"></script>
     <script src="/static/js/workspace.js"></script>
     <script src="/static/js/ai_assistant.js"></script>
     <script src="/static/js/app.js"></script>

@@ -2173,12 +2173,17 @@ def import_deck(deck_id: str, language: str = "tw", mode: str = "normal", *, use
 
             conn.commit()
             deck_payload = _localized_deck(cursor, deck)
+            total_count = sum(parse_qty(r.get("count")) or 0 for r in joined_rows)
             return {
                 "success": True,
+                "deck_id": deck_id,
+                "language": language,
+                "mode": mode,
                 "name": deck_payload.get("archetype_zh") or deck_payload.get("title_zh") or deck_payload.get("archetype") or deck_payload.get("title") or deck_id,
                 "deck": imported,
                 "missing": missing,
                 "imported_count": len(imported),
+                "total_count": total_count,
             }
         finally:
             conn.close()

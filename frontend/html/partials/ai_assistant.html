@@ -128,7 +128,7 @@
                                         <img v-if="card.image_url" :src="card.image_url" class="w-full h-full object-cover" @error="$event.target.style.display='none'">
                                         <span v-else class="ms text-gray-600" aria-hidden="true">image</span>
                                         <span class="absolute top-1 left-1 min-w-5 h-5 px-1 rounded bg-gray-950/90 border border-gray-600 text-white text-[11px] font-bold flex items-center justify-center">
-                                            x[[ card.count || 0 ]]
+                                            x[[ card.count || card.qty || 0 ]]
                                         </span>
                                     </button>
                                     <div class="p-1.5 space-y-1">
@@ -138,7 +138,7 @@
                                         <div class="flex items-center justify-between gap-1">
                                             <span class="text-[10px] text-gray-500 truncate">[[ card.set_code || '-' ]] [[ card.set_number || '' ]]</span>
                                             <button @click.stop="addAIDecklistCard(card, 1)"
-                                                    :disabled="!card.card_id || card.missing"
+                                                    :disabled="!(card.printingId || card.printing_id || card.card_id || card.id) || card.missing"
                                                     class="w-6 h-6 rounded bg-emerald-700 hover:bg-emerald-600 disabled:bg-gray-800 disabled:text-gray-600 text-white flex items-center justify-center"
                                                     title="Add one to active tab">
                                                 <span class="ms text-[10px]" aria-hidden="true">add</span>
@@ -156,20 +156,24 @@
                 <div class="bg-gray-900 border border-amber-700/60 rounded-lg p-3">
                     <div class="flex items-center justify-between gap-2">
                         <div>
-                            <div class="text-sm font-bold text-amber-100">Deck changes</div>
+                            <div class="text-sm font-bold text-amber-100">牌組修改 · [[ message.targetTitle ]]</div>
                             <div v-if="message.deck_diff" class="text-xs text-gray-400 mt-0.5">
-                                [[ message.deck_diff.current_total ]] -> [[ message.deck_diff.projected_total ]]
+                                AI 估算：[[ message.deck_diff.current_total ]] → [[ message.deck_diff.projected_total ]]，以核對結果為準
                             </div>
                         </div>
-                        <button @click="applyAIMessageActions(message)"
-                                :disabled="message.applied"
+                        <button v-if="message.applying" @click="cancelAIApplication(message)"
+                                class="shrink-0 px-3 py-1.5 rounded bg-red-800 text-red-100 text-xs font-bold">取消核對</button>
+                        <button v-else @click="applyAIMessageActions(message)"
+                                :disabled="message.applied || !canApplyAI(message)"
                                 class="shrink-0 px-3 py-1.5 rounded bg-amber-600 hover:bg-amber-500 disabled:bg-gray-700 disabled:text-gray-500 text-white text-xs font-bold">
-                            [[ message.applied ? 'Applied' : 'Apply' ]]
+                            [[ message.applied ? '已套用' : '核對並套用' ]]
                         </button>
                     </div>
+                    <p v-if="message.applyError" class="mt-2 text-xs text-red-200" role="alert">[[ message.applyError ]]</p>
+                    <p v-else-if="!message.applied && !canApplyAI(message)" class="mt-2 text-xs text-amber-200">原分頁或版本已變更，或暫時不能編輯。請返回原分頁或重新要求建議。</p>
                     <div class="mt-2 space-y-1 text-xs">
                         <div v-for="(action, aidx) in message.deck_actions" :key="aidx" class="flex items-center gap-2 text-gray-300">
-                            <span class="ms" :class="(action.type === 'remove_card' || action.type === 'remove') ? 'text-red-400' : 'text-emerald-400'" aria-hidden="true">[[ (action.type === 'remove_card' || action.type === 'remove') ? 'remove' : 'add' ]]</span>
+                            <span v-if="action" class="ms" :class="(action.type === 'remove_card' || action.type === 'remove') ? 'text-red-400' : 'text-emerald-400'" aria-hidden="true">[[ (action.type === 'remove_card' || action.type === 'remove') ? 'remove' : 'add' ]]</span>
                             <span>[[ actionLabel(action) ]]</span>
                         </div>
                     </div>
@@ -182,9 +186,13 @@
             </div>
         </div>
 
+        <p v-if="aiError && aiMessages.at(-1)?.cancelled" role="status" class="text-xs text-amber-200">[[ aiError ]]</p>
         <div v-if="aiLoading" class="space-y-2">
-            <div class="bg-gray-800 border border-gray-700 rounded-lg px-3 py-2 text-sm text-indigo-200 inline-block">
-                <span class="ms mr-2 animate-spin" aria-hidden="true">progress_activity</span>[[ aiLoadingMessage || 'Agent is working...' ]]
+            <div class="flex items-center gap-2">
+                <div class="bg-gray-800 border border-gray-700 rounded-lg px-3 py-2 text-sm text-indigo-200 inline-block">
+                    <span class="ms mr-2 animate-spin" aria-hidden="true">progress_activity</span>[[ aiLoadingMessage || 'Agent is working...' ]]
+                </div>
+                <button @click="cancelAIRequest" class="shrink-0 px-2 py-1 rounded bg-red-800 hover:bg-red-700 text-xs text-red-100">停止等候</button>
             </div>
             <div v-if="aiToolSteps.length"
                  class="ml-2 border-l border-gray-700 pl-3 space-y-1 text-xs text-gray-400"
@@ -285,7 +293,7 @@
         <div class="modal-panel w-full max-w-lg bg-gray-900 border border-gray-700 rounded-xl shadow-2xl overflow-hidden">
             <div class="px-4 py-3 border-b border-gray-700 bg-gray-800 flex items-start justify-between gap-3">
                 <div class="min-w-0">
-                    <div class="font-bold text-white">部分卡片無法導入</div>
+                    <div class="font-bold text-white">部分印刷未能核實</div>
                     <div class="text-xs text-gray-400 truncate">[[ pendingAIDeckImport.title ]]</div>
                 </div>
                 <button @click="cancelAIDeckImport" class="w-8 h-8 rounded hover:bg-gray-700 text-gray-400 hover:text-white" title="Close">
@@ -305,7 +313,7 @@
                 </div>
 
                 <div v-if="pendingAIDeckImport.missing && pendingAIDeckImport.missing.length" class="space-y-2">
-                    <div class="text-xs font-bold text-gray-300">無法對應到本地卡池</div>
+                    <div class="text-xs font-bold text-gray-300">以下卡片會保留原名及張數，待核對後才加入牌組。</div>
                     <div class="max-h-64 overflow-y-auto custom-scroll space-y-2">
                         <div v-for="(card, idx) in pendingAIDeckImport.missing"
                              :key="idx"
@@ -317,7 +325,7 @@
                             <div class="min-w-0 flex-1">
                                 <div class="flex items-start justify-between gap-2">
                                     <div class="font-bold text-white text-sm truncate">[[ card.name || card.card_name || 'Unknown card' ]]</div>
-                                    <span class="text-xs font-mono text-amber-200 bg-amber-950/60 border border-amber-800 rounded px-2">x[[ card.count || 0 ]]</span>
+                                    <span class="text-xs font-mono text-amber-200 bg-amber-950/60 border border-amber-800 rounded px-2">x[[ card.count || card.qty || 0 ]]</span>
                                 </div>
                                 <div class="mt-1 text-xs text-gray-500 truncate">
                                     [[ card.set_code || '-' ]] [[ card.set_number || '' ]]
@@ -342,7 +350,7 @@
                 <button @click="confirmAIDeckPartialImport"
                         :disabled="!pendingAIDeckImport.expanded || !pendingAIDeckImport.expanded.length"
                         class="px-3 py-2 rounded bg-emerald-700 hover:bg-emerald-600 disabled:bg-gray-700 disabled:text-gray-500 text-white text-sm font-bold">
-                    照樣導入其他卡牌
+                    新分頁開啟並保留未解行
                 </button>
             </div>
         </div>

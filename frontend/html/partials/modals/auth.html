@@ -1,15 +1,16 @@
 <!-- === 登入/註冊彈窗 === -->
 
-    <div v-if="showAuthModal" class="fixed inset-0 z-[90] flex items-center justify-center bg-black bg-opacity-95 backdrop-blur p-4">
+    <div v-if="showAuthModal" class="fixed inset-0 z-[130] flex items-center justify-center bg-black bg-opacity-95 backdrop-blur p-4">
         <div class="modal-panel bg-gray-800 rounded-xl w-full max-w-md border border-gray-700 shadow-2xl overflow-hidden flex flex-col p-6">
             <div class="flex justify-between items-center mb-6">
                 <h2 class="text-2xl font-bold text-white">
                     <span v-if="authMode === 'login'">登入帳號</span>
                     <span v-else>註冊新帳號</span>
                 </h2>
-                <button @click="showAuthModal = false" class="text-gray-400 hover:text-white"><span class="ms ms-lg" aria-hidden="true">close</span></button>
+                <button :disabled="isLoading" @click="showAuthModal = false" class="text-gray-400 hover:text-white"><span class="ms ms-lg" aria-hidden="true">close</span></button>
             </div>
 
+            <p v-if="!isAuthenticated" class="text-sm mb-3 text-blue-200">登入後，訪客草稿仍存於本機。你可在工作區自行選擇另存至帳戶，不會自動上載。</p>
             <div v-if="authNotice" class="mb-4 px-4 py-3 bg-yellow-900/40 border border-yellow-700 rounded-lg text-yellow-300 text-sm">
                 [[ authNotice ]]
             </div>
@@ -65,7 +66,7 @@
 
 <!-- === 忘記密碼彈窗 === -->
 
-    <div v-if="showForgotModal" class="fixed inset-0 z-[95] flex items-center justify-center bg-black bg-opacity-95 backdrop-blur p-4">
+    <div v-if="showForgotModal" class="fixed inset-0 z-[135] flex items-center justify-center bg-black bg-opacity-95 backdrop-blur p-4">
         <div class="modal-panel bg-gray-800 rounded-xl w-full max-w-md border border-gray-700 shadow-2xl overflow-hidden flex flex-col p-6">
             <div class="flex justify-between items-center mb-6">
                 <h2 class="text-2xl font-bold text-white">

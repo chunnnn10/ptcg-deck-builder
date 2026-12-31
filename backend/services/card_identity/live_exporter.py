@@ -35,19 +35,21 @@ def _remote_code(value: str | Card | None) -> LiveCode | None:
     return None
 
 
-def _local_code(hub: CardIdentityHub, item: Card) -> LiveCode | None:
+def _local_code(hub: CardIdentityHub, item: Card, *, allow_name_fallback: bool = True) -> LiveCode | None:
     raw = text(item.get('card_id'))
     logical = item.get('logical_card_key')
-    if not (logical or item.get('set_code')) and item.get('japanese_name'):
+    if allow_name_fallback and not (logical or item.get('set_code')) and item.get('japanese_name'):
         logical = hub.resolve_to_logical(card_id=raw, jp_name=item['japanese_name'])
     return hub.resolve_to_ptcgl(tw_card_id=raw, logical_card_key=logical,
                                  jp_set_code=item.get('set_code'), jp_set_number=item.get('set_number'),
-                                 tw_name=text(item.get('name')), card_type=item.get('card_type'))
+                                 tw_name=text(item.get('name')), card_type=item.get('card_type'),
+                                 allow_name_fallback=allow_name_fallback)
 
 
 def export_tw_deck_to_ptcgl(deck_items: Iterable[Card], hub: CardIdentityHub | None = None, *,
                              conn: Connection | None = None, allow_remote_fallback: bool = False,
-                             remote_fallback_fn: RemoteFallback | None = None) -> LiveExport:
+                             remote_fallback_fn: RemoteFallback | None = None,
+                             allow_name_fallback: bool = True) -> LiveExport:
     """Export using an existing hub or conn. Never call the callback unless explicitly enabled.
 
     The callback receives a copy of one unresolved item and returns a LiveCode, a
@@ -73,12 +75,12 @@ def export_tw_deck_to_ptcgl(deck_items: Iterable[Card], hub: CardIdentityHub | N
             raise ValueError('Deck counts must be positive')
         total += count
         if hub is not None:
-            live = _local_code(hub, item)
+            live = _local_code(hub, item, allow_name_fallback=allow_name_fallback)
         else:
             # Never replay a whole deck remotely because a single lookup failed.
             basic = classify_basic_energy(name, item.get('card_type'))
             live = (basic_live_code('energy::basic::' + basic.element) if basic and basic.ptcgl_code
-                    else try_hub(conn, _local_code, item))
+                    else try_hub(conn, lambda h: _local_code(h, item, allow_name_fallback=allow_name_fallback)))
         bucket = local
         if not live and allow_remote_fallback and remote_fallback_fn is not None:
             bucket = remote
