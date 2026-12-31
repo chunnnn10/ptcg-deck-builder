@@ -483,9 +483,9 @@ def card_image_url_for(card_data, folder_prefix):
         if image_file.startswith("http://") or image_file.startswith("https://"):
             return image_file
         if folder_prefix == 'images':
-            local_path = os.path.join(config.IMAGE_FOLDER, image_file)
-            if os.path.exists(local_path):
-                return f"/images/{image_file}"
+            local_name = config.local_image_name(image_file)
+            if local_name:
+                return f"/images/{local_name}"
             return f"https://asia.pokemon-card.com/tw/card-img/{image_file}"
         return f"/{folder_prefix}/{image_file}"
 
@@ -494,6 +494,9 @@ def card_image_url_for(card_data, folder_prefix):
     if folder_prefix == 'images':
         filename = official_tw_image_filename(card_data.get('card_id') or card_data.get('id'))
         if filename:
+            local_name = config.local_image_name(filename)
+            if local_name:
+                return f"/images/{local_name}"
             return f"https://asia.pokemon-card.com/tw/card-img/{filename}"
     return ""
 

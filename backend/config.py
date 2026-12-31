@@ -50,6 +50,24 @@ FONTS_DIR = os.path.join(FRONTEND_DIR, 'fonts')
 PUBLIC_DIR = FRONTEND_DIR
 IMAGE_FOLDER = os.path.normpath(os.path.join(BASE_DIR, '..', 'data', 'images'))
 JP_IMAGE_FOLDER = os.path.normpath(os.path.join(BASE_DIR, '..', 'data', 'images_jp'))
+
+
+def local_image_name(filename):
+    """Return the on-disk file name under data/images for filename, or ''.
+
+    Card art may be mirrored locally as PNG (official download) or WebP
+    (downscaled mirror); accept either extension for the same stem.
+    """
+    filename = str(filename or '').strip()
+    if not filename:
+        return ''
+    stem, ext = os.path.splitext(filename)
+    candidates = [filename] if ext else []
+    candidates += [stem + e for e in ('.png', '.webp', '.jpg', '.jpeg')]
+    for name in dict.fromkeys(candidates):
+        if os.path.isfile(os.path.join(IMAGE_FOLDER, name)):
+            return name
+    return ''
 DECK_JSON_EXPORT_DIR = os.path.join(ROOT_DIR, 'data', 'deck_json_exports')
 
 if not os.path.exists(DECK_JSON_EXPORT_DIR):

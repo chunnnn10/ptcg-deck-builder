@@ -121,13 +121,17 @@ def _image_url(row: dict[str, Any], language: str) -> str:
     if language == "jp":
         return f"/images_jp/{image_file}" if image_file else ""
     if image_file:
-        local_path = os.path.join(config.IMAGE_FOLDER, image_file)
-        if os.path.exists(local_path):
-            return f"/images/{image_file}"
+        local_name = config.local_image_name(image_file)
+        if local_name:
+            return f"/images/{local_name}"
         return f"https://asia.pokemon-card.com/tw/card-img/{image_file}"
     raw = str(row.get("card_id") or "").strip()
     if raw.isdigit():
-        return f"https://asia.pokemon-card.com/tw/card-img/tw{int(raw):08d}.png"
+        filename = f"tw{int(raw):08d}.png"
+        local_name = config.local_image_name(filename)
+        if local_name:
+            return f"/images/{local_name}"
+        return f"https://asia.pokemon-card.com/tw/card-img/{filename}"
     return ""
 
 
