@@ -42,6 +42,13 @@ journalctl -u ptcg-autodeploy -n 50 --no-pager
 The production stack publishes only `127.0.0.1:5577` (`docker-compose.prod.local.yml`);
 point the reverse proxy at that port.
 
+## Verify a deploy
+
+```bash
+journalctl -u ptcg-autodeploy -n 30 --no-pager
+cat "$(sed -n 's/^STATE_DIR=//p' /etc/ptcg-autodeploy.env)/deployed_sha"
+```
+
 ## Notes
 
 - `.env.production` must define `POSTGRES_USER`, `POSTGRES_PASSWORD`,
