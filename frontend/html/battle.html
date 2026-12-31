@@ -1,331 +1,122 @@
-<!DOCTYPE html>
-<html lang="zh-Hant-TW">
+<!doctype html>
+<html lang="zh-Hant-HK">
 <head>
-    <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>對戰沙盒 · Battle Arena · Chun Deck Builder</title>
-    <link rel="icon" href="/favicon.ico">
-    <script src="/js/vendor/tailwind-3.4.17.js" integrity="sha384-igm5BeiBt36UU4gqwWS7imYmelpTsZlQ45FZf+XBn9MuJbn4nQr7yx1yFydocC/K"></script>
-    <script src="/js/tailwind-config.js"></script>
-    <link rel="stylesheet" href="/css/style.css">
-    <link rel="stylesheet" href="/css/battle.css">
-    <link rel="stylesheet" href="/css/playmat_art.css">
-    <link rel="stylesheet" href="/css/playmat.css">
-    <link rel="stylesheet" href="/css/playmat_depth.css">
-    <script defer src="/js/battle_client.js"></script>
-    <script defer src="/js/playmat_depth.js"></script>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+    <title>對戰沙盒 · Battle Arena</title>
+    <link rel="icon" href="/assets/pctgweb/heads.webp">
+    <!-- Non-module clients keep the deck builder's local navigation theme only. -->
+    <script nomodule src="/js/vendor/tailwind-3.4.17.js"></script>
+    <script nomodule src="/js/tailwind-config.js"></script>
+    <noscript>
+        <link rel="stylesheet" href="/css/style.css">
+        <link rel="stylesheet" href="/css/battle.css">
+    </noscript>
+    <link rel="stylesheet" href="/css/pctgweb/stage.css">
+    <link rel="stylesheet" href="/css/pctgweb/choices.css">
+    <link rel="stylesheet" href="/css/pctgweb/theme.css">
+    <script type="module" src="/js/battle_client.js"></script>
 </head>
-<body class="battle-body text-gray-100 font-sans">
-    <header class="topbar">
-        <a href="/" class="brand">
-            <span class="ms" aria-hidden="true">layers</span>
-            <span>Chun Deck Builder</span>
-        </a>
-        <span class="crumb">對戰沙盒 <em class="v2-badge">Arena</em></span>
-        <div class="topbar-right">
-            <span id="auth-pill" class="auth-pill" hidden></span>
-            <a href="/" class="btn quiet">
-                <span class="ms" aria-hidden="true">arrow_back</span>返回組牌器
-            </a>
-        </div>
-    </header>
-
-    <noscript>請啟用 JavaScript 以使用對戰沙盒。</noscript>
-
-    <main class="arena-main">
-        <div id="notice" role="alert" hidden></div>
-
-        <!-- ══════════ Lobby / Match Setup ══════════ -->
-        <section id="lobby" aria-labelledby="lobby-title">
-            <div class="row heading">
-                <div class="heading-copy">
-                    <h1 id="lobby-title"><span class="ms" aria-hidden="true">swords</span>對戰沙盒 · Battle Arena</h1>
-                    <p class="subtitle">選擇示範牌組或帶入自己的牌組。沒有原卡圖時，牌桌會以屬性插畫和繁中卡名顯示。</p>
-                </div>
-                <button type="button" class="btn quiet" id="load-replay">
-                    <span class="ms" aria-hidden="true">fact_check</span>匯入重播驗證
-                </button>
+<body>
+    <noscript><nav class="topbar">請啟用 JavaScript 才可對戰。<a class="btn" href="/">返回組牌器</a></nav></noscript>
+    <template id="card-back-motif"><img class="paper" src="/assets/pctgweb/cardback.webp" alt="未公開的卡背"></template>
+    <main id="lobby" aria-labelledby="lobby-title">
+        <header class="mast">
+            <div><small>PTCG　/　BATTLE ARENA</small><h1 id="lobby-title">對戰沙盒</h1></div>
+            <nav class="row"><span id="auth-pill" hidden></span><a class="btn" href="/">組牌器</a>
+                <button id="load-replay" class="btn">驗證回放</button>
                 <input type="file" id="replay-file" accept=".json,application/json" hidden>
-            </div>
-
-            <div id="bridge-banner" class="bridge-banner" role="status" hidden></div>
-
-            <fieldset class="modes">
-                <legend class="sr-only">對戰模式</legend>
-                <label class="mode-card">
-                    <input type="radio" name="mode" value="pve" checked>
-                    <span class="mode-icon"><span class="ms" aria-hidden="true">smart_toy</span></span>
-                    <span class="mode-text">
-                        <strong>單人 PvE（對戰 AI）</strong>
-                        <small>實戰對決規則 AI，支援分步調速演出</small>
-                    </span>
-                </label>
-                <label class="mode-card">
-                    <input type="radio" name="mode" value="hotseat">
-                    <span class="mode-icon"><span class="ms" aria-hidden="true">group</span></span>
-                    <span class="mode-text">
-                        <strong>本地雙人自測（Hotseat）</strong>
-                        <small>自由切換 P1 / P2 視角，雙邊操作測試</small>
-                    </span>
-                </label>
-                <label class="mode-card">
-                    <input type="radio" name="mode" value="bot_vs_bot">
-                    <span class="mode-icon"><span class="ms" aria-hidden="true">visibility</span></span>
-                    <span class="mode-text">
-                        <strong>AI 觀戰演示</strong>
-                        <small>單步或自動播放觀看雙方 AI 展開對戰</small>
-                    </span>
-                </label>
-                <label class="mode-card">
-                    <input type="radio" name="mode" value="solo_practice">
-                    <span class="mode-icon"><span class="ms" aria-hidden="true">target</span></span>
-                    <span class="mode-text">
-                        <strong>起手與展開練習</strong>
-                        <small>單人測試起手與 combo，對手僅待命</small>
-                    </span>
-                </label>
-            </fieldset>
-
-            <div class="matchup">
-                <article class="seat-card" id="side1" data-seat="1">
-                    <div class="seat-head">
-                        <span class="seat-badge p1">P1</span>
-                        <span id="role1" class="seat-role">玩家 1</span>
-                        <span id="seat-summary-1" class="seat-summary"></span>
-                    </div>
-                    <div class="source-tabs" role="tablist" aria-label="P1 牌組來源" id="source-tabs-1">
-                        <button type="button" class="source-tab" role="tab" data-seat="1" data-source="builder">
-                            <span class="ms" aria-hidden="true">local_fire_department</span>組牌器帶入
-                        </button>
-                        <button type="button" class="source-tab" role="tab" data-seat="1" data-source="workspace">
-                            <span class="ms" aria-hidden="true">cloud_done</span>雲端牌組
-                        </button>
-                        <button type="button" class="source-tab" role="tab" data-seat="1" data-source="demo">
-                            <span class="ms" aria-hidden="true">bolt</span>示範牌組
-                        </button>
-                        <button type="button" class="source-tab" role="tab" data-seat="1" data-source="custom">
-                            <span class="ms" aria-hidden="true">content_paste</span>JSON / 文字
-                        </button>
-                    </div>
-                    <div class="seat-body" id="seat-body-1"></div>
-                </article>
-
-                <span class="versus" aria-hidden="true">VS</span>
-
-                <article class="seat-card" id="side2" data-seat="2">
-                    <div class="seat-head">
-                        <span class="seat-badge p2">P2</span>
-                        <span id="role2" class="seat-role">電腦 2</span>
-                        <span id="seat-summary-2" class="seat-summary"></span>
-                    </div>
-                    <div class="source-tabs" role="tablist" aria-label="P2 牌組來源" id="source-tabs-2">
-                        <button type="button" class="source-tab" role="tab" data-seat="2" data-source="builder">
-                            <span class="ms" aria-hidden="true">local_fire_department</span>組牌器帶入
-                        </button>
-                        <button type="button" class="source-tab" role="tab" data-seat="2" data-source="workspace">
-                            <span class="ms" aria-hidden="true">cloud_done</span>雲端牌組
-                        </button>
-                        <button type="button" class="source-tab" role="tab" data-seat="2" data-source="demo">
-                            <span class="ms" aria-hidden="true">bolt</span>示範牌組
-                        </button>
-                        <button type="button" class="source-tab" role="tab" data-seat="2" data-source="custom">
-                            <span class="ms" aria-hidden="true">content_paste</span>JSON / 文字
-                        </button>
-                    </div>
-                    <div class="seat-body" id="seat-body-2"></div>
-                </article>
-            </div>
-
-            <div class="row settings lobby-footer panel">
-                <label class="setting-field">
-                    <span>先攻</span>
-                    <select id="first-player">
-                        <option value="P1">P1 先攻</option>
-                        <option value="P2">P2 先攻</option>
-                    </select>
-                </label>
-                <label class="setting-field">
-                    <span>AI 演出速度</span>
-                    <select id="lobby-speed">
-                        <option value="normal" selected>正常節奏</option>
-                        <option value="fast">快速節奏</option>
-                        <option value="instant">立即完成</option>
-                    </select>
-                </label>
-                <label class="setting-field">
-                    <span>隨機種子</span>
-                    <input id="seed" type="number" step="1" placeholder="留空自動隨機">
-                </label>
-                <div class="lobby-cta">
-                    <button type="button" class="btn quiet" id="resume" hidden>
-                        <span class="ms" aria-hidden="true">table_restaurant</span>返回牌桌
-                    </button>
-                    <button type="button" class="btn primary cta-start" id="start" disabled>
-                        <span class="ms ms-fill" aria-hidden="true">play_arrow</span>開始對戰
-                    </button>
-                </div>
-            </div>
-
-            <p class="catalog"><span class="ms" aria-hidden="true">database</span><span id="catalog">正在載入離線卡池…</span></p>
-            <p id="file-result" class="verification" role="status"></p>
-        </section>
-
-        <!-- ══════════ Battle Tabletop ══════════ -->
-        <section id="table" aria-label="對戰牌桌" hidden>
-            <div class="row toolbar">
-                <button type="button" id="settings" class="btn quiet">
-                    <span class="ms" aria-hidden="true">arrow_back</span>大廳
-                </button>
-                <div class="toolbar-title">
-                    <span class="ms crest" aria-hidden="true">swords</span><h1 id="table-mode"></h1>
-                    <span id="toolbar-turn" class="turn-pill"></span>
-                </div>
-
-                <div id="viewers" class="row segmented" aria-label="切換視角" hidden>
-                    <button type="button" class="btn" data-viewer="P1">P1 視角</button>
-                    <button type="button" class="btn" data-viewer="P2">P2 視角</button>
-                    <button type="button" class="btn" data-viewer="spectator">觀戰</button>
-                </div>
-
-                <div id="playback" class="row" hidden>
-                    <button type="button" id="step" class="btn"><span class="ms" aria-hidden="true">skip_next</span>單步</button>
-                    <button type="button" id="play" class="btn primary"><span class="ms" aria-hidden="true">play_arrow</span>自動播放</button>
-                </div>
-
-                <div id="speed-control" class="row segmented" aria-label="AI 演出速度" hidden>
-                    <span class="speed-label"><span class="ms" aria-hidden="true">speed</span>AI</span>
-                    <button type="button" class="btn speed-btn" data-speed="normal">正常</button>
-                    <button type="button" class="btn speed-btn" data-speed="fast">快速</button>
-                    <button type="button" class="btn speed-btn" data-speed="instant">立即</button>
-                </div>
-
-                <button type="button" id="redeal-btn" class="btn" hidden title="以新隨機種子重新測試起手">
-                    <span class="ms" aria-hidden="true">casino</span>重抽起手
-                </button>
-
-                <button type="button" id="mobile-inspector-btn" class="btn quiet" aria-label="對戰紀錄" aria-haspopup="dialog">
-                    <span class="ms" aria-hidden="true">history</span><span class="log-title">對戰紀錄</span>
-                </button>
-
-                <button type="button" class="btn quiet" id="refresh" title="重新整理牌桌" aria-label="重新整理牌桌">
-                    <span class="ms" aria-hidden="true">refresh</span>
-                </button>
-                <button type="button" class="btn quiet" id="fullscreen" title="全螢幕" aria-label="全螢幕" hidden>
-                    <span class="ms" aria-hidden="true">fullscreen</span>
-                </button>
-            </div>
-
-            <div id="result" class="result-banner" role="status" hidden></div>
-
-            <div class="arena-grid">
-                <div class="playmat-column">
-                    <div class="playmat-stage">
-                        {% include 'partials/playmat_floor.html' %}
-                        <div id="turn-banner" class="turn-banner" aria-live="polite" hidden></div>
-                        <div id="ai-bubble" class="ai-bubble" role="status" hidden></div>
-
-                        <div class="playmat">
-                            <section id="opponent" class="field opponent-field" aria-label="對手場區"></section>
-
-                            <section class="center-lane" aria-label="中場與回合資訊">
-                                <div id="stadium" class="stadium-zone"></div>
-                                <div class="center-hud" role="status">
-                                    <strong id="turn"></strong>
-                                    <span id="phase"></span>
-                                    <span id="status"></span>
-                                </div>
-                            </section>
-
-                            <section id="player" class="field player-field" aria-label="我方場區"></section>
-                        </div>
-                    </div>
-
-                    <div class="commands">
-                        <div id="target-banner" class="target-banner" role="status" hidden></div>
-                        <section id="action-dock" class="action-dock" aria-label="快捷行動列"></section>
-                    </div>
-                    <div id="peek" aria-hidden="true" hidden></div>
-                    <section id="hand" class="hand-tray-wrap" aria-label="手牌"></section>
-                </div>
-
-                <dialog id="side-dock" class="side-dock panel" aria-label="卡牌詳情與對戰紀錄">
-                    <div class="side-tabs">
-                        <button type="button" id="tab-inspector" class="side-tab active" aria-selected="true">
-                            <span class="ms" aria-hidden="true">search</span>卡牌詳情
-                        </button>
-                        <button type="button" id="tab-log" class="side-tab" aria-selected="false">
-                            <span class="ms" aria-hidden="true">history</span>對戰紀錄
-                            <span id="log-count" class="count-pill">0</span>
-                        </button>
-                        <button type="button" id="close-drawer" class="btn quiet" aria-label="關閉面板">
-                            <span class="ms" aria-hidden="true">close</span>
-                        </button>
-                    </div>
-
-                    <div id="inspector-pane" class="side-pane">
-                        <div id="inspector-content" class="inspector-content"></div>
-                    </div>
-
-                    <div id="log-pane" class="side-pane" hidden>
-                        <ol id="log" class="rich-log" aria-label="對戰記錄"></ol>
-                    </div>
-
-                    <section class="replay-bar" aria-label="重播工具">
-                        <div class="row replay-buttons">
-                            <button type="button" class="btn" id="export"><span class="ms" aria-hidden="true">download</span>匯出 Replay</button>
-                            <button type="button" class="btn" id="verify"><span class="ms" aria-hidden="true">fact_check</span>驗證重播</button>
-                        </div>
-                        <p id="replay-hint" class="hint"></p>
-                        <p id="verification" class="verification" role="status"></p>
-                    </section>
-                </dialog>
-            </div>
-        </section>
-    </main>
-
-
-    <dialog id="modal" aria-labelledby="modal-title">
-        <div class="row modal-head">
-            <h2 id="modal-title"></h2>
-            <button type="button" id="close" class="btn quiet" aria-label="關閉並查看牌桌">
-                <span class="ms" aria-hidden="true">close</span>
-            </button>
+            </nav>
+        </header>
+        <div id="file-result" role="status"></div>
+        <div id="bridge-banner" class="row" hidden></div>
+        <div class="modes" role="group" aria-label="對戰模式">
+            <label><input type="radio" name="mode" value="pve" checked>人機對戰 <small>PvE</small></label>
+            <label><input type="radio" name="mode" value="hotseat">本機雙人 <small>VS</small></label>
+            <label><input type="radio" name="mode" value="bot_vs_bot">電腦觀戰 <small>AI</small></label>
+            <label><input type="radio" name="mode" value="solo_practice">起手練習 <small>SOLO</small></label>
         </div>
-        <div id="modal-body"></div>
-        <div id="modal-preview" class="modal-preview" hidden></div>
-        <p id="modal-error" role="alert" hidden></p>
-        <div id="modal-actions" class="row"></div>
+        <section class="matchup" aria-label="選擇牌組">
+            <article id="side1" class="seat-card self">
+                <header><img src="/assets/pctgweb/ava0.webp" alt=""><b>P1</b><strong id="role1">玩家 1</strong><small id="seat-summary-1"></small></header>
+                <nav class="source-tabs" aria-label="玩家一牌組來源" id="source-tabs-1"></nav>
+                <div id="seat-body-1"></div>
+            </article>
+            <span class="versus" aria-hidden="true">VS</span>
+            <article id="side2" class="seat-card enemy">
+                <header><img src="/assets/pctgweb/ava1.webp" alt=""><b>P2</b><strong id="role2">電腦 2</strong><small id="seat-summary-2"></small></header>
+                <nav class="source-tabs" aria-label="玩家二牌組來源" id="source-tabs-2"></nav>
+                <div id="seat-body-2"></div>
+            </article>
+        </section>
+        <footer class="lobby-footer">
+            <label>先攻<select id="first-player"><option value="P1">P1 先攻</option><option value="P2">P2 先攻</option></select></label>
+            <label>AI 演出速度<select id="lobby-speed"><option value="normal">正常節奏</option><option value="fast">快速節奏</option><option value="instant">立即完成</option></select></label>
+            <label>隨機種子<input id="seed" type="number" step="1" placeholder="留空自動隨機"></label>
+            <button class="btn" id="resume" hidden>返回牌桌</button>
+            <button class="btn primary" id="start" disabled>開始對戰　➜</button>
+        </footer>
+        <p id="catalog">正在載入離線卡池…</p>
+    </main>
+    <main id="stage" aria-label="對戰牌桌" hidden>
+        <div id="camera">
+            <div class="floor"><img id="floor" src="/assets/pctgweb/arena-bg.webp" alt=""></div>
+            <div id="plane"></div><div id="dim"></div><div id="tags"></div>
+            <div id="playDrop" hidden><span>放開以打出卡牌</span></div>
+        </div>
+        <div id="hands"><div id="opponent-hand"></div><div id="hand" aria-label="手牌"><div class="hand-tray"></div></div></div>
+        <div id="hud">
+            <div id="profiles"></div>
+            <div class="toolbar">
+                <button id="mobile-inspector-btn" class="tech" data-icon="log" aria-label="對戰紀錄"></button>
+                <button id="refresh" class="tech" data-icon="reset" aria-label="重新整理牌桌"></button>
+                <button id="sound" class="tech" data-icon="sound" aria-label="音效"></button>
+                <button id="fullscreen" class="tech" data-icon="full" aria-label="全螢幕"></button>
+                <button id="settings-btn" class="tech" data-icon="gear" aria-label="對戰設定"></button>
+            </div>
+            <div class="turnPanel">
+                <div id="turn-banner" class="turnStatus" role="status"></div>
+                <div id="resources" class="turnResources"></div>
+                <div id="action-dock"></div>
+            </div>
+            <div id="mode-bar">
+                <div id="viewers" hidden><button data-viewer="P1">P1</button><button data-viewer="P2">P2</button><button data-viewer="spectator">觀戰</button></div>
+                <div id="exhibition" hidden><button id="step">單步</button><button id="play">播放</button></div>
+                <button id="redeal-btn" hidden>重抽起手</button>
+            </div>
+            <div id="ai-bubble" role="status" hidden></div>
+        </div>
+        <div id="flying" aria-hidden="true"></div><canvas id="fx" aria-hidden="true"></canvas>
+        <div id="announcer"></div><div id="hint" role="status"></div><div id="toast" role="status"></div>
+    </main>
+    <div id="coin-layer" hidden></div>
+    <dialog id="side-dock" role="dialog" aria-modal="true" aria-label="卡牌檢視與對戰紀錄">
+        <nav class="dock-nav"><button class="tech" id="tab-log" data-icon="log" aria-label="對戰紀錄"></button><button class="tech" id="close-drawer" data-icon="close" aria-label="關閉"></button></nav>
+        <section id="inspector-content"></section>
+        <section id="journal" hidden><h2>對戰紀錄</h2><ol id="log"></ol></section>
     </dialog>
-
-    {% include 'partials/playmat_art.html' %}
-    <svg xmlns="http://www.w3.org/2000/svg" width="0" height="0" aria-hidden="true" class="absolute">
-<symbol id="card-back-motif" viewBox="0 0 126 176">
-    <defs>
-        <radialGradient id="sleeve-light" r="72%">
-            <stop stop-color="#fff" stop-opacity=".66"/><stop offset=".36" stop-color="#fff" stop-opacity="0"/>
-            <stop offset=".83" stop-color="#060e32" stop-opacity=".92"/><stop offset="1" stop-color="#030923"/>
-        </radialGradient>
-        <linearGradient id="sleeve-metal" x2="1" y2="1">
-            <stop stop-color="#fff"/><stop offset=".26" stop-color="#86adcf"/>
-            <stop offset=".42" stop-color="#fff"/><stop offset=".78" stop-color="#869ec7"/><stop offset="1" stop-color="#e8f7ff"/>
-        </linearGradient>
-        <path id="sleeve-ray" d="M65 57L72 3L80 3ZM72 62L101 4L112 4ZM84 66L123 28V44ZM92 77L122 61V71Z"/>
-    </defs>
-    <rect x="2" y="2" width="122" height="172" rx="8" fill="currentColor"/>
-    <rect x="2" y="2" width="122" height="172" rx="8" fill="url(#sleeve-light)" stroke="url(#sleeve-metal)" stroke-width="3"/>
-    <g fill="#d1e9ff" opacity=".17">
-        <use href="#sleeve-ray"/><use href="#sleeve-ray" transform="translate(126 0) scale(-1 1)"/>
-        <use href="#sleeve-ray" transform="translate(0 176) scale(1 -1)"/><use href="#sleeve-ray" transform="rotate(180 63 88)"/>
-    </g>
-    <g fill="none" stroke="url(#sleeve-metal)">
-        <rect x="8" y="8" width="110" height="160" rx="4" opacity=".8"/>
-        <path d="M63 15L111 88L63 161L15 88Z" stroke-width="2"/><circle cx="63" cy="88" r="44" opacity=".7"/>
-        <circle cx="63" cy="88" r="34" stroke-width="3" fill="#0b1935"/>
-    </g>
-    <path d="M63 37L73 77L103 88L73 99L63 139L53 99L23 88L53 77Z" fill="url(#sleeve-metal)"/>
-    <path d="M63 66L80 88L63 110L46 88Z" fill="currentColor" stroke="#182544" stroke-width="2"/>
-    <path d="M63 72L75 88L63 87L51 88Z" fill="#fff"/>
-</symbol>
-    </svg>
+    <dialog id="modal" role="dialog" aria-modal="true" aria-labelledby="modal-title">
+        <div class="finder">
+            <header class="findTop"><div class="findTitle" id="modal-title"></div><span class="sourceName" id="zone"></span><button class="leave" id="close" aria-label="關閉" data-icon="close"></button></header>
+            <div class="findBody"><div class="carousel">
+                <button class="nudge left" data-icon="arrow" aria-label="上一頁"></button>
+                <div class="strip" id="choices"></div>
+                <button class="nudge right" data-icon="arrow" aria-label="下一頁"></button>
+            </div></div>
+            <div class="findPrompt" id="prompt-controls"></div><div class="pickedSlots" id="picked"></div>
+        </div>
+        <p id="modal-error" role="alert" hidden></p>
+    </dialog>
+    <dialog id="settings" role="dialog" aria-modal="true" aria-labelledby="settings-title">
+        <header><h2 id="settings-title">對戰設定</h2><button class="tech" id="close-settings" data-icon="close" aria-label="關閉設定"></button></header>
+        <div id="mode-title"></div>
+        <label>合成音效<input id="sound-check" type="checkbox"></label>
+        <label>減少動態效果<input id="motion-check" type="checkbox"></label>
+        <div id="speed-control" aria-label="AI 演出速度">AI 節奏<button data-speed="normal">正常</button><button data-speed="fast">快速</button><button data-speed="instant">立即</button></div>
+        <div class="row"><button class="btn" id="export">匯出回放</button><button class="btn" id="verify">驗證回放</button></div>
+        <small id="replay-hint"></small><p id="verification" role="status"></p>
+        <div class="row"><button class="btn" id="back-lobby">返回大廳</button><button class="btn" id="concede">投降</button></div>
+    </dialog>
+    <div id="notice" role="alert" hidden></div>
 </body>
 </html>

@@ -130,6 +130,61 @@ class BattleMatchService:
         self._lock = threading.Lock()
         self._engine: core.BattleEngine | None = None
         self._demos: dict[str, list[core.DeckEntry]] = {}
+        self.art_files: dict[str, Path] = {}
+
+    def _mount_scans(self, catalog: core.CardCatalog) -> None:
+        """Optional read-only library: trusted operator JSON {printing_id: absolute_path}.
+
+        Only opt-in demo decks choose a mounted reprint with an identical logical
+        key. Never substitute by name, or change a builder deck or replay's IDs.
+        """
+        raw = os.environ.get('PTCG_BATTLE_ART_FILES')
+        if not raw:
+            return
+        try:
+            library = json.loads(raw)
+        except ValueError:
+            library = None
+        if not isinstance(library, dict):
+            logging.getLogger(__name__).warning('Ignoring invalid PTCG_BATTLE_ART_FILES')
+            return
+
+        def local_scan(url: str) -> bool:
+            return url.startswith('/images/') and (ROOT / 'data/images' / Path(url).name).is_file()
+
+        preferred = {}
+        for pid, filename in library.items():
+            if not isinstance(filename, str) or pid not in catalog.printings:
+                continue
+            # Supplementary cards keep their catalog IDs, never invented set numbers.
+            if re.fullmatch(r'tw:\d+', pid):
+                stem = pid.replace(':', '')
+            elif pid.startswith('demo:'):
+                stem = 'supplement-' + pid.encode().hex()
+            else:
+                continue
+            path = Path(filename)
+            if (not path.is_absolute() or '\0' in filename or path.suffix.lower() not in ('.png', '.webp', '.jpg', '.jpeg')
+                    or not path.is_file()):
+                continue
+            printing = catalog.get_printing(pid)
+            local, remote = catalog.image_urls(pid)
+            if local_scan(local):
+                continue
+            ref = stem + path.suffix.lower()
+            self.art_files[ref] = path
+            printing.update(image_url='/images/battle/' + ref, remote_image_url=remote)
+            preferred.setdefault(printing['logical_card_key'], pid)
+        for deck_id, deck in self._demos.items():
+            entries = []
+            for c in deck:
+                local, _ = catalog.image_urls(c.printing_id)
+                if local.startswith('/images/battle/') or local_scan(local):
+                    entries.append(c)
+                else:
+                    pid = preferred.get(c.logical_card_key, c.printing_id)
+                    entries.append(core.DeckEntry(c.logical_card_key, pid, c.count))
+            self._demos[deck_id] = core.validate_deck(entries, catalog)
 
     @property
     def engine(self) -> core.BattleEngine:
@@ -137,6 +192,7 @@ class BattleMatchService:
             if self._engine is None:
                 catalog, decks = _load_cards()
                 self._demos = dict(zip(DEMO_IDS, decks))
+                self._mount_scans(catalog)
                 self._engine = core.BattleEngine(catalog)
             return self._engine
 
@@ -188,7 +244,7 @@ class BattleMatchService:
                     'remote_image_url': remote_url,
                     'set_code': printing.get('set_code') or '',
                     'set_number': printing.get('set_number') or '',
-                    'is_synthetic': not bool(local_url or remote_url),
+                    'is_synthetic': entry.printing_id.startswith('demo:') or not (local_url or remote_url),
                 })
             cover_name = DEMO_COVER_NAMES.get(key, '')
             cover = next((c for c in cards if c['name'] == cover_name), None) or next(
@@ -659,6 +715,22 @@ def create_battle_blueprint(service: BattleMatchService):
     @bp.route('/js/<path:filename>')
     def javascript(filename):
         return send_from_directory(ROOT / 'frontend/js', filename)
+
+    @bp.route('/assets/pctgweb/<path:filename>')
+    def pctgweb_asset(filename):
+        return send_from_directory(ROOT / 'frontend/assets/pctgweb', filename)
+
+    @bp.route('/images/battle/<filename>')
+    def mounted_scan(filename):
+        from flask import abort, send_file
+
+        # Never treat a request parameter as a filesystem path.
+        if os.environ.get('PTCG_BATTLE_ART_FILES'):
+            _ = service.engine  # Lazy load on a cold worker, even before the lobby request.
+        path = service.art_files.get(filename)
+        if not path or not path.is_file():
+            abort(404)
+        return send_file(path, download_name=filename)
 
     @bp.route('/css/<path:filename>')
     def stylesheet(filename):

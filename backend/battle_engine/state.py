@@ -59,7 +59,7 @@ def card_view(card: CardInstance, catalog: CardCatalog) -> Json:
         'regulation_mark': printing.get('regulation_mark') or (marks[-1] if marks else ''),
         'rarity': printing.get('rarity') or '',
         'is_basic_energy': 'Basic Energy' in (row.get('subtypes') or []),
-        'is_synthetic': not bool(local_url or remote_url),
+        'is_synthetic': card.printing_id.startswith('demo:') or not (local_url or remote_url),
         'prize_value': rules.prize_value,
         'ace_spec': rules.ace_spec,
         'energy_types': deepcopy(row.get('types') or []),
@@ -105,7 +105,8 @@ def _player(state: MatchState, p: PlayerState, catalog: CardCatalog, own: bool) 
     view = {k: getattr(p, k) for k in ('player_id', 'name', 'mulligan_count', 'prizes_taken',
             'energy_attached_this_turn', 'supporter_played_this_turn', 'retreated_this_turn',
             'stadium_played_this_turn', 'max_bench_size')}
-    view.update(hand_count=len(p.hand), deck_count=len(p.deck), prize_count=len(p.prizes),
+    view.update(powers_used=p.powers_used.copy(),
+                hand_count=len(p.hand), deck_count=len(p.deck), prize_count=len(p.prizes),
                 active=_pokemon(p.active, catalog, state=state, player_id=p.player_id, is_active=True) if p.active else None,
                 bench=[_pokemon(mon, catalog) for mon in p.bench],
                 discard=[card_view(c, catalog) for c in p.discard])

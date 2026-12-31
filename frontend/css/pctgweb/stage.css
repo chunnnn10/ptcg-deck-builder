@@ -1,0 +1,288 @@
+:root{
+ color-scheme:dark;
+ --ink:#0f172a;--muted:#475569;--surface:#f8fafc;--glass:rgba(15,27,48,.88);
+ --blue:#1d84f2;--blue-dark:#0d56b8;--blue-light:#5ec2ff;
+ --red:#e5454b;--red-dark:#a8222d;--red-light:#ff8e88;
+ --green:#24e884;--green-deep:#12a85c;--cyan:#3ad6ff;--gold:#f6c431;
+ --num:'Inter','Segoe UI',Arial,sans-serif;
+ font-family:'Noto Sans TC','PingFang HK','PingFang TC','Microsoft JhengHei',system-ui,sans-serif;
+}
+*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+html,body{width:100%;height:100%;margin:0;overflow:clip;background:#1e293b;color:#fff;overscroll-behavior:none;user-select:none;-webkit-user-select:none}
+button{display:inline-flex;position:relative;align-items:center;justify-content:center;cursor:pointer;outline:none;appearance:none;border:0;background:none;font:inherit;color:inherit;padding:0;touch-action:manipulation}
+button:focus-visible{outline:3px solid #fff;outline-offset:2px}
+button:disabled{cursor:default}
+img{pointer-events:none;display:block;user-select:none;-webkit-user-drag:none}
+svg{pointer-events:none}.ico{height:1em;width:1em;flex-shrink:0}button>*{pointer-events:none}
+
+/* Stage & Playmat */
+#stage{transform-origin:top left;position:fixed;top:0;left:0;overflow:hidden;isolation:isolate;touch-action:none}
+#camera,.floor,#plane,#tags,#hud,#hands,#fx,#dim,#flying{position:absolute;inset:0;pointer-events:none}
+#camera{transform-origin:50% 46%;will-change:transform}
+#floor{position:absolute;width:100%;height:100%;left:50%;transform:translateX(-50%);min-width:1100px;object-fit:cover}
+#plane,#flying{perspective:2400px;perspective-origin:50% 46%;transform-style:preserve-3d}
+#tags button,#hands button,#hud button,#plane button{pointer-events:auto}
+#fx{width:100%;height:100%;z-index:52}
+#hands{z-index:22;perspective:1800px;perspective-origin:50% 100%}
+#hud{z-index:26}#flying{z-index:45}
+#dim{background:radial-gradient(ellipse at 50% 46%,transparent 16%,rgba(8,18,38,.48) 85%);opacity:0;transition:opacity .18s}
+.enemy{--team:var(--red);--team-dark:var(--red-dark);--team-light:var(--red-light);--c:229,69,75}
+.self{--team:var(--blue);--team-dark:var(--blue-dark);--team-light:var(--blue-light);--c:29,132,242}
+
+/* Center Drag-to-Play Drop Zone (PTCG Live style) */
+#playDrop{position:absolute;left:50%;top:46%;transform:translate(-50%,-50%);width:540px;height:250px;border-radius:26px;border:3px dashed rgba(54,245,146,.92);background:rgba(16,185,129,.16);box-shadow:0 0 36px rgba(36,232,132,.32),inset 0 0 28px rgba(255,255,255,.16);display:grid;place-items:center;z-index:12;animation:appear .16s ease-out}
+#playDrop[hidden]{display:none}
+#playDrop span{padding:10px 26px;border-radius:999px;background:rgba(15,27,48,.88);border:2px solid #4ef59e;font-size:22px;font-weight:800;letter-spacing:1px;color:#ecfdf5;box-shadow:0 6px 18px rgba(0,0,0,.28)}
+#playDrop.hot{background:rgba(36,232,132,.28);border-color:#fff;transform:translate(-50%,-50%) scale(1.03)}
+
+/* 3D Tabletop Cards — Natural PTCG Live matte paper & clean contact shadows */
+.piece,.slot,.stock,.badge,.hand,.floatCard,.tag,.vstarToken,.prizeWrap,.zoneEmpty{position:absolute;left:50%;top:46%;transform-origin:center;transform-style:preserve-3d}
+.face,.sheet,.paper,.face:after,.foil,.evoLayer{position:absolute;inset:0;width:100%;height:100%;border-radius:4.8% / 3.4%}
+.paper{object-fit:cover}
+.face{background:#111c30;box-shadow:0 1px 0 rgba(255,255,255,.7),0 2px 0 #cbd5e1,0 4px 10px rgba(10,20,40,.38),0 8px 18px rgba(10,20,40,.22);transition:transform .2s cubic-bezier(.2,.8,.2,1),box-shadow .2s,filter .2s}
+.face:after{content:'';box-shadow:inset 0 0 0 1px rgba(255,255,255,.45);background:linear-gradient(135deg,rgba(255,255,255,.16) 0%,transparent 38%,transparent 72%,rgba(255,255,255,.12) 100%);pointer-events:none}
+
+/* Evolution Pre-Evo Stack Slices underneath evolved Pokémon */
+.evoLayer{background:#dbe4f0;box-shadow:0 1px 3px rgba(10,20,40,.38);overflow:hidden;pointer-events:none}
+.evoLayer img{width:100%;height:100%;object-fit:cover;filter:brightness(.88)}
+
+/* Attached Energy Physical Card Tab peeking under Pokémon */
+.energyTab{position:absolute;left:5%;right:5%;bottom:-8px;height:14px;border-radius:0 0 7px 7px;background:linear-gradient(90deg,#1d84f2,#5ec2ff);border:1px solid rgba(255,255,255,.75);box-shadow:0 3px 6px rgba(10,20,40,.32);transform:translateZ(-2px);pointer-events:none}
+
+/* Signature PTCG Live Holo Glare */
+.foil{overflow:hidden;mix-blend-mode:screen;pointer-events:none}
+.foil:before{content:'';position:absolute;inset:-20%;transform:translateX(-140%);background:linear-gradient(112deg,transparent 28%,rgba(120,220,255,.35) 40%,rgba(255,255,255,.55) 50%,rgba(255,170,245,.32) 56%,rgba(255,235,120,.28) 64%,transparent 74%);animation:glint 8.5s ease-in-out infinite}
+.enemy .foil:before{animation-delay:-4.2s}
+@keyframes glint{0%,74%{transform:translateX(-140%)}95%,100%{transform:translateX(140%)}}
+
+/* Active Pokémon subtle elevation (clean, no cyberpunk glow) */
+.lead .face{box-shadow:0 1px 0 rgba(255,255,255,.85),0 2px 0 #cbd5e1,0 6px 14px rgba(10,20,42,.42),0 14px 24px rgba(10,20,42,.26)}
+
+/* Signature PTCG Live Playable Green & Target Cyan Highlights */
+.playable .face{box-shadow:0 0 0 3px var(--green),0 0 18px rgba(36,232,132,.82),0 6px 14px rgba(10,22,44,.34)!important}
+.piece.playable .face{animation:greenPulse 1.8s ease-in-out infinite alternate}
+@keyframes greenPulse{from{box-shadow:0 0 0 2.5px var(--green),0 0 12px rgba(36,232,132,.68),0 6px 14px rgba(10,22,44,.32)}to{box-shadow:0 0 0 4px #6dffb2,0 0 24px rgba(36,232,132,.95),0 6px 14px rgba(10,22,44,.32)}}
+#plane .target .face,.slot.target,#stage.choosing .target .face{box-shadow:0 0 0 4px #fff,0 0 0 7px var(--cyan),0 0 28px rgba(58,214,255,.92)!important;animation:cyanPulse .85s ease-in-out infinite alternate}
+.slot.target{background:rgba(58,214,255,.28)!important;border-color:#fff!important;color:#fff!important}
+@keyframes cyanPulse{from{filter:brightness(1)}to{filter:brightness(1.16)}}
+#stage.choosing #plane .piece:not(.target){filter:brightness(.72)}
+
+/* Special Conditions Card Rotation */
+.piece.cond-sleep .face{transform:rotate(-90deg)}
+.piece.cond-paralyze .face{transform:rotate(90deg)}
+.piece.cond-confuse .face{transform:rotate(180deg)}
+
+/* Bench Empty Slots & Stadium Empty Slot */
+.slot,.zoneEmpty{border:2px dashed rgba(255,255,255,.46);border-radius:8px;background:rgba(15,30,58,.14);color:rgba(255,255,255,.78);display:grid;place-items:center;transition:background .16s,border-color .16s}
+.slot .ico{font-size:26px;opacity:.7}.slot.enemy{border-color:rgba(255,255,255,.3);background:rgba(60,12,18,.12)}.slot.enemy .ico{display:none}
+.zoneEmpty{font-size:15px;font-weight:800;letter-spacing:1.2px;text-transform:uppercase;color:rgba(255,255,255,.72);text-align:center;gap:4px;padding:6px}
+.zoneEmpty .ico{font-size:24px;opacity:.75}
+
+/* Deck & Discard Physical Stack */
+.stock{pointer-events:auto}
+.sheet{background:linear-gradient(95deg,#e2e8f0,#ffffff 20%,#cbd5e1 60%,#94a3b8 95%);box-shadow:0 1px 1px rgba(10,20,40,.35)}
+.sheet:first-child{box-shadow:2px 12px 18px rgba(8,18,38,.45)}
+
+/* 2x3 Prize Card Grid (PTCG Live Signature Left Stack) */
+.prizeWrap{pointer-events:auto}
+.prizeSlot{position:absolute;border-radius:5% / 3.6%;transform-style:preserve-3d;transition:transform .2s}
+.prizeSlot.empty{border:1.5px dashed rgba(255,255,255,.32);background:rgba(15,28,50,.14)}
+.prizeSlot .face{box-shadow:0 1px 0 rgba(255,255,255,.65),0 3px 7px rgba(10,20,40,.42)}
+
+/* VSTAR Metallic Token */
+.vstarToken{transform:translate(-50%,-50%) scale(var(--ui,1));padding:6px 14px;border-radius:8px;font:900 italic 15px/1 var(--num);letter-spacing:1.6px;background:linear-gradient(135deg,#181f2e,#0b0f1a);color:#fde047;border:2px solid #facc15;box-shadow:0 4px 12px rgba(0,0,0,.38),inset 0 1px 0 rgba(255,255,255,.35);pointer-events:auto;transition:transform .25s,filter .25s}
+.vstarToken.used{background:linear-gradient(135deg,#475569,#334155);color:#cbd5e1;border-color:#94a3b8;filter:saturate(.2) opacity(.78)}
+
+/* Clean PTCG Live Pill Counters (Deck / Discard / Prizes / Lost / Hand / Stadium) */
+.badge,.tag{display:inline-flex;align-items:center;justify-content:center;gap:6px;transform:translate(-50%,-50%) scale(var(--ui,1));height:32px;min-width:58px;padding:0 12px;border-radius:999px;background:var(--glass);border:1.5px solid rgba(255,255,255,.36);box-shadow:0 3px 10px rgba(8,18,38,.36);color:#fff;font:800 18px/1 var(--num);font-variant-numeric:tabular-nums;backdrop-filter:blur(6px);white-space:nowrap}
+.badge .ico{width:16px;height:16px;color:#cbd5e1}
+.badge.prize{background:rgba(15,27,48,.92);border-color:rgba(253,224,71,.7);min-width:64px}.badge.prize .ico{color:#fde047}
+.badge.lost{height:26px;min-width:48px;font-size:14px;padding:0 9px;background:rgba(49,28,74,.86);border-color:rgba(216,180,254,.55)}.badge.lost .ico{width:13px;height:13px;color:#d8b4fe}
+.tag{font-family:inherit;font-size:14px;font-weight:800;letter-spacing:.8px;height:28px;padding:0 11px;background:rgba(15,27,48,.86);border-color:rgba(134,239,172,.65);color:#ecfdf5}
+.tag.usable{background:linear-gradient(135deg,#059669,#10b981);border-color:#fff;box-shadow:0 0 14px rgba(36,232,132,.7);cursor:pointer;pointer-events:auto}
+
+/* On-Card Overlays: Authentic Red/White Damage Counter, Tucked Energy Dock, Subtle HP Pill, Ability Ready */
+.dmgCounter{position:absolute;transform:translate(-50%,-50%) scale(var(--ui,1));width:40px;height:40px;border-radius:50%;display:grid;place-items:center;background:radial-gradient(circle at 35% 28%,#ff7875,#e11d48 56%,#9f1239 100%);border:2.5px solid #fff;box-shadow:0 3px 8px rgba(0,0,0,.45),inset 0 -2px 4px rgba(0,0,0,.28);color:#fff;font:900 18px/1 var(--num);letter-spacing:-.5px;text-shadow:0 1px 2px rgba(0,0,0,.55);z-index:6}
+.dmgCounter.benchDmg{width:34px;height:34px;font-size:15px;border-width:2px}
+.hpMini{position:absolute;transform:translate(-50%,-50%) scale(var(--ui,1));display:flex;align-items:center;gap:5px;padding:3px 9px;border-radius:999px;background:rgba(15,27,48,.84);border:1px solid rgba(255,255,255,.32);box-shadow:0 2px 6px rgba(0,0,0,.32);font:800 13px/1 var(--num);color:#f8fafc;white-space:nowrap;z-index:5}
+.hpMini i{display:block;width:36px;height:5px;border-radius:99px;background:rgba(255,255,255,.22);overflow:hidden;position:relative}
+.hpMini i b{display:block;height:100%;width:var(--hp,100%);background:var(--hpCol,#22c55e);border-radius:99px}
+.energyDock{position:absolute;transform:translate(-50%,-50%) scale(var(--ui,1));display:flex;align-items:center;padding:2px 4px;border-radius:999px;background:rgba(15,27,48,.68);border:1.5px solid rgba(255,255,255,.45);box-shadow:0 2px 7px rgba(0,0,0,.36);z-index:6}
+.energyDock .chip{width:26px;height:26px;border-radius:50%;margin:0 -3px;filter:drop-shadow(0 1px 2px rgba(0,0,0,.4))}
+.energyDock .chip:first-child{margin-left:0}.energyDock .chip:last-child{margin-right:0}
+.energyDock b{margin-left:5px;padding:1px 5px;border-radius:999px;background:#0f172a;font:800 13px/1.1 var(--num);color:#fef08a}
+.abReady{position:absolute;transform:translate(-50%,-50%) scale(var(--ui,1));display:inline-flex;align-items:center;gap:4px;padding:3px 9px;border-radius:999px;background:linear-gradient(135deg,#dc2626,#ef4444);border:1.5px solid #fff;box-shadow:0 0 12px rgba(239,68,68,.65),0 2px 6px rgba(0,0,0,.35);font-size:12px;font-weight:800;color:#fff;z-index:7;pointer-events:none}
+.abReady .ico{width:12px;height:12px;color:#fef08a}
+.condBadge{position:absolute;transform:translate(-50%,-50%) scale(var(--ui,1));padding:3px 9px;border-radius:999px;font-size:12px;font-weight:900;border:2px solid #fff;box-shadow:0 2px 7px rgba(0,0,0,.4);z-index:8}
+.condBadge.poison{background:#7e22ce}.condBadge.burn{background:#ea580c}.condBadge.sleep{background:#2563eb}.condBadge.paralyze{background:#ca8a04;color:#111}.condBadge.confuse{background:#db2777}
+.shieldTag{position:absolute;transform:translate(-50%,-50%) scale(var(--ui,1));padding:2px 8px;border-radius:999px;background:#0284c7;border:1.5px solid #fff;font-size:12px;font-weight:800;z-index:7}
+
+/* Clean PTCG Live HUD: Player Profile Pill + Turn Timer Ring */
+.profile{position:absolute;left:22px;top:20px;display:flex;align-items:center;gap:12px;padding:7px 18px 7px 8px;border-radius:999px;background:rgba(15,27,48,.86);border:2px solid rgba(255,255,255,.28);box-shadow:0 6px 18px rgba(8,18,38,.32);backdrop-filter:blur(8px);transform:scale(var(--hud));transform-origin:left top}
+.profile.self{top:auto;bottom:20px;transform-origin:left bottom}
+.profile.on{border-color:var(--team-light);box-shadow:0 0 0 3px rgba(var(--c),.28),0 6px 20px rgba(8,18,38,.38)}
+.portrait{position:relative;width:62px;height:62px;border-radius:50%;padding:3px;background:linear-gradient(135deg,var(--team-light),var(--team));flex-shrink:0}
+.portrait img{width:100%;height:100%;border-radius:50%;object-fit:cover;background:#0f172a}
+.timerRing{position:absolute;inset:-5px;width:72px;height:72px;transform:rotate(-90deg)}
+.timerRing circle{fill:none;stroke-width:3.5;stroke-linecap:round}
+.timerRing .bg{stroke:rgba(255,255,255,.16)}
+.timerRing .fg{stroke:var(--green);transition:stroke-dashoffset .9s linear}
+.profile .meta{display:flex;flex-direction:column;gap:3px;min-width:128px}
+.profile .topRow{display:flex;align-items:center;gap:7px}
+.profile strong{font-size:18px;font-weight:800;letter-spacing:.2px;line-height:1.1}
+.tier{padding:2px 7px;border-radius:999px;background:rgba(255,255,255,.14);font-size:11px;font-weight:800;color:#e2e8f0}
+.profile .subRow{display:flex;align-items:center;gap:10px;font:700 14px/1 var(--num);color:#cbd5e1;font-variant-numeric:tabular-nums}
+.profile .subRow span{display:inline-flex;align-items:center;gap:4px}
+.profile .subRow .ico{width:14px;height:14px;color:var(--team-light)}
+.emoteBtn{width:38px;height:38px;border-radius:50%;background:rgba(255,255,255,.14);border:1.5px solid rgba(255,255,255,.32);color:#fff;font-size:19px;margin-left:2px;transition:transform .14s,background .14s}
+.emoteBtn:hover{background:var(--blue);transform:scale(1.08)}
+
+/* Floating Emote Tray */
+.emoteTray{position:absolute;left:22px;bottom:108px;display:flex;gap:8px;padding:8px 12px;border-radius:999px;background:rgba(15,27,48,.94);border:1.5px solid rgba(255,255,255,.35);box-shadow:0 10px 26px rgba(0,0,0,.38);transform:scale(var(--hud));transform-origin:left bottom;z-index:35;animation:appear .16s ease-out}
+.emoteTray button{width:46px;height:46px;border-radius:50%;background:rgba(255,255,255,.1);font-size:24px;transition:transform .14s,background .14s}
+.emoteTray button:hover{background:rgba(29,132,242,.55);transform:scale(1.16) translateY(-2px)}
+
+/* Minimalist Top-Right Circular Toolbar */
+.toolbar{display:flex;position:absolute;top:22px;right:22px;gap:10px;transform:scale(var(--hud));transform-origin:right top}
+.tech{width:46px;height:46px;border-radius:50%;background:rgba(15,27,48,.84);border:1.5px solid rgba(255,255,255,.3);box-shadow:0 4px 12px rgba(8,18,38,.32);backdrop-filter:blur(6px);font-size:20px;color:#f8fafc;transition:transform .14s,background .14s,border-color .14s}
+.tech:hover{background:var(--blue);border-color:#fff;transform:scale(1.08)}
+.tech.active{background:var(--blue);border-color:#fff}
+.tech small{opacity:0;position:absolute;top:118%;right:0;padding:5px 10px;border-radius:8px;background:rgba(15,27,48,.94);border:1px solid rgba(255,255,255,.2);font-size:13px;font-weight:700;white-space:nowrap;transition:opacity .18s;pointer-events:none}
+.tech:hover small{opacity:1;transition-delay:.25s}
+.tech .dot{position:absolute;top:5px;right:6px;width:8px;height:8px;border-radius:50%;background:#38bdf8;border:1.5px solid #0f172a}
+
+/* Right-Side PTCG Live Turn Panel & Sleek END TURN Pill Button */
+.turnPanel{position:absolute;transform:translate(-50%,-50%) scale(var(--ui));display:flex;flex-direction:column;align-items:center;gap:8px;width:214px;pointer-events:none}
+.turnPanel>*{pointer-events:auto}
+.turnStatus{padding:4px 14px;border-radius:999px;background:rgba(15,27,48,.84);border:1.5px solid rgba(255,255,255,.28);font-size:13px;font-weight:800;letter-spacing:.6px;color:#e2e8f0;white-space:nowrap;box-shadow:0 3px 10px rgba(0,0,0,.26)}
+.turnResources{display:flex;gap:5px;justify-content:center}
+.resChip{display:inline-flex;align-items:center;gap:3px;padding:3px 8px;border-radius:999px;font-size:11px;font-weight:800;background:rgba(16,185,129,.22);border:1px solid #34d399;color:#ecfdf5;box-shadow:0 2px 6px rgba(0,0,0,.2)}
+.resChip.spent{background:rgba(15,23,42,.62);border-color:rgba(148,163,184,.35);color:#94a3b8;text-decoration:line-through}
+.turn{width:196px;height:58px;border-radius:14px;gap:8px;font-size:21px;font-weight:900;letter-spacing:1.2px;color:#fff;background:linear-gradient(180deg,#38a3ff 0%,#1673e6 52%,#0e56be 100%);border:2.5px solid #fff;box-shadow:0 6px 18px rgba(14,86,190,.48),inset 0 2px 0 rgba(255,255,255,.45);transition:transform .14s,filter .16s,box-shadow .16s}
+.turn:not(:disabled):hover{filter:brightness(1.1);transform:translateY(-2px) scale(1.03);box-shadow:0 10px 24px rgba(22,115,230,.56),inset 0 2px 0 rgba(255,255,255,.6)}
+.turn:not(:disabled):active{transform:scale(.97)}
+.turn:disabled{background:linear-gradient(180deg,#475569,#334155);border-color:rgba(255,255,255,.38);color:#cbd5e1;font-size:17px;box-shadow:0 4px 12px rgba(0,0,0,.28)}
+.turn .ico{font-size:20px}
+
+/* Hand Fan — Clean upright hover read & green playable highlight */
+.hand{transform-style:flat;top:auto;left:50%;transform:translate(-50%,-50%) rotate(var(--r));transition:transform .2s cubic-bezier(.18,.9,.26,1),filter .2s;touch-action:none}
+.hand.enemy{pointer-events:none}
+.hand.enemy .face{box-shadow:0 2px 8px rgba(8,18,38,.42)}
+.hand.self .face{box-shadow:0 4px 14px rgba(8,18,38,.46)}
+.handBadge{position:absolute;transform:translate(-50%,-50%) scale(var(--hud));pointer-events:none}
+#stage .dragging{opacity:.22}
+.floatCard{pointer-events:none;z-index:42}
+.floatCard .face{box-shadow:0 14px 28px rgba(8,18,38,.48),0 0 0 2px rgba(255,255,255,.85);backface-visibility:hidden}
+.floatCard .face.back{transform:rotateY(180deg)}
+#stage.busy :is(#plane,#tags,#hands) button{pointer-events:none}
+#stage.busy .hand{filter:brightness(.88)}
+
+/* Prompts, Toasts, Turn Banner, Popups, Speech Bubbles */
+#hint,#toast,#announcer,.pop,.speech{position:absolute;left:50%;top:46%;translate:-50% -50%;text-align:center;z-index:60;pointer-events:none;white-space:nowrap}
+#hint:not(:empty),#toast:not(:empty){background:rgba(15,27,48,.92);border:2px solid var(--cyan);box-shadow:0 8px 24px rgba(8,18,38,.42);display:flex;align-items:center;gap:12px;border-radius:999px;padding:9px 22px;font-size:18px;font-weight:800;animation:appear .18s ease-out;scale:var(--msg)}
+#hint{pointer-events:auto;top:81%}
+#hint button{font-size:20px;width:28px;height:28px;background:rgba(255,255,255,.16);border-radius:50%}
+#toast{z-index:90;top:15%;border-color:rgba(255,255,255,.55)}
+
+/* Clean PTCG Live Diagonal Turn Banner */
+#announcer{z-index:65;scale:var(--msg)}
+.banner{min-width:680px;padding:16px 110px;background:linear-gradient(90deg,transparent,var(--team) 16%,var(--team-dark) 50%,var(--team) 84%,transparent);border-block:3px solid #fff;box-shadow:0 12px 32px rgba(8,18,38,.44);transform:skewX(-10deg)}
+.banner .bTitle{display:block;font-size:38px;font-weight:900;letter-spacing:4px;text-shadow:0 3px 8px rgba(0,0,0,.35)}
+.banner small{display:block;margin-top:2px;font-size:15px;font-weight:800;letter-spacing:2px;color:rgba(255,255,255,.92)}
+
+/* Damage / Heal / Weakness Pops */
+.pop{font:900 72px/1 var(--num);-webkit-text-stroke:3px #7f1d1d;paint-order:stroke fill;color:#fff;text-shadow:0 5px 0 #b91c1c,0 8px 20px rgba(0,0,0,.45);z-index:58;scale:var(--msg)}
+.pop.heal{color:#d1fae5;-webkit-text-stroke:3px #065f46;text-shadow:0 4px 0 #059669,0 8px 18px rgba(0,0,0,.35)}
+.pop.weak{font-size:34px;color:#fef08a;-webkit-text-stroke:2.5px #92400e;text-shadow:0 3px 0 #b45309,0 6px 14px rgba(0,0,0,.4)}
+.ability{position:absolute;z-index:56;display:flex;align-items:center;gap:10px;white-space:nowrap;font-size:24px;font-weight:900;translate:-50% -50%;scale:var(--ui);padding:10px 26px;border-radius:999px;color:#fff;background:linear-gradient(135deg,var(--team),var(--team-dark));border:2.5px solid #fff;box-shadow:0 8px 24px rgba(0,0,0,.4);pointer-events:none}
+.ability .chip{width:28px;height:28px}
+.speech{padding:10px 18px;background:#fff;box-shadow:0 8px 24px rgba(8,18,38,.36);border-radius:20px;font-size:28px;font-weight:900;color:#0f172a;scale:var(--hud);display:flex;align-items:center;gap:8px}
+.speech small{font-size:16px;font-weight:800;color:#334155}
+.speech:after{content:'';position:absolute;bottom:-9px;left:22px;border:9px solid transparent;border-top-color:#fff}
+@keyframes appear{from{opacity:0;transform:translateY(8px)}}
+/* PTCG Live 3D Floating-Skills-On-Card Zoom + Mouse/Touch Parallax + Holo Foil */
+#side-dock.zoomLayer{background:radial-gradient(ellipse at center,rgba(12,24,48,.34),rgba(8,18,38,.76));backdrop-filter:blur(3px);perspective:1800px;padding:0;overflow:hidden;touch-action:none;animation:none}
+.zoomLayer:before{content:'';position:absolute;inset:0;pointer-events:none;animation:iris .28s ease-out;box-shadow:inset 0 0 11vmax rgba(6,14,32,.55)}
+@keyframes iris{from{opacity:0}}
+.zoomFrame{position:relative;perspective:1060px;height:756px;width:540px;transform:scale(var(--fit,1));flex:none;pointer-events:none}
+.zoomCard{position:absolute;top:14px;left:36px;width:396px;height:552px;transform:rotateY(var(--ry,18deg)) rotateX(var(--rx,14deg)) rotateZ(var(--rz,1.2deg));transform-style:preserve-3d;pointer-events:auto;transition:transform .14s ease-out;touch-action:none;cursor:grab}
+.zoomCard>.face{border-radius:4.8% / 3.4%;box-shadow:-1px 1px 0 #ffffff,-3px 4px #b8c6da,-4px 6px 1px #475569,-16px 26px 28px rgba(6,14,32,.56),0 0 34px 1px var(--glow,rgba(29,132,242,.38))}
+.zoomCard>.face:after{background:linear-gradient(120deg,transparent 8%,rgba(255,255,255,.28) var(--shine,45%),transparent 68%);mix-blend-mode:screen}
+/* Multi-layer mouse-reactive Pokémon Holo Foil on ex / V / radiant / Energy */
+.zoomCard.holo>.face:after{
+ background:
+  radial-gradient(circle at var(--mx,50%) var(--my,50%),rgba(255,255,255,.46) 0%,rgba(255,255,255,.08) 35%,transparent 65%),
+  repeating-linear-gradient(118deg,rgba(255,95,160,.22) 0%,rgba(255,220,90,.22) 14%,rgba(80,255,180,.22) 28%,rgba(80,190,255,.26) 42%,rgba(180,115,255,.22) 56%,rgba(255,95,160,.22) 70%);
+ background-position:center, calc(var(--mx,50%)*1.6) calc(var(--my,50%)*1.6);
+ background-size:100% 100%, 220% 220%;
+ mix-blend-mode:color-dodge;opacity:.72;
+}
+/* 3D Floating HP Badge, Damage Counter & Energy Orbs in the Card's Local Z Space */
+.hpTag3d{position:absolute;top:4px;right:-6px;min-width:168px;height:66px;padding:0 12px 0 16px;color:#0f172a;background:linear-gradient(170deg,#fff 58%,#e2eeff);display:flex;align-items:center;justify-content:center;gap:8px;font:italic 900 42px/1 var(--num);letter-spacing:-1px;border-radius:12px 18px 12px 18px;box-shadow:-1px 2px #d9e2f2,-3px 5px #95a6c2,-6px 10px 12px rgba(6,16,38,.45);transform:translateZ(24px);pointer-events:none}
+.hpTag3d small{font-size:19px;font-style:normal;color:#475569;margin-right:-2px}
+.hpTag3d .chip{width:42px;height:42px}
+.zoomCard>.dmgCounter{position:absolute;top:84px;right:-14px;left:auto;transform:translateZ(38px);width:64px;height:64px;font-size:31px;border-width:3.5px;box-shadow:-2px 3px 0 #7f1d1d,-6px 10px 14px rgba(15,4,10,.52),inset 0 -3px 5px rgba(0,0,0,.28)}
+.focusEnergy{position:absolute;left:4px;bottom:-24px;display:flex;align-items:center;transform:translateZ(54px);filter:drop-shadow(-3px 6px 5px rgba(6,18,40,.58));pointer-events:none}
+.focusEnergy .chip{width:48px;height:48px;margin-right:-6px;filter:drop-shadow(-1px 3px 0 #0f172a)}
+.focusEnergy b{margin-left:10px;padding:3px 9px;border-radius:999px;background:#0f172a;border:2px solid #fff;font:900 18px/1 var(--num);color:#fef08a}
+
+/* 3D Extruded Floating Action Slabs hovering right on top of the Card */
+.moves{position:absolute;top:206px;left:26px;width:430px;display:flex;gap:10px;flex-direction:column;transform:translateZ(48px);transform-style:preserve-3d;pointer-events:none}
+.moves.trainer{top:284px}
+/* Parallax cast shadow projected onto the card surface underneath */
+.moves:before{content:'';position:absolute;inset:-4px 52px -8px -14px;background:rgba(8,18,38,.48);border-radius:16px;box-shadow:-6px 8px 20px 6px rgba(4,12,28,.62);transform:translateZ(-46px);animation:iris .28s ease-out}
+.moves>*{pointer-events:auto;transform-style:preserve-3d;transform:translateZ(0);animation:rise .26s cubic-bezier(.16,.82,.26,1.12) backwards .03s}
+.moves>:nth-child(2){animation-delay:.06s}.moves>:nth-child(3){animation-delay:.09s}.moves>:nth-child(4){animation-delay:.12s}
+@keyframes rise{from{opacity:0;transform:translate3d(-36px,40px,-46px) scale(.86,.52)}70%{opacity:1}to{transform:translate3d(0,0,0) scale(1)}}
+.printed .moves,.printed .hpTag3d,.printed .dmgCounter,.printed .focusEnergy{display:none}
+.printed .zoomCard{transform:rotateX(0deg) rotateY(0deg) rotateZ(0deg) translate(36px,18px)!important}
+
+.skillBtn,.withdraw{position:relative;display:flex;background:linear-gradient(179deg,#ffffff 50%,#edf3fc);color:#0f172a;flex-direction:column;align-items:stretch;justify-content:flex-start;text-align:left;border:3px solid #fff;border-radius:11px 15px 12px 13px;box-shadow:-1px 2px #d6deeb,-2px 4px #aebdd2,-3px 6px #8292aa,-6px 10px 10px rgba(6,14,32,.42);transition:transform .16s,box-shadow .16s}
+.skillBtn:after,.withdraw:after{content:'';position:absolute;inset:-2px;border:2px solid #fff;border-radius:inherit;box-shadow:inset 0 1px 3px rgba(255,255,255,.92);transform:translateZ(1px);pointer-events:none}
+.skillBtn:before{position:absolute;content:'';inset:0 88px auto 0;height:40px;background:linear-gradient(106deg,var(--glow,#1d84f2),var(--deep,#0d56b8));clip-path:polygon(0 0,100% 0,95% 100%,0 100%);border-radius:9px 0 0 0}
+.skillBtn header{position:relative;height:40px;display:flex;align-items:center;gap:8px;font-size:21px;font-weight:900;color:#fff;letter-spacing:.3px;padding:0 11px;text-shadow:0 2px 3px rgba(0,0,0,.3);transform:translateZ(1px)}
+.skillBtn header .pay{display:flex;align-items:center;gap:2px;min-width:26px}
+.skillBtn header .chip{width:25px;height:25px}
+.skillBtn header .dmgVal{margin-left:auto;min-width:68px;display:inline-flex;align-items:center;justify-content:flex-end;gap:5px;font:italic 900 26px/1 var(--num);color:#0f172a;text-shadow:none}
+.skillBtn header .weakPill{font-style:normal;font-size:12px;padding:3px 7px;border-radius:999px;background:#fde047;border:1.5px solid #ca8a04;color:#713f12;font-weight:900}
+.skillBtn p{margin:0;padding:6px 12px 8px;font-size:15px;line-height:1.35;font-weight:700;color:#1e293b;transform:translateZ(1px)}
+.moves.trainer .skillBtn p{font-size:18px;line-height:1.45;padding:11px 14px 13px}
+.skillBtn.power:before{background:linear-gradient(104deg,#e23933,#9f1239)}
+.skillBtn.power em{font-style:normal;min-width:58px;padding:2px 8px;display:inline-flex;justify-content:center;align-items:center;border-radius:999px;background:#fff;color:#b91c1c;font-size:15px;font-weight:900;text-shadow:none}
+.skillBtn.ready{box-shadow:-1px 2px #d6deeb,-2px 4px #86efac,-3px 6px #16a34a,0 0 0 2.5px var(--green),-7px 12px 16px rgba(6,14,32,.46)}
+.skillBtn[aria-disabled=true]:before{background:linear-gradient(105deg,#64748b,#334155)}
+.skillBtn[aria-disabled=true] header{color:#e2e8f0}
+.skillBtn[aria-disabled=true] p{color:#475569}
+.skillBtn[aria-disabled=true]{cursor:help}
+
+.withdraw{padding:6px 9px;min-height:54px;align-items:center;gap:8px;flex-direction:row;font-size:15px;font-weight:800;border-radius:9px 10px 14px 14px}
+.hpReadout{margin:0 4px;min-width:152px;font:italic 900 19px/1 var(--num);position:relative;padding:0 2px 9px;display:flex;align-items:baseline;gap:4px}
+.hpReadout small,.hpReadout b{font-size:14px;color:#475569}
+.hpReadout i{position:absolute;bottom:0;left:0;right:0;height:6px;background:linear-gradient(to right,var(--hpCol,#16a34a) var(--hp,100%),#cbd5e1 var(--hp,100%));border-radius:999px}
+.withdraw .miniMeta{display:flex;align-items:center;gap:6px;font-size:13px;font-weight:800;color:#475569}
+.withdraw .miniMeta .chip{width:18px;height:18px}
+.withdraw button{min-width:142px;flex:1;background:linear-gradient(#fff,#e2ecf8);box-shadow:0 0 0 2px #94a3b8;height:39px;padding:0 10px;gap:6px;border-radius:9px;font-size:17px;font-weight:900;color:#0f172a;transform:translateZ(3px);transition:transform .12s,filter .14s;white-space:nowrap}
+.withdraw button .chip{width:20px;height:20px}
+.withdraw button.primary{color:#fff;background:linear-gradient(180deg,#2596ff,#1168d8);box-shadow:0 0 0 2px #60a5fa,0 3px 8px rgba(17,104,216,.35)}
+.withdraw button.goGreen{color:#fff;background:linear-gradient(180deg,#22c55e,#15803d);box-shadow:0 0 0 2px #86efac,0 3px 8px rgba(21,128,61,.35)}
+.withdraw button[aria-disabled=true],.withdraw button:disabled{color:#64748b;background:#e2e8f0;box-shadow:0 0 0 1.5px #cbd5e1;cursor:help}
+
+@media(hover:hover){
+ button.skillBtn:not([aria-disabled=true]):hover,.withdraw:has(button:not([aria-disabled=true]):not(:disabled):hover){transform:translate3d(0,-3px,16px) scale(1.015);box-shadow:-1px 2px #fff,-2px 5px #ccd9ed,-3px 7px #8bafd4,0 0 0 3px #fde047,-10px 18px 18px rgba(4,10,28,.58)}
+ .skillBtn:not([aria-disabled=true]):hover:after{border-color:#fef08a}
+}
+button.skillBtn:not([aria-disabled=true]):active,.withdraw:has(button:active){transform:translate3d(-1px,2px,-8px) scale(.985);transition-duration:.05s}
+
+/* Attached Cards / Pre-Evolution Switcher Strip neatly below 3D card */
+.attachStrip{position:absolute;left:50%;bottom:74px;transform:translateX(-50%);display:flex;align-items:center;gap:8px;max-width:460px;overflow-x:auto;padding:6px 12px;border-radius:14px;background:rgba(15,27,48,.88);border:1.5px solid rgba(255,255,255,.28);box-shadow:0 8px 20px rgba(0,0,0,.42);pointer-events:auto;scrollbar-width:none}
+.attachStrip small{font-size:13px;color:#cbd5e1;font-weight:800;white-space:nowrap;margin-right:2px}
+.attachThumb{flex:none;width:42px;aspect-ratio:420/586;border-radius:5px;overflow:hidden;border:2px solid transparent;box-shadow:0 2px 6px rgba(0,0,0,.4);transition:transform .14s,border-color .14s}
+.attachThumb img{width:100%;height:100%;object-fit:cover}
+.attachThumb:hover,.attachThumb.sel{transform:translateY(-3px) scale(1.08);border-color:var(--cyan)}
+
+.zoomMsg{position:absolute;top:155px;left:50%;transform:translateX(-50%);padding:7px 16px;border-radius:999px;background:rgba(15,27,48,.94);border:1.5px solid var(--cyan);color:#e0f2fe;font-size:17px;font-weight:800;white-space:nowrap;z-index:5;pointer-events:none;box-shadow:0 6px 16px rgba(0,0,0,.45)}.zoomMsg:empty{display:none}
+.viewerBtns{position:absolute;left:50%;bottom:6px;transform:translateX(-50%);display:flex;align-items:center;gap:20px;pointer-events:auto}
+.round{width:48px;height:48px;border-radius:50%;background:linear-gradient(#fff,#dbeafe);color:#0f172a;box-shadow:0 4px 1px #64748b,0 6px 14px rgba(0,0,0,.42);font-size:22px;transition:transform .14s,background .14s}
+.round.big{width:60px;height:60px;background:rgba(15,27,48,.9);border:3.5px solid #fff;color:#fff;font-size:28px}
+.round:hover,.round[aria-pressed=true]{transform:scale(1.08);background:var(--blue);color:#fff}
+
