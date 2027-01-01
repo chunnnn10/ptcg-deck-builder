@@ -655,6 +655,13 @@ class CombatTests(BattleCase):
             for i, attack in enumerate(self.cat.rules(key).attacks):
                 with self.subTest(key=key, attack=i):
                     s = self.board(key)
+                    for ab in self.cat.rules(key).abilities:
+                        if ab.get('op') == 'ATTACK_GUARD':
+                            need = int(ab.get('min_board_match', 1))
+                            if ab.get('scope') == 'opponent_board':
+                                s.players[P2].bench.append(self.mon(ZARD, pid=P2))
+                            else:
+                                s.current.bench = [self.mon(key, pid=P1) for _ in range(max(0, need - 1))]
                     s.current.active.attached_energy = [self.card('all')]
                     s.current.hand.append(self.card('基本水能量'))
                     s = self.apply(s, 'DECLARE_ATTACK', attack_index=i)

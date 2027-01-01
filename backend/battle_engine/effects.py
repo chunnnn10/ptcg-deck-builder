@@ -102,6 +102,10 @@ def _match_atom(card: CardInstance, atom: str, catalog: CardCatalog,
         return supertype == 'pokemon' and (rules.mega or 'mega' in boxes)
     if tok == 'tera':
         return 'tera' in boxes
+    if tok in ('future', 'ancient'):
+        tags_all = boxes | {normalized(t) for t in row.get('subtypes', [])} | {normalized(t) for t in row.get('tags', [])}
+        zh_tok = '未來' if tok == 'future' else '古代'
+        return tok in tags_all or zh_tok in tags_all
     if tok == 'item':
         return supertype == 'trainer' and rules.trainer_type == 'Item'
     if tok == 'tool':
@@ -305,6 +309,8 @@ def check_when_guard(state: MatchState, catalog: CardCatalog, step: Json,
             return any(matches(m.top, 'tera', catalog, mon=m, state=state) for m in p.board)
         if flag == 'active_only':
             return mon is None or mon is p.active
+        if flag == 'bench_only':
+            return mon is not None and mon in p.bench
         if flag == 'poisoned':
             return mon is not None and any(c.casefold() == 'poisoned' for c in mon.special_conditions)
         return True
@@ -349,6 +355,10 @@ def check_when_guard(state: MatchState, catalog: CardCatalog, step: Json,
             is_act = mon is None or mon is p.active
             if is_act != bool(when['active_only']):
                 return False
+        if 'bench_only' in when:
+            is_bench = mon is not None and mon in p.bench
+            if is_bench != bool(when['bench_only']):
+                return False
         if 'tera_in_play' in when:
             has_tera = any(matches(m.top, 'tera', catalog, mon=m, state=state) for m in p.board)
             if has_tera != bool(when['tera_in_play']):
@@ -391,14 +401,26 @@ def _targets(p: PlayerState, catalog: CardCatalog, step: Json, *,
                 continue
             out.append(m)
         return out
-    pool = p.bench if step.get('bench') else p.board
+    pool = p.bench if (step.get('bench') and not step.get('any_board')) else p.board
     if step.get('self_only'):
         pool = [mon] if mon is not None else ([p.active] if p.active else [])
     tfilt = step.get('target_filter')
     ttype = step.get('target_type')
-    return [m for m in pool
-            if (not ttype or _norm_type(ttype) in [_norm_type(t) for t in catalog.get_core(m.top.logical_card_key)['types']])
-            and (not tfilt or matches(m.top, tfilt, catalog, mon=m, state=state))]
+    prevent_ko_dmg = int(step.get('damage_counters_on_target', 0)) * 10 if step.get('prevent_ko_target') else 0
+    out_targets = []
+    for m in pool:
+        if ttype and _norm_type(ttype) not in [_norm_type(t) for t in catalog.get_core(m.top.logical_card_key)['types']]:
+            continue
+        if tfilt and not matches(m.top, tfilt, catalog, mon=m, state=state):
+            continue
+        if prevent_ko_dmg:
+            rem = (hp_view(state, catalog, m)['remaining_hp']
+                   if state is not None
+                   else max(0, int(catalog.get_core(m.top.logical_card_key)['hp']) - m.total_damage))
+            if rem <= prevent_ko_dmg:
+                continue
+        out_targets.append(m)
+    return out_targets
 
 
 def _switch_targets(p: PlayerState, catalog: CardCatalog, step: Json) -> list[PokemonInPlay]:
@@ -430,9 +452,14 @@ def _move_energy_sources(p: PlayerState, catalog: CardCatalog, step: Json,
                          mon: PokemonInPlay | None = None) -> list[str]:
     if len(p.board) < 2:
         return []
+    from_zone = step.get('from_zone', 'own_board')
     to_zone = step.get('to_zone', 'own_board')
     to_self = bool(step.get('to_self'))
-    if to_zone == 'own_active':
+    if from_zone == 'own_active':
+        if not p.active or not p.bench:
+            return []
+        src_mons = [p.active]
+    elif to_zone == 'own_active':
         if not p.active:
             return []
         src_mons = p.bench
@@ -531,6 +558,20 @@ def ready(state: MatchState, catalog: CardCatalog, step: Json, *,
         if kind != 'any':
             avail = min(avail, len(p.hand) - int(from_hand))
         return avail >= step['count'] and (not step.get('then') or ready(state, catalog, step['then'], mon=mon))
+    if op == 'DISCARD_SELF_ENERGY':
+        if mon is None:
+            return False
+        filt = step.get('filter', 'energy')
+        cnt = int(step.get('count', 1))
+        if sum(1 for e in mon.attached_energy if matches(e, filt, catalog)) < cnt:
+            return False
+        return not step.get('then') or ready(state, catalog, step['then'], mon=mon)
+    if op == 'BENCH_FROM_OPP_HAND':
+        return bool(opp.hand) and len(opp.bench) < effective_max_bench(state, catalog, opp)
+    if op == 'SELF_TO_TOP_DECK':
+        return mon is not None and (not step.get('mill_bottom') or bool(p.deck))
+    if op == 'REVEAL_OPP_HAND':
+        return bool(opp.hand)
     if op == 'DISCARD_FROM_HAND':
         kind = step.get('filter', 'any')
         min_n = int(step.get('min', 0))
@@ -593,7 +634,8 @@ def ready(state: MatchState, catalog: CardCatalog, step: Json, *,
         return bool(opp.hand)
     if op == 'DISCARD_OPP_ENERGY':
         filt = step.get('filter', 'energy')
-        return any(matches(e, filt, catalog) for m in opp.board for e in m.attached_energy)
+        mons = [opp.active] if (step.get('active_only') and opp.active) else ([] if step.get('active_only') else opp.board)
+        return any(matches(e, filt, catalog) for m in mons for e in m.attached_energy)
     if op == 'DISCARD_TOOL':
         mons = opp.board if step.get('scope') == 'opponent' else p.board + opp.board
         return any(m.attached_tools for m in mons)
@@ -711,7 +753,8 @@ def _attach_selected(state: MatchState, catalog: CardCatalog, step: Json) -> Non
     if len(batch) < len(cards):
         state.enqueue({**step, 'selection': cards[1:]})
     then = rule('ATTACH_TO_TARGET', cards=batch, zone=step['zone'], player_id=owner_id,
-                damage_counters_on_target=int(spec.get('damage_counters_on_target', 0)))
+                damage_counters_on_target=int(spec.get('damage_counters_on_target', 0)),
+                heal_target=int(spec.get('heal_target', 0)))
     if spec.get('self_only') or len(targets) == 1 and spec.get('auto_single'):
         state.enqueue({**then, 'selection': [targets[0].instance_id]})
     else:
@@ -874,6 +917,10 @@ def run_effect(state: MatchState, catalog: CardCatalog, step: Json) -> None:
         targets = [p] if who == 'self' else [opp] if who == 'opp' else [p, opp]
         for pl in targets:
             count = int(step['count'])
+            if step.get('active_bonus') and pl is p:
+                src_mon = next((m for m in p.board if m.instance_id == step.get('_source_mon_id')), None)
+                if src_mon is p.active:
+                    count += int(step['active_bonus'])
             if 'bonus_name' in step and pl is p:
                 count += 2 * sum(catalog.name(c.logical_card_key) == step['bonus_name'] for c in pl.discard[:-1])
             drawn = min(count, len(pl.deck))
@@ -961,7 +1008,44 @@ def run_effect(state: MatchState, catalog: CardCatalog, step: Json) -> None:
     elif op in ('SEARCH_DECK', 'RECOVER_DISCARD', 'ATTACH_ENERGY_FROM_DECK'):
         if step.get('coin') and not state.flip():
             return
+        if op == 'ATTACH_ENERGY_FROM_DECK' and step.get('each_bench'):
+            owner_id = step.get('player_id', pid)
+            owner = state.players[owner_id]
+            zone = step.get('zone', 'deck')
+            filt = _effective_filter(step)
+            per_mon = max(1, int(step.get('count', 1)))
+            targets = _targets(owner, catalog, {**step, 'bench': True}, state=state)
+            if step.get('shuffle', True) and zone == 'deck':
+                state.enqueue(rule('SHUFFLE', player_id=owner_id))
+            avail = [c for c in getattr(owner, zone) if matches(c, filt, catalog)]
+            if not targets or not avail:
+                return
+            if len(avail) >= len(targets) * per_mon:
+                for m in targets:
+                    for _ in range(per_mon):
+                        card = next(c for c in getattr(owner, zone) if matches(c, filt, catalog))
+                        m.attached_energy.append(take(getattr(owner, zone), card.instance_id))
+            else:
+                can_fill = min(len(targets), len(avail) // per_mon)
+                if can_fill > 0:
+                    ask(state, Q.CHOOSE_POKEMON_TARGET, owner_id, '選擇要附加能量的備戰寶可夢',
+                        ids(targets), rule('ATTACH_EACH_BENCH_FINISH', player_id=owner_id,
+                                           zone=zone, filter=filt, per_mon=per_mon),
+                        can_fill, can_fill, side='own')
+            return
         _choose_cards(state, catalog, step)
+    elif op == 'ATTACH_EACH_BENCH_FINISH':
+        owner = state.players[step.get('player_id', pid)]
+        zone = step.get('zone', 'deck')
+        filt = step.get('filter', 'basic_energy')
+        per_mon = max(1, int(step.get('per_mon', 1)))
+        for mon_id in selected:
+            mon = owner.pokemon(mon_id)
+            for _ in range(per_mon):
+                card = next((c for c in getattr(owner, zone) if matches(c, filt, catalog)), None)
+                if card is None:
+                    break
+                mon.attached_energy.append(take(getattr(owner, zone), card.instance_id))
     elif op == 'SEARCH_DECK_MULTI':
         parts = step.get('parts') or []
         dest = step.get('destination', 'hand')
@@ -1018,10 +1102,19 @@ def run_effect(state: MatchState, catalog: CardCatalog, step: Json) -> None:
             max_take = min(len(chunk), int(step.get('take', 1)))
             min_take = 0 if step.get('optional') else max_take
         ask(state, Q.CHOOSE_CARDS, pid, '選牌加入手牌', options,
-            rule('TAKE_TOP', top=top_ids, rest=rest_mode, shuffle=(rest_mode == 'shuffle')),
+            rule('TAKE_TOP', top=top_ids, rest=rest_mode, shuffle=(rest_mode == 'shuffle'),
+                 destination=step.get('destination', 'hand'),
+                 source_mon_id=step.get('_source_mon_id')),
             min_take, max_take, zone='deck', filter='top')
     elif op == 'TAKE_TOP':
-        p.hand.extend(take(p.deck, ref) for ref in selected)
+        if step.get('destination') == 'attach_self' and step.get('source_mon_id'):
+            src_mon = next((m for m in p.board if m.instance_id == step['source_mon_id']), None)
+            if src_mon is not None:
+                src_mon.attached_energy.extend(take(p.deck, ref) for ref in selected)
+            else:
+                p.hand.extend(take(p.deck, ref) for ref in selected)
+        else:
+            p.hand.extend(take(p.deck, ref) for ref in selected)
         rest = [take(p.deck, ref) for ref in step['top'] if ref not in selected]
         rest_mode = step.get('rest') or ('shuffle' if step.get('shuffle') else 'bottom')
         if rest_mode == 'discard':
@@ -1158,12 +1251,74 @@ def run_effect(state: MatchState, catalog: CardCatalog, step: Json) -> None:
                 else:
                     owner.hand.append(top_card)
         state.enqueue(rule('KNOCK_OUT'))
+    elif op == 'DISCARD_SELF_ENERGY':
+        src_mon = next((m for m in p.board if m.instance_id == step.get('_source_mon_id')), None)
+        if src_mon is None:
+            return
+        filt = step.get('filter', 'energy')
+        cnt = int(step.get('count', 1))
+        eligible = [e for e in src_mon.attached_energy if matches(e, filt, catalog)]
+        if len(eligible) < cnt:
+            return
+        if step.get('then'):
+            state.enqueue(step['then'])
+        if len(eligible) == cnt:
+            for e in eligible:
+                p.discard.append(take(src_mon.attached_energy, e.instance_id))
+        else:
+            ask(state, Q.CHOOSE_CARDS, pid, f'選擇丟棄 {cnt} 個附加的能量', ids(eligible),
+                rule('DISCARD_SELF_ENERGY_FINISH', mon_id=src_mon.instance_id),
+                cnt, cnt, zone='attached_energy', filter=filt)
+    elif op == 'DISCARD_SELF_ENERGY_FINISH':
+        src_mon = next((m for m in p.board if m.instance_id == step.get('mon_id')), None)
+        if src_mon is not None:
+            for ref in selected:
+                p.discard.append(take(src_mon.attached_energy, ref))
+    elif op == 'BENCH_FROM_OPP_HAND':
+        filt = step.get('filter', 'basic')
+        state.event('REVEAL_OPP_HAND', player_id=pid, cards=[c.logical_card_key for c in opp.hand])
+        space = effective_max_bench(state, catalog, opp) - len(opp.bench)
+        eligible = [c for c in opp.hand if matches(c, filt, catalog)]
+        if not eligible or space <= 0:
+            return
+        ask(state, Q.CHOOSE_CARDS, pid, '選擇要放置於對手備戰區的基礎寶可夢', ids(eligible),
+            rule('BENCH_FROM_OPP_HAND_FINISH'), 0, min(len(eligible), space),
+            zone='opp_hand', filter=filt)
+    elif op == 'BENCH_FROM_OPP_HAND_FINISH':
+        for ref in selected:
+            opp.play_basic(take(opp.hand, ref), state.turn_number)
+        sync_bench_limits(state, catalog)
+    elif op == 'SELF_TO_TOP_DECK':
+        src_mon = next((m for m in p.board if m.instance_id == step.get('_source_mon_id')), None)
+        if src_mon is None:
+            return
+        mill_n = int(step.get('mill_bottom', 0))
+        if mill_n > 0 and p.deck:
+            k = min(mill_n, len(p.deck))
+            p.discard.extend(p.deck[-k:])
+            del p.deck[-k:]
+        was_active = src_mon is p.active
+        if was_active:
+            p.active = None
+        else:
+            p.bench.remove(src_mon)
+        p.discard.extend(src_mon.evolution_stack[:-1] + src_mon.attached_energy + src_mon.attached_tools)
+        p.deck.insert(0, src_mon.top)
+        sync_bench_limits(state, catalog)
+        if not p.board:
+            state.finish(opp.player_id, 'NO_POKEMON')
+        elif was_active and p.bench:
+            state.enqueue(rule('PROMOTE', player_id=pid))
+    elif op == 'REVEAL_OPP_HAND':
+        state.event('REVEAL_OPP_HAND', player_id=pid, cards=[c.logical_card_key for c in opp.hand])
     elif op == 'ATTACH_SELECTED':
         _attach_selected(state, catalog, step)
     elif op == 'ATTACH_TO_TARGET':
         owner = state.players[step.get('player_id', pid)]
         mon = owner.pokemon(selected[0])
         mon.attached_energy.extend(take(getattr(owner, step['zone']), ref) for ref in step['cards'])
+        if step.get('heal_target'):
+            _apply_heal(state, catalog, pid, mon, {'amount': int(step['heal_target'])})
         if step.get('damage_counters_on_target'):
             mon.damage_counters += int(step['damage_counters_on_target']) * len(step['cards'])
             state.enqueue(rule('KNOCK_OUT'))
@@ -1333,7 +1488,8 @@ def run_effect(state: MatchState, catalog: CardCatalog, step: Json) -> None:
         if step.get('coin') and not state.flip():
             return
         filt = step.get('filter', 'energy')
-        eligible = [e.instance_id for m in opp.board for e in m.attached_energy if matches(e, filt, catalog)]
+        mons = [opp.active] if (step.get('active_only') and opp.active) else ([] if step.get('active_only') else opp.board)
+        eligible = [e.instance_id for m in mons for e in m.attached_energy if matches(e, filt, catalog)]
         if not eligible:
             return
         max_n = min(int(step.get('count', 1)), len(eligible))
