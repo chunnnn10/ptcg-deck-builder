@@ -1,7 +1,7 @@
 import { $, abilities, action, asset, button, chip, clamp, conditions, el, element, face, handActions, handLabels,
     hpBar, options, other, ownSide, ruleBadges, toast } from './adapter.js';
 import { icon } from './icons.js';
-import { tilt } from './zoom.js';
+import { tilt, unplayableReason } from './zoom.js';
 import { browse } from './prompt_bridge.js';
 import { adjustCanvases } from './effects.js';
 
@@ -38,10 +38,71 @@ function place(node, board, x, y, scale = 1) {
     node.style.setProperty('--ui', scale);
     return node;
 }
+// H/I/J transparency: effective max HP from the server projection, falling back to printed HP.
+const numberValue = value => typeof value === 'number' && Number.isFinite(value) ? value : NaN;
+function hpMax(mon) {
+    const max = numberValue(mon?.max_hp);
+    if (max > 0) return max;
+    const base = numberValue(mon?.card?.hp);
+    return Number.isFinite(base) && base > 0 ? base : 0;
+}
+function hpBonus(mon) {
+    const bonus = numberValue(mon?.hp_bonus);
+    if (Number.isFinite(bonus)) return bonus;
+    const max = numberValue(mon?.max_hp);
+    const base = numberValue(mon?.card?.hp);
+    return Number.isFinite(max) && Number.isFinite(base) ? max - base : 0;
+}
+function hpTitle(mon) {
+    const base = numberValue(mon?.card?.hp);
+    const max = hpMax(mon);
+    const bonus = hpBonus(mon);
+    const parts = [`基礎 HP ${Number.isFinite(base) ? base : max}`];
+    if (bonus) parts.push(`最大 HP ${max}（${bonus > 0 ? '+' : ''}${bonus}）`);
+    for (const mod of Array.isArray(mon?.hp_modifiers) ? mon.hp_modifiers : []) {
+        if (!mod || typeof mod !== 'object') continue;
+        const delta = numberValue(mod.delta);
+        const source = [mod.source_name, mod.label && `【${mod.label}】`].filter(Boolean).join('');
+        if (source) parts.push(`${source}${Number.isFinite(delta) ? ` ${delta > 0 ? '+' : ''}${delta}` : ''}`);
+    }
+    return parts.join(' · ');
+}
+function hpBarFor(mon) {
+    const max = hpMax(mon);
+    const bar = hpBar({ ...mon, card: { ...mon.card, hp: max || mon.card.hp } });
+    const bonus = hpBonus(mon);
+    if (bonus) bar.append(el('em', 'hpBonus' + (bonus < 0 ? ' neg' : ''), (bonus > 0 ? '+' : '') + bonus));
+    bar.title = hpTitle(mon);
+    return bar;
+}
+const LOCK_LABELS = { item: '物品卡', supporter: '支援者卡', stadium: '競技場卡' };
+function lockEntries(view) {
+    const locks = view?.locks;
+    if (!locks || typeof locks !== 'object') return [];
+    const rows = [];
+    for (const key of Object.keys(LOCK_LABELS)) {
+        const lock = locks[key];
+        if (!lock || typeof lock !== 'object' || lock.active === false) continue;
+        const source = typeof lock.source_name === 'string' ? lock.source_name.trim() : '';
+        rows.push({ key, text: `🔒 本回合封鎖${LOCK_LABELS[key]}${source ? `（${source}）` : ''}` });
+    }
+    return rows;
+}
+function lockBarFor(panel) {
+    let bar = panel.querySelector('.lockBar');
+    if (!bar) {
+        bar = el('div', 'lockBar');
+        bar.setAttribute('role', 'status');
+        const anchor = panel.querySelector('#resources');
+        if (anchor) panel.insertBefore(bar, anchor);
+        else panel.append(bar);
+    }
+    return bar;
+}
 function overlays(mon, ready, lead, x, y, w, board) {
     const h = w * 1.29, scale = Math.min(1, Math.max(.72, w / (lead ? 138 : 106)));
     const add = (node, dx, dy, sc = scale) => $('tags').append(place(node, board, x + dx, y + dy, sc));
-    if (lead || mon.total_damage) add(hpBar(mon), 0, -h * .51);
+    if (lead || mon.total_damage) add(hpBarFor(mon), 0, -h * .51);
     if (mon.total_damage) add(el('span', 'dmgCounter' + (lead ? '' : ' benchDmg'), mon.total_damage), w * .4, -h * .32);
     if (ready) {
         const badge = el('span', 'abReady');
@@ -79,7 +140,7 @@ function pokemon(field, mon, lead, side, pos, board, ui) {
     const ready = abilities(ui.match, mon).length > 0;
     const attack = !side && lead && action(ui.match, 'DECLARE_ATTACK');
     const cls = `piece ${team} ${lead ? 'lead active-slot' : 'bench bench-slot'}`;
-    const b = button('', () => ui.clickMon(mon), cls, `${card.name}，${lead ? '戰鬥' : '備戰'}寶可夢，剩餘 ${mon.remaining_hp} HP`);
+    const b = button('', () => ui.clickMon(mon), cls, `${card.name}，${lead ? '戰鬥' : '備戰'}寶可夢，剩餘 ${mon.remaining_hp}/${hpMax(mon)} HP`);
     b.dataset.instanceId = id;
     b.classList.toggle('playable', Boolean(ready || attack));
     for (const condition of mon.special_conditions) if (conditions[condition]) b.classList.add('cond-' + conditions[condition][1]);
@@ -94,7 +155,7 @@ function pokemon(field, mon, lead, side, pos, board, ui) {
     const marks = ruleBadges(card).filter(mark => mark !== 'ACE SPEC');
     b.append(face(card, lead || marks.length));
     if (marks.length) {
-        const labels = { RADIANT: '光輝', TERA: '太晶' };
+        const labels = { RADIANT: '光輝', TERA: '太晶', MEGA: '超級進化' };
         b.append(el('span', 'rule-badge', marks.map(v => labels[v] || v).join(' / ')));
     }
     field.append(table(b, board, x, y, w, pitch, lead ? 18 : 0));
@@ -204,7 +265,14 @@ function hand(player, opponent, board, ui) {
         const card = player.hand?.[i];
         const d = i - (n - 1) / 2;
         const acts = card ? handActions(ui.match, card) : [];
-        const b = card ? button('', () => ui.clickHand(card), 'hand-item', card.name) : el('span', 'hand-item');
+        const b = card ? button('', () => {
+            const acts = handActions(ui.match, card);
+            if (!acts.length && !ui.onBoard) {
+                const reason = unplayableReason(card, ui.match);
+                if (reason) toast(reason);
+            }
+            ui.clickHand(card);
+        }, 'hand-item', card.name) : el('span', 'hand-item');
         const spread = rail ? Math.max(w * .8, 56) : gap;
         b.style.width = (i === n - 1 ? w : spread) + 'px';
         b.style.left = i * spread + 'px';
@@ -214,7 +282,14 @@ function hand(player, opponent, board, ui) {
         b.append(face(card, Boolean(card)));
         if (card) {
             b.dataset.instanceId = card.instance_id;
-            b.title = `${card.name} · 右鍵或長按檢視`;
+            b.title = card.support_status === 'unimplemented'
+                ? `${card.name} · 效果尚未實裝 · 右鍵或長按檢視`
+                : `${card.name} · 右鍵或長按檢視`;
+            if (card.support_status === 'unimplemented') {
+                const flag = el('span', 'supportFlag', '未實裝');
+                flag.title = '此卡效果尚未實裝，目前僅支援基礎卡面與印刷傷害';
+                b.append(flag);
+            }
             b.oncontextmenu = e => { e.preventDefault(); ui.inspect(card, null, ui.clickHand); };
             b.onkeydown = e => { if (e.key === 'i') ui.inspect(card, null, ui.clickHand); };
             if (acts.length) {
@@ -333,6 +408,14 @@ export function renderStage(ui) {
         n.setAttribute('aria-label', title + (spent ? '已用' : '未用'));
         return n;
     }));
+    const lockBar = lockBarFor(panel);
+    const locks = lockEntries(view);
+    lockBar.replaceChildren(...locks.map(lock => {
+        const node = el('span', 'lockChip', lock.text);
+        node.dataset.lock = lock.key;
+        return node;
+    }));
+    lockBar.hidden = !locks.length;
     $('viewers').hidden = mode !== 'hotseat';
     for (const b of $('viewers').children) b.setAttribute('aria-pressed', b.dataset.viewer === (match.viewer_player_id || 'spectator'));
     $('redeal-btn').hidden = mode !== 'solo_practice';
