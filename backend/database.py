@@ -261,6 +261,7 @@ def _verify(cursor, bundle):
         'regulation_state': 'id,version,updated_at',
         'ai_embedding_cursors': 'source_key,last_key,regulation_version,model,completed_at,updated_at',
         'data_health_reports': 'id,trigger,needs_repair,acknowledged,repair_started,data_generation,probes_json,repair_plan_json',
+        'battle_matches': 'match_id,mode,auto_step_bot,version,phase,state_json,created_at,updated_at,expires_at',
     }.items():
         cursor.execute(f'SELECT {columns} FROM {table} LIMIT 0')
     for index in ('uq_current_logic','uq_card_promotion','idx_identity_pending','uq_update_job_slot','uq_update_job_idempotency','uq_deck_search_index_deck_card',
@@ -268,7 +269,7 @@ def _verify(cursor, bundle):
                   'idx_imported_decks_detail_status','idx_shop_detail_queue_state_updated','idx_dsi_staging_gen_deck',
                   'idx_limitless_deck_cards_gen','idx_limitless_snapshots_status','idx_limitless_entries_active',
                   'idx_format_brief_revisions_key','uq_document_revision','uq_share_source','idx_shares_by_document',
-                  'idx_share_code_upper','uq_share_revision','uq_workspace_request'):
+                  'idx_share_code_upper','uq_share_revision','uq_workspace_request','idx_battle_matches_expires_at'):
         cursor.execute('SELECT 1 FROM pg_index WHERE indexrelid=%s::regclass AND indisvalid', (index,))
         if not cursor.fetchone():
             raise RuntimeError(f'Missing required index {index}')

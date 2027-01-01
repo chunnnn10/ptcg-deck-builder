@@ -47,7 +47,7 @@ point the reverse proxy at that port.
 ```bash
 journalctl -u ptcg-autodeploy -n 30 --no-pager
 cat "$(sed -n 's/^STATE_DIR=//p' /etc/ptcg-autodeploy.env)/deployed_sha"
-curl -sS http://127.0.0.1:5577/api/battle/demo-decks | python3 -c "import json,sys; print(json.load(sys.stdin)['catalog'])"
+curl -sS http://127.0.0.1:5577/api/battle/demo-decks | python3 -c "import json,sys; d=json.load(sys.stdin); print(d['match_store'], d['catalog'])"
 ```
 
 ## Notes

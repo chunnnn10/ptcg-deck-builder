@@ -76,16 +76,16 @@ class CoordinationTests(unittest.TestCase):
     def test_bundle_and_sync_use_all_versions_not_filename_lists(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory)
-            for version in reversed(range(1, 11)):
+            for version in reversed(range(1, 12)):
                 (path / f'{version:03d}_example.sql').write_text('BEGIN; SELECT 1; COMMIT;')
             ordered = bundle.migrations(path)
             self.assertEqual(list(ordered), sorted(ordered))
-            self.assertEqual(len(ordered), 10)
-            (path / '010_example.sql').unlink()
+            self.assertEqual(len(ordered), 11)
+            (path / '011_example.sql').unlink()
             with self.assertRaisesRegex(RuntimeError, 'Incomplete'):
                 bundle.migrations(path)
-            (path / '010_example.sql').write_text('BEGIN; SELECT 1; COMMIT;')
             (path / '011_example.sql').write_text('BEGIN; SELECT 1; COMMIT;')
+            (path / '012_example.sql').write_text('BEGIN; SELECT 1; COMMIT;')
             (path / '006_example.sql').unlink()
             with self.assertRaisesRegex(RuntimeError, '006'):
                 bundle.migrations(path)

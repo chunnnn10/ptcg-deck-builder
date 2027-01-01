@@ -699,6 +699,208 @@ class WorkspaceDecksPostgres16Tests(unittest.TestCase):
                 self.assertEqual(reloaded_resp.status_code, 200, reloaded_resp.get_json())
                 self.assertEqual(reloaded_resp.get_json()['view']['phase'], 'SETUP_ACTIVE')
 
+    def test_postgres_match_store_cross_worker_persistence_concurrency_and_ttl(self):
+        from concurrent.futures import ThreadPoolExecutor
+
+        worker_a = api.BattleMatchService()
+        worker_b = api.BattleMatchService()
+        self.assertEqual(worker_a.store_kind, 'postgres')
+        self.assertEqual(worker_b.store_kind, 'postgres')
+        self.assertEqual(worker_a.demo_decks()['match_store'], 'postgres')
+
+        # 1. Worker A creates a match; Worker B (fresh process state) reads & advances it.
+        created = worker_a.create_match({'mode': 'pve', 'seed': 7, 'auto_step_bot': False})
+        mid = created['match_id']
+        self.assertEqual(created['view']['phase'], 'SETUP_ACTIVE')
+        self.assertNotIn(mid, worker_a._matches)
+        self.assertNotIn(mid, worker_b._matches)
+
+        fetched = worker_b.get_match(mid, 'P1')
+        self.assertEqual(fetched['match_id'], mid)
+        self.assertEqual(fetched['view']['version'], created['view']['version'])
+
+        prompt = next(a for a in fetched['legal_actions'] if a['type'] == 'RESPOND_PROMPT')
+        pick_active = {'type': 'RESPOND_PROMPT', 'prompt_id': prompt['prompt_id'],
+                       'selection': [prompt['options'][0]['id']]}
+        after_pick = worker_b.apply_action(mid, {
+            'player_id': 'P1', 'version': fetched['view']['version'],
+            'command': pick_active, 'auto_step_bot': False,
+        })
+        self.assertGreater(after_pick['view']['version'], fetched['view']['version'])
+
+        # 2. Worker A continues the same match (bot_step + concurrent stale-version guard).
+        if after_pick['status']['bot_pending']:
+            after_pick = worker_a.bot_step(mid, {'max_steps': 5})
+        cur_version = after_pick['view']['version']
+
+        # Concurrent duplicate concede/action across both workers: exactly 1 succeeds, others get stale_version.
+        concede_body = {'player_id': 'P1', 'version': cur_version, 'command': {'type': 'CONCEDE'}}
+
+        def race(i):
+            svc = worker_a if i % 2 == 0 else worker_b
+            try:
+                res = svc.apply_action(mid, concede_body)
+                return ('ok', res['view']['phase'])
+            except api.BattleError as exc:
+                return ('err', exc.code)
+
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            outcomes = list(pool.map(race, range(6)))
+        self.assertEqual(outcomes.count(('ok', 'GAME_OVER')), 1, outcomes)
+        self.assertEqual(outcomes.count(('err', 'stale_version')), 5, outcomes)
+
+        # 3. Replay exported from Worker B verifies cleanly on Worker A.
+        replay_data = worker_b.get_replay(mid)
+        verified = worker_a.verify_replay({
+            'replay': replay_data['replay'],
+            'expected_state_hash': replay_data['state_hash'],
+        })
+        self.assertTrue(verified['ok'] and verified['verified_hash_match'])
+
+        # 4. Expired matches return 404 not_found and are swept on subsequent create_match.
+        with closing(self.database.get_db_connection()) as conn:
+            cur = conn.cursor()
+            cur.execute(
+                "UPDATE battle_matches SET expires_at = CURRENT_TIMESTAMP - INTERVAL '5 seconds' WHERE match_id = %s",
+                (mid,),
+            )
+            conn.commit()
+        with self.assertRaises(api.BattleError) as err:
+            worker_a.get_match(mid, 'P1')
+        self.assertEqual(err.exception.code, 'not_found')
+
+        worker_a._postgres_store._last_sweep = 0.0
+        fresh = worker_a.create_match({'mode': 'pve', 'seed': 8, 'auto_step_bot': False})
+        self.assertEqual(fresh['view']['phase'], 'SETUP_ACTIVE')
+        with closing(self.database.get_db_connection()) as conn:
+            cur = conn.cursor()
+            cur.execute('SELECT match_id FROM battle_matches WHERE match_id = %s', (mid,))
+            self.assertIsNone(cur.fetchone())
+
+        # 5. Explicit memory override works even when DATABASE_URL is configured.
+        with patch.dict(os.environ, PTCG_BATTLE_MATCH_STORE='memory'):
+            mem_svc = api.BattleMatchService(max_matches=2)
+            self.assertEqual(mem_svc.store_kind, 'memory')
+            mem_match = mem_svc.create_match({'seed': 9})
+            self.assertIn(mem_match['match_id'], mem_svc._matches)
+
+    def test_gunicorn_two_workers_zero_cross_worker_404(self):
+        import importlib.util
+        import socket
+        import time
+        import urllib.error
+        import urllib.request
+
+        gunicorn_bin = shutil.which('gunicorn')
+        if gunicorn_bin:
+            cmd_prefix = [gunicorn_bin]
+        elif importlib.util.find_spec('gunicorn') is not None:
+            cmd_prefix = [sys.executable, '-m', 'gunicorn']
+        else:
+            self.skipTest('gunicorn not installed')
+
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.bind(('127.0.0.1', 0))
+            port = s.getsockname()[1]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            wsgi = Path(tmp) / 'wsgi_repro.py'
+            wsgi.write_text(
+                "import os, sys\n"
+                f"sys.path.insert(0, {str(BACKEND)!r})\n"
+                "from flask import Flask\n"
+                "import battle_api\n"
+                "app = Flask(__name__)\n"
+                "app.register_blueprint(battle_api.battle_bp)\n"
+                "@app.after_request\n"
+                "def _pid(resp):\n"
+                "    resp.headers['X-Worker-Pid'] = str(os.getpid())\n"
+                "    return resp\n",
+                encoding='utf-8',
+            )
+            env = os.environ.copy()
+            env['DATABASE_URL'] = self.dsn
+            env['SECRET_KEY'] = 'test_v2_secret_key_0123456789_ABCDEFGHIJ'
+            env['SECURITY_PASSWORD_SALT'] = 'test_v2_salt_0123456789_ABCDEFGHIJKLMNO'
+            env['PTCG_BATTLE_REMOTE_ART'] = '0'
+            proc = subprocess.Popen(
+                [*cmd_prefix, '--chdir', tmp, '--bind', f'127.0.0.1:{port}',
+                 '--workers', '2', '--threads', '8', '--timeout', '60', 'wsgi_repro:app'],
+                env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            )
+            try:
+                base = f'http://127.0.0.1:{port}'
+                for _ in range(60):
+                    if proc.poll() is not None:
+                        _, err = proc.communicate(timeout=5)
+                        self.fail(f'gunicorn exited early: {err}')
+                    try:
+                        with urllib.request.urlopen(f'{base}/api/battle/demo-decks', timeout=2) as r:
+                            if r.status == 200:
+                                demo = json.loads(r.read().decode())
+                                self.assertEqual(demo['match_store'], 'postgres')
+                                break
+                    except Exception:
+                        time.sleep(0.2)
+                else:
+                    self.fail('gunicorn did not become ready in time')
+
+                def post(path, payload):
+                    req = urllib.request.Request(
+                        base + path,
+                        data=json.dumps(payload).encode('utf-8'),
+                        headers={'Content-Type': 'application/json', 'Connection': 'close'},
+                        method='POST',
+                    )
+                    with urllib.request.urlopen(req, timeout=5) as resp:
+                        return resp.status, resp.headers.get('X-Worker-Pid'), json.loads(resp.read().decode())
+
+                worker_pids = set()
+                cross_worker_hits = 0
+                for seed in range(1, 21):
+                    st1, pid1, created = post('/api/battle/matches', {
+                        'mode': 'pve', 'seed': seed, 'auto_step_bot': False,
+                    })
+                    self.assertEqual(st1, 200)
+                    worker_pids.add(pid1)
+                    prompt = next(a for a in created['legal_actions'] if a['type'] == 'RESPOND_PROMPT')
+                    st2, pid2, acted = post(f"/api/battle/matches/{created['match_id']}/actions", {
+                        'player_id': 'P1',
+                        'version': created['view']['version'],
+                        'command': {
+                            'type': 'RESPOND_PROMPT',
+                            'prompt_id': prompt['prompt_id'],
+                            'selection': [prompt['options'][0]['id']],
+                        },
+                        'auto_step_bot': False,
+                    })
+                    self.assertEqual(st2, 200)
+                    worker_pids.add(pid2)
+                    if pid1 != pid2:
+                        cross_worker_hits += 1
+                    self.assertGreater(acted['view']['version'], created['view']['version'])
+
+                self.assertGreaterEqual(len(worker_pids), 2, f'Expected both workers active, saw {worker_pids}')
+                # Unknown match still yields clean 404 not_found
+                req = urllib.request.Request(f'{base}/api/battle/matches/does-not-exist',
+                                             headers={'Connection': 'close'})
+                with self.assertRaises(urllib.error.HTTPError) as http_err:
+                    urllib.request.urlopen(req, timeout=5)
+                self.assertEqual(http_err.exception.code, 404)
+                body = json.loads(http_err.exception.read().decode())
+                self.assertEqual(body['code'], 'not_found')
+            finally:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=5)
+                if proc.stdout:
+                    proc.stdout.close()
+                if proc.stderr:
+                    proc.stderr.close()
+
 
 class HygieneAndBridgeTests(unittest.TestCase):
     def test_pure_stdlib_python_S_and_py_compile(self):

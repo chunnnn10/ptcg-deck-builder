@@ -85,10 +85,12 @@ async function verifyReplayData(file, output) {
 }
 
 $('verify').onclick = () => {
+    if (!match) return;
     run(async () => verifyReplayData(await request(`${matchUrl()}/replay`), $('verification')));
 };
 
 $('export').onclick = () => {
+    if (!match) return;
     run(async () => {
         const data = await request(`${matchUrl()}/replay`);
         const blob = new Blob([JSON.stringify(data.replay, null, 2)], { type: 'application/json' });
@@ -117,6 +119,37 @@ const matchUrl = () => `${API}/matches/${match.match_id}`;
 const autoStep = mode => ['pve', 'solo_practice'].includes(mode) && aiSpeed === 'instant';
 const viewer = () => match.viewer_player_id || 'spectator';
 const readView = (pid = viewer()) => request(`${matchUrl()}?viewer=${pid}`);
+function showLobby() {
+    pause();
+    stopEffects();
+    clearPrompt();
+    if ($('settings').open) $('settings').close();
+    closeDrawer();
+    $('notice').hidden = $('modal-error').hidden = true;
+    $('stage').hidden = true;
+    $('lobby').hidden = false;
+    $('resume').hidden = !match;
+}
+function showExpiredNotice(message) {
+    pause();
+    stopEffects();
+    clearPrompt();
+    if ($('settings').open) $('settings').close();
+    closeDrawer();
+    match = null;
+    ui = null;
+    $('resume').hidden = true;
+    $('modal-error').hidden = true;
+    const notice = $('notice');
+    notice.replaceChildren(el('span', 'notice-text', message || '對局不存在或已過期，請開始新對局。'));
+    const actions = el('div', 'notice-actions');
+    if (lastSetup) {
+        actions.append(button('重新開始對局', () => startNewMatch(true), 'btn primary'));
+    }
+    actions.append(button('返回大廳', showLobby, 'btn'));
+    notice.append(actions);
+    notice.hidden = false;
+}
 async function run(task) {
     if (busy) return;
     busy = true;
@@ -125,19 +158,23 @@ async function run(task) {
     try {
         await task();
     } catch (error) {
-        const alert = $($('modal').open ? 'modal-error' : 'notice');
-        if ($('settings').open) $('settings').close();
-        closeDrawer();
-        alert.textContent = error.message;
-        alert.hidden = false;
-        pause();
+        if (error.status === 404 && error.code === 'not_found') {
+            showExpiredNotice(error.message);
+        } else {
+            const alert = $($('modal').open ? 'modal-error' : 'notice');
+            if ($('settings').open) $('settings').close();
+            closeDrawer();
+            alert.replaceChildren(error.message);
+            alert.hidden = false;
+            pause();
+        }
     } finally {
         busy = false;
         document.body.removeAttribute('aria-busy');
     }
 }
 function submit(command) {
-    if (!command || busy) return;
+    if (!command || busy || !match) return;
     if (command.type === 'RESPOND_PROMPT') {
         if (command.prompt_id !== action(match, 'RESPOND_PROMPT')?.prompt_id) return;
     } else if (!match.legal_actions.includes(command)) return;
@@ -277,7 +314,7 @@ function pause() {
     $('play').textContent = '播放';
 }
 function botStep(maxSteps) {
-    if (busy || !match.status.bot_pending || $('stage').hidden) return;
+    if (busy || !match?.status.bot_pending || $('stage').hidden) return;
     clearTimeout(botTimer);
     run(async () => {
         const next = await request(`${matchUrl()}/bot-step`, { max_steps: maxSteps });
@@ -297,30 +334,25 @@ function scheduleBot() {
     }, SPEED_MS[aiSpeed]);
 }
 function skipAiTurn() { botStep(40); }
-for (const b of $('viewers').children) b.onclick = () => run(async () => render(await readView(b.dataset.viewer)));
-$('refresh').onclick = () => run(async () => render(await readView()));
+for (const b of $('viewers').children) b.onclick = () => { if (match) run(async () => render(await readView(b.dataset.viewer))); };
+$('refresh').onclick = () => { if (match) run(async () => render(await readView())); };
 $('step').onclick = () => { pause(); botStep(1); };
 $('play').onclick = () => {
     if (playing) return pause();
-    if (busy || !match.status.bot_pending) return;
+    if (busy || !match?.status.bot_pending) return;
     playing = true;
     $('play').textContent = '暫停';
     botStep(1);
 };
 $('start').onclick = () => startNewMatch();
 $('redeal-btn').onclick = () => startNewMatch(true);
-$('back-lobby').onclick = () => {
-    pause();
-    stopEffects();
-    $('settings').close();
-    $('stage').hidden = true;
-    $('lobby').hidden = $('resume').hidden = false;
-};
-$('resume').onclick = () => run(async () => render(await readView()));
+$('back-lobby').onclick = showLobby;
+$('resume').onclick = () => { if (match) run(async () => render(await readView())); };
 $('mobile-inspector-btn').onclick = $('tab-log').onclick = log;
 $('settings-btn').onclick = () => { $('concede').textContent = '投降'; $('settings').showModal(); };
 $('close-settings').onclick = () => $('settings').close();
 $('concede').onclick = () => {
+    if (!match) return;
     if ($('concede').textContent !== '確認投降') $('concede').textContent = '確認投降';
     else submit(action(match, 'CONCEDE'));
 };

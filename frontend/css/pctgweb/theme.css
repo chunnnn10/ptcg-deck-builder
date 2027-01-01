@@ -13,7 +13,10 @@ button:focus-visible,a:focus-visible,input:focus-visible{outline:3px solid var(-
 .btn.primary,.modes label:has(:checked),#mode-bar [aria-pressed=true],#speed-control [aria-pressed=true]{color:#322009;background:linear-gradient(175deg,#fff3c9,#efbf63 70%,#e8a83b);border:1px solid #ffebba;box-shadow:0 3px 0 #956534,0 6px 24px #e6ad3f29}
 .btn:hover,.deck-list-btn:hover,.source-tab:hover{filter:brightness(1.22);border-color:var(--aurum)}
 .btn:disabled,.confirm:disabled{opacity:.5}
-#notice,#modal-error{position:fixed;bottom:4%;left:50%;translate:-50%;padding:12px 20px;background:#7f1d1d;color:white;border:1px solid #ffa6aa;border-radius:12px;white-space:pre-line;z-index:201}
+#notice,#modal-error{position:fixed;bottom:4%;left:50%;translate:-50%;max-width:min(460px,calc(100vw - 24px));padding:12px 20px;background:#7f1d1d;color:white;border:1px solid #ffa6aa;border-radius:12px;white-space:pre-line;z-index:201;display:flex;flex-direction:column;align-items:center;gap:10px;text-align:center;box-shadow:0 12px 32px #00000080}
+#notice[hidden],#modal-error[hidden]{display:none}
+#notice .notice-actions{display:flex;flex-wrap:wrap;justify-content:center;gap:8px;width:100%}
+#notice .notice-actions .btn{min-height:40px;padding:7px 14px}
 #lobby{width:min(1140px,94%);margin:auto;min-height:100%;display:flex;flex-direction:column;justify-content:center;gap:20px;padding:clamp(14px,4vh,48px) 0 20px;isolation:isolate}
 #lobby:before,#lobby:after{content:'';position:fixed;inset:0;z-index:-1;pointer-events:none}
 #lobby:before{background:linear-gradient(180deg,#030b19cc,#060f1eee 76%),url(/assets/pctgweb/arena-bg.webp) center/cover}

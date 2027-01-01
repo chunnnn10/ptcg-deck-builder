@@ -1,6 +1,9 @@
-"""Local battle sandbox. Only the adapter at the end of this file needs Flask.
+"""Battle Arena server-authoritative API. Only the adapter at the end needs Flask.
 
-Matches live in one process (use one worker with threads, or worker affinity).
+When PostgreSQL (DATABASE_URL) is configured, match state persists in the shared
+``battle_matches`` table with row-level + optimistic version locking so requests
+can safely land on any Gunicorn worker and survive restarts. Without a database
+(local tests / pure-stdlib sandbox), matches fall back to an in-memory store.
 The unguessable match ID is the capability to play a local table, not a login.
 Hotseat and bot exhibitions intentionally allow inspecting unfinished replays.
 """
@@ -18,6 +21,7 @@ import re
 import secrets
 import sys
 import threading
+import time
 
 if __package__:
     from . import battle_engine as core
@@ -46,6 +50,8 @@ DEMO_COVER_NAMES = {
 BOTS = {'pve': ('P2',), 'hotseat': (), 'bot_vs_bot': ('P1', 'P2'), 'solo_practice': ('P2',)}
 MAX_STEPS = 200
 MAX_COMMANDS = 1000
+DEFAULT_MATCH_TTL_SECONDS = 21600  # 6 hours for active matches
+DEFAULT_FINISHED_MATCH_TTL_SECONDS = 3600  # 1 hour after GAME_OVER (for replay export/verify)
 _TW_IMG_RE = re.compile(r'tw\d+\.(?:png|jpg|jpeg|webp)$', re.I)
 
 
@@ -169,8 +175,45 @@ class _Match:
     users: int = 0  # includes queued requests; don't evict a table in use
 
 
-class BattleMatchService:
-    """JSON-in, JSON-out service. A table lock covers each human + AI transaction."""
+def _positive_int_env(name: str, default: int) -> int:
+    raw = (os.environ.get(name) or '').strip()
+    if not raw:
+        return default
+    try:
+        value = int(raw)
+        return value if value > 0 else default
+    except ValueError:
+        return default
+
+
+def _is_db_configured() -> bool:
+    """Check whether PostgreSQL is configured without eagerly importing psycopg2/database."""
+    cfg_mod = sys.modules.get('config') or sys.modules.get('backend.config')
+    if cfg_mod is not None:
+        val = getattr(cfg_mod, 'DATABASE_URL', None)
+        return isinstance(val, str) and bool(val.strip())
+    return bool((os.environ.get('DATABASE_URL') or '').strip())
+
+
+def _serialize_stored_state(state: core.MatchState) -> str:
+    return json.dumps(core.serialize_state(state), ensure_ascii=False, separators=(',', ':'), allow_nan=False)
+
+
+def _deserialize_stored_state(raw) -> core.MatchState:
+    try:
+        return core.deserialize_state(raw)
+    except (ValueError, KeyError, TypeError, AttributeError) as exc:
+        raise BattleError('not_found', '對局資料已失效或格式不相容，請開始新對局。') from exc
+
+
+def _is_db_transient_error(exc: BaseException) -> bool:
+    return type(exc).__name__ in ('OperationalError', 'InterfaceError')
+
+
+class InMemoryMatchStore:
+    """Process-local bounded LRU store for tests and database-free sandboxes."""
+
+    kind = 'memory'
 
     def __init__(self, max_matches: int = 128):
         if type(max_matches) is not int or max_matches < 1:
@@ -178,12 +221,275 @@ class BattleMatchService:
         self.max_matches = max_matches
         self._matches: OrderedDict[str, _Match] = OrderedDict()
         self._lock = threading.Lock()
+
+    def create(self, match: _Match) -> None:
+        with self._lock:
+            if len(self._matches) >= self.max_matches:
+                # OrderedDict breaks ties by least recent access.
+                idle = (key for key, m in self._matches.items() if not m.users)
+                victim = min(idle, key=lambda k: self._matches[k].state.phase != core.Phase.GAME_OVER,
+                             default=None)
+                if victim is None:
+                    raise BattleError('busy', '目前所有對局都在處理操作，請稍後再試。')
+                del self._matches[victim]
+            self._matches[match.state.match_id] = match
+
+    @contextmanager
+    def session(self, match_id: str, *, mutate: bool, engine_factory):
+        del mutate, engine_factory
+        with self._lock:
+            match = self._matches.get(match_id)
+            if not match:
+                raise BattleError('not_found', '對局不存在或已過期，請開始新對局。')
+            self._matches.move_to_end(match_id)
+            match.users += 1
+        try:
+            with match.lock:
+                orig_state = match.state
+                try:
+                    yield match
+                except BaseException:
+                    match.state = orig_state
+                    raise
+        finally:
+            with self._lock:
+                match.users -= 1
+
+
+class PostgresMatchStore:
+    """Cross-worker persistent match store backed by PostgreSQL ``battle_matches``."""
+
+    kind = 'postgres'
+
+    def __init__(self, conn_factory=None, *, ttl_seconds: int | None = None,
+                 finished_ttl_seconds: int | None = None, sweep_interval_seconds: float = 60.0):
+        self._conn_factory = conn_factory or _get_db_connection
+        self._ttl_seconds = ttl_seconds
+        self._finished_ttl_seconds = finished_ttl_seconds
+        self._sweep_interval = max(0.0, float(sweep_interval_seconds))
+        self._last_sweep = 0.0
+        self._sweep_lock = threading.Lock()
+
+    def _ttl_for(self, phase: core.Phase) -> int:
+        if phase == core.Phase.GAME_OVER:
+            return (self._finished_ttl_seconds if self._finished_ttl_seconds is not None
+                    else _positive_int_env('PTCG_BATTLE_MATCH_FINISHED_TTL_SECONDS', DEFAULT_FINISHED_MATCH_TTL_SECONDS))
+        return (self._ttl_seconds if self._ttl_seconds is not None
+                else _positive_int_env('PTCG_BATTLE_MATCH_TTL_SECONDS', DEFAULT_MATCH_TTL_SECONDS))
+
+    def _connect(self):
+        conn = self._conn_factory()
+        if not conn:
+            raise BattleError('store_unavailable', '對局儲存服務暫時不可用，請稍後再試。')
+        return conn
+
+    def _maybe_sweep(self, cur) -> None:
+        now = time.monotonic()
+        with self._sweep_lock:
+            if self._last_sweep and (now - self._last_sweep) < self._sweep_interval:
+                return
+            self._last_sweep = now
+        cur.execute('DELETE FROM battle_matches WHERE expires_at <= CURRENT_TIMESTAMP')
+
+    def create(self, match: _Match) -> None:
+        payload = _serialize_stored_state(match.state)
+        ttl = self._ttl_for(match.state.phase)
+        version = len(match.state.command_log)
+        conn = self._connect()
+        try:
+            cur = conn.cursor()
+            self._maybe_sweep(cur)
+            cur.execute(
+                """
+                INSERT INTO battle_matches (match_id, mode, auto_step_bot, version, phase, state_json, expires_at)
+                VALUES (%s, %s, %s, %s, %s, %s::jsonb, CURRENT_TIMESTAMP + (%s * INTERVAL '1 second'))
+                """,
+                (match.state.match_id, match.mode, bool(match.auto_step_bot), version,
+                 match.state.phase.value, payload, ttl),
+            )
+            conn.commit()
+        except BattleError:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+            raise
+        except Exception as exc:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+            if _is_db_transient_error(exc):
+                raise BattleError('store_unavailable', '對局儲存服務暫時不可用，請稍後再試。') from exc
+            raise
+        finally:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+    @contextmanager
+    def session(self, match_id: str, *, mutate: bool, engine_factory):
+        conn = self._connect()
+        if not mutate:
+            try:
+                cur = conn.cursor()
+                cur.execute(
+                    """
+                    SELECT mode, auto_step_bot, version, phase, state_json,
+                           EXTRACT(EPOCH FROM (expires_at - CURRENT_TIMESTAMP)) AS remaining_seconds
+                    FROM battle_matches
+                    WHERE match_id = %s AND expires_at > CURRENT_TIMESTAMP
+                    """,
+                    (match_id,),
+                )
+                row = cur.fetchone()
+                if not row:
+                    conn.rollback()
+                    raise BattleError('not_found', '對局不存在或已過期，請開始新對局。')
+                state = _deserialize_stored_state(row['state_json'])
+                ttl = self._ttl_for(state.phase)
+                remaining = row.get('remaining_seconds')
+                if remaining is not None and float(remaining) < ttl * 0.5:
+                    cur.execute(
+                        """
+                        UPDATE battle_matches
+                        SET expires_at = CURRENT_TIMESTAMP + (%s * INTERVAL '1 second')
+                        WHERE match_id = %s AND expires_at > CURRENT_TIMESTAMP
+                        """,
+                        (ttl, match_id),
+                    )
+                    conn.commit()
+                else:
+                    conn.rollback()
+                match = _Match(str(row['mode']), state, bool(row['auto_step_bot']), engine_factory())
+            except BattleError:
+                try:
+                    conn.rollback()
+                except Exception:
+                    pass
+                raise
+            except Exception as exc:
+                try:
+                    conn.rollback()
+                except Exception:
+                    pass
+                if _is_db_transient_error(exc):
+                    raise BattleError('store_unavailable', '對局儲存服務暫時不可用，請稍後再試。') from exc
+                raise
+            finally:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+            yield match
+            return
+
+        try:
+            cur = conn.cursor()
+            try:
+                cur.execute(
+                    """
+                    SELECT mode, auto_step_bot, version, phase, state_json
+                    FROM battle_matches
+                    WHERE match_id = %s AND expires_at > CURRENT_TIMESTAMP
+                    FOR UPDATE
+                    """,
+                    (match_id,),
+                )
+            except Exception as exc:
+                if getattr(exc, 'pgcode', None) == '55P03':
+                    raise BattleError('busy', '目前對局正在處理操作，請稍後再試。') from exc
+                raise
+            row = cur.fetchone()
+            if not row:
+                raise BattleError('not_found', '對局不存在或已過期，請開始新對局。')
+            state = _deserialize_stored_state(row['state_json'])
+            expected_version = int(row['version'])
+            match = _Match(str(row['mode']), state, bool(row['auto_step_bot']), engine_factory())
+            yield match
+            new_version = len(match.state.command_log)
+            ttl = self._ttl_for(match.state.phase)
+            if new_version != expected_version or match.state is not state:
+                payload = _serialize_stored_state(match.state)
+                cur.execute(
+                    """
+                    UPDATE battle_matches
+                    SET version = %s,
+                        phase = %s,
+                        state_json = %s::jsonb,
+                        updated_at = CURRENT_TIMESTAMP,
+                        expires_at = CURRENT_TIMESTAMP + (%s * INTERVAL '1 second')
+                    WHERE match_id = %s AND version = %s
+                    """,
+                    (new_version, match.state.phase.value, payload, ttl, match_id, expected_version),
+                )
+                if cur.rowcount != 1:
+                    raise BattleError('stale_version', '對局已更新，請重新整理牌桌。')
+            else:
+                cur.execute(
+                    """
+                    UPDATE battle_matches
+                    SET updated_at = CURRENT_TIMESTAMP,
+                        expires_at = CURRENT_TIMESTAMP + (%s * INTERVAL '1 second')
+                    WHERE match_id = %s AND version = %s
+                    """,
+                    (ttl, match_id, expected_version),
+                )
+            conn.commit()
+        except BattleError:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+            raise
+        except Exception as exc:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+            if _is_db_transient_error(exc):
+                raise BattleError('store_unavailable', '對局儲存服務暫時不可用，請稍後再試。') from exc
+            raise
+        finally:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+
+class BattleMatchService:
+    """JSON-in, JSON-out service. Each human + AI transition runs under a table lock."""
+
+    def __init__(self, max_matches: int = 128, *, store=None):
+        if type(max_matches) is not int or max_matches < 1:
+            raise ValueError('max_matches must be positive')
+        self.max_matches = max_matches
+        self._explicit_store = store
+        self._memory_store = store if isinstance(store, InMemoryMatchStore) else InMemoryMatchStore(max_matches)
+        self._postgres_store = store if isinstance(store, PostgresMatchStore) else PostgresMatchStore()
+        self._matches: OrderedDict[str, _Match] = self._memory_store._matches
+        self._lock = self._memory_store._lock
         self._catalog_lock = threading.Lock()
         self._engine: core.BattleEngine | None = None
         self._demos: dict[str, list[core.DeckEntry]] = {}
         self._catalog_meta: dict = {}
         self._failed_reload_sigs: dict[Path, tuple[int, int, int]] = {}
         self.art_files: dict[str, Path] = {}
+
+    def _active_store(self):
+        if self._explicit_store is not None:
+            return self._explicit_store
+        mode = (os.environ.get('PTCG_BATTLE_MATCH_STORE') or 'auto').strip().casefold()
+        if mode == 'memory':
+            return self._memory_store
+        if mode == 'postgres':
+            return self._postgres_store
+        return self._postgres_store if _is_db_configured() else self._memory_store
+
+    @property
+    def store_kind(self) -> str:
+        return getattr(self._active_store(), 'kind', 'custom')
 
     def _mount_scans(self, catalog: core.CardCatalog) -> None:
         """Optional read-only library: trusted operator JSON {printing_id: absolute_path}.
@@ -325,31 +631,13 @@ class BattleMatchService:
             return dict(self._catalog_meta)
 
     def _store(self, match: _Match) -> None:
-        with self._lock:
-            if len(self._matches) >= self.max_matches:
-                # OrderedDict breaks ties by least recent access.
-                idle = (key for key, m in self._matches.items() if not m.users)
-                victim = min(idle, key=lambda k: self._matches[k].state.phase != core.Phase.GAME_OVER,
-                             default=None)
-                if victim is None:
-                    raise BattleError('busy', '目前所有對局都在處理操作，請稍後再試。')
-                del self._matches[victim]
-            self._matches[match.state.match_id] = match
+        self._active_store().create(match)
 
     @contextmanager
-    def _table(self, match_id: str):
-        with self._lock:
-            match = self._matches.get(match_id)
-            if not match:
-                raise BattleError('not_found', '對局不存在或已過期，請開始新對局。')
-            self._matches.move_to_end(match_id)
-            match.users += 1
-        try:
-            with match.lock:
-                yield match
-        finally:
-            with self._lock:
-                match.users -= 1
+    def _table(self, match_id: str, *, mutate: bool = True):
+        with self._active_store().session(match_id, mutate=mutate,
+                                          engine_factory=lambda: self._snapshot_catalog()[0]) as match:
+            yield match
 
     def demo_decks(self) -> dict:
         engine, demos, meta = self._snapshot_catalog()
@@ -405,7 +693,7 @@ class BattleMatchService:
         # known-missing sources without changing card IDs or replay data.
         art = {'local': (ROOT / 'data/images').is_dir(),
                'remote': os.environ.get('PTCG_BATTLE_REMOTE_ART', '1') != '0'}
-        return {'decks': decks, 'art_sources': art, 'catalog': {
+        return {'decks': decks, 'art_sources': art, 'match_store': self.store_kind, 'catalog': {
             'schema_version': VERSION,
             'logical_card_count': len(catalog.core),
             'printing_count': len(catalog.printings),
@@ -540,11 +828,11 @@ class BattleMatchService:
         return result
 
     def get_match(self, match_id: str, viewer=None) -> dict:
-        with self._table(match_id) as match:
+        with self._table(match_id, mutate=False) as match:
             return self._response(match, viewer)
 
     def apply_action(self, match_id: str, data: dict) -> dict:
-        with self._table(match_id) as match:
+        with self._table(match_id, mutate=True) as match:
             player = data.get('player_id')
             if player not in ('P1', 'P2'):
                 raise BattleError('invalid_player', '請指定行動玩家 P1 或 P2。')
@@ -562,13 +850,13 @@ class BattleMatchService:
             return self._advance(match, state, limit if match.mode in ('pve', 'solo_practice') else 0, player)
 
     def bot_step(self, match_id: str, data: dict) -> dict:
-        with self._table(match_id) as match:
+        with self._table(match_id, mutate=True) as match:
             if not BOTS[match.mode]:
                 raise BattleError('no_bot', '雙人熱座沒有 AI 玩家。')
             return self._advance(match, match.state, _steps(data.get('max_steps', 1)))
 
     def get_replay(self, match_id: str) -> dict:
-        with self._table(match_id) as match:
+        with self._table(match_id, mutate=False) as match:
             if match.mode == 'pve' and match.state.phase != core.Phase.GAME_OVER:
                 raise BattleError('forbidden', '對戰 AI 時，對局結束後才可匯出重播。')
             log = core.ReplayLog.from_state(match.state)
@@ -923,7 +1211,7 @@ def create_battle_blueprint(service: BattleMatchService):
                 result, status = handler(**params), 200
             except BattleError as exc:
                 status = {'forbidden': 403, 'not_found': 404, 'stale_version': 409,
-                          'catalog_unavailable': 503, 'busy': 503}.get(exc.code, 400)
+                          'catalog_unavailable': 503, 'store_unavailable': 503, 'busy': 503}.get(exc.code, 400)
                 result = {'ok': False, 'code': exc.code, 'error': str(exc), 'errors': exc.errors}
             return jsonify(result), status, {'Cache-Control': 'no-store'}
 
