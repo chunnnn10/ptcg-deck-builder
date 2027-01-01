@@ -1,12 +1,14 @@
 from __future__ import annotations
 
-from contextlib import closing
 import hashlib
+import json
 import sqlite3
 import threading
 import time
 import traceback
 from collections.abc import Callable
+from contextlib import closing
+from itertools import zip_longest
 
 import database
 from services import update_jobs as jobs
@@ -17,7 +19,8 @@ from .client import LimitlessClient
 from . import parser
 from .repository import (
     create_mappings_for_deck,
-    deck_needs_fetch,
+    deck_needs_fetch as deck_needs_fetch,  # existing public import
+    deck_work,
     log_event,
     prefetch_tcgdex,
     publish_deck_mode,
@@ -82,7 +85,6 @@ class UpdateState:
     def finish(self, message: str = "Finished"):
         with self._lock:
             self.running = False
-            self.progress = 100 if self.decks_found else self.progress
             self.message = message
             self.finished_at = time.time()
 
@@ -105,184 +107,128 @@ class UpdateState:
 
 
 update_state = UpdateState()
-_INDEX_PAGE_SIZE = 500
-_MAX_INDEX_PAGES_PER_REGION = 100
+_INDEX_PAGE_SIZE = 25  # the advertised default on both /tournaments and /tournaments/jp
+_SOURCES = {'global': '/tournaments', 'jp': '/tournaments/jp'}
+_HISTORY = 'limitless.history'
 
 
-def _positive_int(value, default: int | None = None) -> int | None:
-    if value in (None, ""):
-        return default
-    try:
-        parsed = int(value)
-        return parsed if parsed > 0 else default
-    except (TypeError, ValueError):
-        return default
+def _index_page(client, path, parse_func, page):
+    jobs.checkpoint()
+    # The site's `show` selector offers 25/50/100, NOT 'all'. Use the same
+    # pagination as the public index and never follow arbitrary hrefs.
+    html = client.get_text(path, params={'page': page} if page > 1 else {})
+    rows = parse_func(html)
+    ids = {t.get('tournament_id') for t in rows}
+    if not rows or not all(ids) or len(ids) != len(rows):
+        raise RuntimeError(f'Unexpected empty or repeated index {path} page {page}')
+    has_next, last = parser.index_pagination(html, page)
+    if has_next is None:
+        has_next = len(rows) >= _INDEX_PAGE_SIZE
+    return rows, page + 1 if has_next else 1, last
 
 
 def _fetch_index_pages(
     client: LimitlessClient,
     path: str,
     parse_func: Callable[[str], list[dict]],
-    max_pages: int = _MAX_INDEX_PAGES_PER_REGION,
+    max_pages: int = 1,
     start_page: int = 1,
+    *, errors: list | None = None, enough=None,
 ) -> tuple[list[dict], int]:
-    tournaments = []
-    seen_ids = set()
-    next_cursor_page = 1
-    for offset in range(max_pages):
-        page = start_page + offset
-        params = {"show": "all"}
-        if page > 1:
-            params["page"] = page
-        html = client.get_text(path, params=params)
-        page_tournaments = parse_func(html)
-        new_count = 0
-        for tournament in page_tournaments:
-            tournament_id = tournament.get("tournament_id")
-            if not tournament_id or tournament_id in seen_ids:
-                continue
-            seen_ids.add(tournament_id)
-            tournaments.append(tournament)
-            new_count += 1
-        if not page_tournaments or not new_count:
-            if page == 1 or start_page == 1:
-                raise RuntimeError(f'Unexpected empty or repeated index {path} page {page}')
-            # Wrapped past the last page when resuming from a cursor: reset cursor to page 1.
-            next_cursor_page = 1
+    tournaments, seen = [], set()
+    page = start_page
+    for _ in range(max_pages):
+        try:
+            rows, after, _last = _index_page(client, path, parse_func, page)
+            new = [t for t in rows if t['tournament_id'] not in seen]
+            if not new:
+                raise RuntimeError(f'Repeated index {path} page {page}')
+        except jobs.Fenced:
+            raise
+        except Exception as exc:
+            if errors is None:
+                raise
+            errors.append(f'{path} page {page}: {exc}')
             break
-        has_next = parser.has_next_index_page(html, page)
-        if has_next is False:
-            next_cursor_page = 1
+        tournaments.extend(new)
+        seen.update(t['tournament_id'] for t in new)
+        page = after
+        if page == 1 or (enough and enough(tournaments)):
             break
-        if has_next is None and len(page_tournaments) < _INDEX_PAGE_SIZE:
-            next_cursor_page = 1
-            break
-        next_cursor_page = page + 1
-    else:
-        log_event(
-            "warning",
-            path,
-            f"Stopped Limitless index scan at {max_pages} pages",
-            "Increase _MAX_INDEX_PAGES_PER_REGION if Limitless adds more pages.",
-        )
-    return tournaments, next_cursor_page
-
-
-def _limit_region_tournaments(tournaments: list[dict], max_tournaments: int | None) -> list[dict]:
-    if not max_tournaments:
-        return tournaments
-    return tournaments[:max_tournaments]
+    return tournaments, page
 
 
 def _interleave_regions(by_region: dict[str, list[dict]], regions: list[str], start_offset: int = 0) -> list[dict]:
-    """Round-robin interleave regions so JP is never starved by global when max_tournaments is set."""
-    ordered_regions = regions[start_offset % len(regions):] + regions[:start_offset % len(regions)] if regions else []
-    queues = {region: list(by_region.get(region) or []) for region in ordered_regions}
-    result = []
-    idx = 0
-    while any(queues.values()):
-        region = ordered_regions[idx % len(ordered_regions)]
-        if queues[region]:
-            result.append(queues[region].pop(0))
-        idx += 1
-    return result
+    ordered = regions[start_offset % len(regions):] + regions[:start_offset % len(regions)] if regions else []
+    return [t for group in zip_longest(*(by_region.get(r, []) for r in ordered)) for t in group if t]
 
 
-def _read_region_cursors(regions: list[str]) -> dict[str, int]:
-    cursors = {f'limitless:{r}': 1 for r in regions}
-    cursors['limitless:region_turn'] = 1
-    conn = None
-    try:
-        conn = database.get_db_connection()
-        if not conn or not _db.has_table(conn, 'update_cursors'):
-            return cursors
-        cur = conn.cursor()
-        cur.execute("SELECT source, next_page FROM update_cursors WHERE source LIKE 'limitless:%'")
-        for row in cur.fetchall():
-            cursors[row['source']] = max(1, int(row['next_page'] or 1))
-    except Exception:
-        pass
-    finally:
-        if conn:
-            conn.close()
-    return cursors
+def _read_scan(namespace: str) -> tuple[dict, dict]:
+    """Read only terminal, coordinator-owned state, including retries of the same slot.
+
+    update_cursors advances on SUCCESS only. The immutable attempt summary is
+    written in that *same* fenced transaction even for failed/partial batches.
+    Keep the traversal bookmark separate from the success watermark: bad work
+    remains failed and is retried on rotation, without pinning every later run.
+    Never read a cancelled attempt or write the control tables here.
+    """
+    with jobs.coordinator().transaction(read_only=True) as conn:
+        saved = {r['source']: r['next_page'] for r in _db.rows(conn,
+            'SELECT source, next_page FROM update_cursors WHERE source LIKE %s', namespace + ':%')}
+        row = _db.one(conn, '''SELECT a.summary_json, a.status FROM update_job_attempts a
+            JOIN update_job_runs j ON j.run_id=a.run_id
+            WHERE j.pipeline=%s AND j.scope='decks:limitless'
+              AND a.status IN ('succeeded','no_change','partial','failed') AND a.summary_json LIKE %s
+            ORDER BY a.finished_at DESC, a.epoch DESC LIMIT 1''', namespace, '%"limitless_scan":%')
+    summary = json.loads(row['summary_json']) if row else {}
+    scan = summary.get('limitless_scan', {})
+    if any(not 1 <= page <= 2147483647 for page in saved.values()):
+        raise ValueError('Invalid Limitless page cursor')
+    if row and row['status'] in jobs.SUCCESS:
+        # A missing/reset success cursor invalidates the corresponding page cache.
+        for region in _SOURCES:
+            key = f'{namespace}:{region}'
+            if region in scan and key in summary['cursors'] and scan[region]['page'] != saved.get(key):
+                del scan[region]
+        if f'{namespace}:region_turn' in summary['cursors']:
+            scan.pop('turn', None)
+    scan.setdefault('turn', saved.get(f'{namespace}:region_turn', 1))
+    return saved, scan
 
 
-def _fetch_indexes(
-    client: LimitlessClient,
-    regions: list[str],
-    max_pages_per_region: int | None = None,
-    max_tournaments_per_region: int | None = None,
-    *,
-    cursors_out: dict[str, int] | None = None,
-) -> list[dict]:
-    max_pages = _positive_int(max_pages_per_region, _MAX_INDEX_PAGES_PER_REGION)
-    max_tournaments = _positive_int(max_tournaments_per_region)
-    saved_cursors = _read_region_cursors(regions)
-    by_region: dict[str, list[dict]] = {}
-    new_cursors: dict[str, int] = {}
-
-    if "global" in regions:
-        region_tournaments, next_page = _fetch_index_pages(
-            client,
-            "/tournaments",
-            parser.parse_global_tournament_index,
-            max_pages=max_pages,
-        )
-        if not region_tournaments:
-            raise RuntimeError("Unexpected empty Limitless tournament index")
-        by_region["global"] = _limit_region_tournaments(region_tournaments, max_tournaments)
-        new_cursors["limitless:global"] = next_page
-    if "jp" in regions:
-        region_tournaments, next_page = _fetch_index_pages(
-            client,
-            "/tournaments/jp",
-            parser.parse_jp_tournament_index,
-            max_pages=max_pages,
-        )
-        if not region_tournaments:
-            raise RuntimeError("Unexpected empty Limitless tournament index")
-        by_region["jp"] = _limit_region_tournaments(region_tournaments, max_tournaments)
-        new_cursors["limitless:jp"] = next_page
-
-    turn = max(0, saved_cursors.get('limitless:region_turn', 1) - 1)
-    if len(regions) > 1:
-        new_cursors['limitless:region_turn'] = (turn + 1) % len(regions) + 1
-    if cursors_out is not None:
-        cursors_out.update(new_cursors)
-    return _interleave_regions(by_region, regions, start_offset=turn)
+def _index_parser(region):
+    return parser.parse_jp_tournament_index if region == 'jp' else parser.parse_global_tournament_index
 
 
-def _tournament_needs_work(cursor, tournament_id: str, stale_hours: int, include_bling: bool) -> bool:
-    conn = getattr(cursor, "connection", None)
-    if not isinstance(getattr(conn, "server_version", None), int) and not isinstance(conn, sqlite3.Connection):
-        return True
-    cursor.execute(
-        "SELECT raw_html FROM limitless_tournaments WHERE tournament_id = %s",
-        (tournament_id,),
-    )
-    row = cursor.fetchone()
-    if not isinstance(row, dict) or not row.get("raw_html"):
-        return True
-    try:
-        has_active = 'is_active' in _db.columns(conn, 'limitless_tournament_deck_entries')
-    except Exception:
-        has_active = False
-    active_sql = "AND is_active = TRUE" if has_active else ""
-    cursor.execute(
-        f"SELECT DISTINCT deck_id FROM limitless_tournament_deck_entries WHERE tournament_id = %s {active_sql}",
-        (tournament_id,),
-    )
-    deck_ids = [r["deck_id"] for r in cursor.fetchall() if isinstance(r, dict) and r.get("deck_id")]
-    if not deck_ids:
-        cursor.execute("SELECT deck_id FROM limitless_decks WHERE tournament_id = %s", (tournament_id,))
-        deck_ids = [r["deck_id"] for r in cursor.fetchall() if isinstance(r, dict) and r.get("deck_id")]
-    if not deck_ids:
-        return True
-    for deck_id in deck_ids:
-        if deck_needs_fetch(cursor, deck_id, stale_hours=stale_hours, include_bling=include_bling):
-            return True
-    return False
+def _fetch_indexes(client, regions, max_pages_per_region=None, *, cursors_out=None, errors=None,
+                   enough=None) -> list[dict]:
+    by_region = {}
+    for region in regions:
+        rows, after = _fetch_index_pages(client, _SOURCES[region], _index_parser(region),
+                                        max_pages=max_pages_per_region or 1, errors=errors, enough=enough)
+        by_region[region] = rows
+        if cursors_out is not None and rows:
+            cursors_out[f'limitless:{region}'] = after
+    return _interleave_regions(by_region, regions)
+
+
+def _tournament_needs_work(cursor, tournament_id: str, stale_hours: int, include_bling: bool) -> int:
+    """New details outrank holes, which outrank an ordinary TTL refresh."""
+    conn = getattr(cursor, 'connection', None)
+    if not isinstance(getattr(conn, 'server_version', None), int) and not isinstance(conn, sqlite3.Connection):
+        return 4
+    cursor.execute("SELECT raw_html IS NOT NULL AND raw_html<>'' AS synced FROM limitless_tournaments "
+                   "WHERE tournament_id=%s", (tournament_id,))
+    if not (cursor.fetchone() or {}).get('synced'):
+        return 4
+    cursor.execute('''SELECT DISTINCT deck_id FROM limitless_tournament_deck_entries
+                      WHERE tournament_id=%s AND is_active''', (tournament_id,))
+    ids = [r['deck_id'] for r in cursor.fetchall() if r['deck_id']]
+    return max(deck_work(cursor, ids, stale_hours, include_bling).values(), default=4)
+
+
+def _region_target(total, per_region):
+    return min((cap for cap in (total, per_region) if cap), default=None)
 
 
 def refresh_indexes(regions: list[str] | None = None, max_tournaments: int | None = None,
@@ -292,29 +238,23 @@ def refresh_indexes(regions: list[str] | None = None, max_tournaments: int | Non
     if client is None:
         with closing(LimitlessClient()) as owned:
             return refresh_indexes(regions, max_tournaments, owned, max_pages_per_region, max_tournaments_per_region)
-    regions = regions or ["global", "jp"]
-    tournaments = _fetch_indexes(
-        client,
-        regions,
-        max_pages_per_region=max_pages_per_region,
-        max_tournaments_per_region=max_tournaments_per_region,
-    )
-    if max_tournaments:
-        tournaments = tournaments[:int(max_tournaments)]
-    conn = database.get_db_connection()
-    if not conn:
-        raise RuntimeError("Database unavailable")
-    try:
-        cursor = conn.cursor()
-        for tournament in tournaments:
-            upsert_tournament(cursor, tournament)
-        conn.commit()
-        return {"tournaments": len(tournaments)}
-    except Exception:
-        conn.rollback()
-        raise
-    finally:
-        conn.close()
+    errors = []
+    regions = regions or list(_SOURCES)
+    target = _region_target(max_tournaments, max_tournaments_per_region)
+    rows = _fetch_indexes(client, regions, max_pages_per_region, errors=errors,
+                          enough=lambda rows: target and len(rows) >= target)
+    grouped = {r: [t for t in rows if t['source_region'] == r][:target] for r in regions}
+    tournaments = _interleave_regions(grouped, regions)[:max_tournaments]
+    if tournaments:
+        with closing(database.get_db_connection()) as conn:
+            cursor = conn.cursor()
+            for tournament in tournaments:
+                upsert_tournament(cursor, tournament)
+            conn.commit()
+    # The index-only route wraps the return value in jobs.result itself.
+    if errors:
+        raise RuntimeError('; '.join(errors))
+    return {'tournaments': len(tournaments)}
 
 
 def _validate_parsed_decklist(parsed: dict, expected_lang: str, expected_mode: str) -> dict:
@@ -328,22 +268,24 @@ def _validate_parsed_decklist(parsed: dict, expected_lang: str, expected_mode: s
     if lang != expected_lang or mode != expected_mode:
         raise ValueError(f"Mismatched decklist metadata: got {lang}/{mode}, expected {expected_lang}/{expected_mode}")
     total_cards = 0
-    for card in cards:
+    for order, card in enumerate(cards, 1):
         if not isinstance(card, dict):
             raise ValueError("Malformed card row")
+        if (card.get('language', lang) != lang or card.get('mode', mode) != mode
+                or card.get('line_order', order) != order):
+            raise ValueError('Invalid card metadata or line order')
         count = card.get("count", 1)
-        if isinstance(count, bool):
+        if not str(count).isdecimal():
             raise ValueError("Invalid card count")
-        try:
-            qty = int(count)
-        except (TypeError, ValueError) as exc:
-            raise ValueError("Invalid card count") from exc
+        qty = int(count)
         if qty <= 0:
             raise ValueError(f"Non-positive card count: {qty}")
         name = str(card.get("card_name") or "").strip()
         if not name:
             raise ValueError("Missing card name")
         total_cards += qty
+    if parsed.get('total_cards', total_cards) != total_cards:
+        raise ValueError('Inconsistent parsed total')
     raw_text = parsed.get("raw_text") or parser.build_raw_text(cards)
     raw_hash = parsed.get("raw_hash") or hashlib.sha256(raw_text.encode("utf-8")).hexdigest()
     result = dict(parsed)
@@ -355,65 +297,70 @@ def _validate_parsed_decklist(parsed: dict, expected_lang: str, expected_mode: s
     return result
 
 
-def update_tournament(tournament_id: str, include_bling: bool = False, stale_hours: int = 24,
-                      max_decks: int | None = None, client: LimitlessClient | None = None,
-                      *, use_tcgdex: bool = True) -> dict:
-    if client is None:
-        with closing(LimitlessClient()) as owned:
-            return update_tournament(tournament_id, include_bling, stale_hours, max_decks, owned, use_tcgdex=use_tcgdex)
-    stale_hours = int(stale_hours or 0)
-    max_decks = int(max_decks) if max_decks else None
+def _tournament_decks(client, tournament_id, index_entry):
     url = parser.tournament_url_from_id(tournament_id)
     html = client.get_text(url)
     parsed = parser.parse_tournament_detail(html, url)
-    tournament = parsed["tournament"]
-    decks = parsed["decks"]
-    if not decks:
-        raise RuntimeError("Unexpected empty tournament")
-    if tournament.get("tournament_id") and tournament["tournament_id"] != tournament_id:
-        tournament_id = tournament["tournament_id"]
-
-    conn = database.get_db_connection()
-    if not conn:
-        raise RuntimeError("Database unavailable")
-    try:
+    tournament, decks = parsed['tournament'], parsed['decks']
+    if not decks or tournament.get('tournament_id') != tournament_id:
+        raise RuntimeError('Unexpected empty or mismatched tournament')
+    if index_entry:
+        if tournament.get('date') and index_entry.get('date') and tournament['date'] != index_entry['date']:
+            raise ValueError('Tournament date differs from index')
+        for key in ('date', 'title', 'location', 'format', 'players'):
+            if not tournament.get(key):
+                tournament[key] = index_entry.get(key)
+    if not all(d.get('deck_id') and d.get('tournament_id') == tournament_id for d in decks):
+        raise ValueError('Malformed tournament entries')
+    jobs.checkpoint()
+    with closing(database.get_db_connection()) as conn:
         cursor = conn.cursor()
         upsert_tournament(cursor, tournament, raw_html=html)
         for deck in decks:
             upsert_deck_metadata(cursor, deck)
-        entry_summary = sync_tournament_entries(cursor, tournament_id, decks)
+        summary = sync_tournament_entries(cursor, tournament_id, decks)
         conn.commit()
-    except Exception:
-        conn.rollback()
-        raise
-    finally:
-        conn.close()
+    return tournament, [d['deck_id'] for d in decks], summary['retired']
 
-    unique_decks = {}
-    for deck in decks:
-        unique_decks.setdefault(deck["deck_id"], deck)
-    all_unique = list(unique_decks.values())
 
-    # P1-15: Filter by freshness/missingness FIRST, then apply max_decks budget to stale/missing decks!
-    stale_decks = []
-    skipped = 0
+def update_tournament(tournament_id: str, include_bling: bool = False, stale_hours: int = 24,
+                      max_decks: int | None = None, client: LimitlessClient | None = None,
+                      *, use_tcgdex: bool = True, index_entry: dict | None = None,
+                      continuation: dict | None = None) -> dict:
+    if client is None:
+        with closing(LimitlessClient()) as owned:
+            return update_tournament(tournament_id, include_bling, stale_hours, max_decks, owned,
+                                     use_tcgdex=use_tcgdex, index_entry=index_entry, continuation=continuation)
+    # History resumes in the committed, ordered entry snapshot, not the shrinking
+    # list of stale decks. This also works with stale_hours=0 and a broken first deck.
+    offset = (continuation or {}).get('offset', 0)
+    if offset:
+        with closing(database.get_db_connection()) as conn:
+            entries = [r['deck_id'] for r in _db.rows(conn, '''SELECT deck_id FROM limitless_tournament_deck_entries
+                WHERE tournament_id=%s AND is_active ORDER BY entry_order''', tournament_id)]
+        ids = list(dict.fromkeys(entries))
+        if not 0 < offset < len(ids) or _digest(ids) != continuation['snapshot']:
+            offset = 0  # changed underneath us: rescan safely instead of skipping rows
+    if not offset:
+        tournament, entries, retired = _tournament_decks(client, tournament_id, index_entry)
+        ids = list(dict.fromkeys(entries))
+    else:
+        tournament, retired = index_entry, 0
+
     with closing(database.get_db_connection()) as conn:
-        cursor = conn.cursor()
-        for deck in all_unique:
-            if deck_needs_fetch(cursor, deck["deck_id"], stale_hours=stale_hours, include_bling=include_bling):
-                stale_decks.append(deck)
-            else:
-                skipped += 1
-
-    budget = max_decks if max_decks is not None else len(stale_decks)
-    to_fetch = stale_decks[:budget]
-    pending = max(0, len(stale_decks) - len(to_fetch))
-
+        work = deck_work(conn.cursor(), ids[offset:], int(stale_hours or 0), include_bling)
+    candidates = [i for i in range(offset, len(ids)) if work[ids[i]]]
+    if continuation is None:
+        candidates.sort(key=lambda i: -work[ids[i]])
+    budget = int(max_decks) if max_decks else len(candidates)
+    to_fetch = candidates[:budget]
+    pending = len(candidates) - len(to_fetch)
+    skipped = len(ids) - offset - len(candidates)
     fetched = failed = 0
-    for deck in to_fetch:
+    for i in to_fetch:
         jobs.checkpoint()
         try:
-            detail = update_deck(deck["deck_id"], include_bling=include_bling, client=client, use_tcgdex=use_tcgdex)
+            detail = update_deck(ids[i], include_bling=include_bling, client=client, use_tcgdex=use_tcgdex)
             if not detail.get('success') or not detail.get('cards'):
                 raise RuntimeError(detail.get('message') or 'Incomplete decklist')
             fetched += 1
@@ -421,26 +368,28 @@ def update_tournament(tournament_id: str, include_bling: bool = False, stale_hou
             raise
         except Exception:
             failed += 1
-            log_event("error", deck["deck_id"], "Deck update failed", traceback.format_exc())
+            log_event('error', ids[i], 'Deck update failed', traceback.format_exc())
 
-    return dict(
-        jobs.result(
-            updated=fetched,
-            unchanged=skipped,
-            failed=failed,
-            pending=pending,
-            planned=len(all_unique),
-            message='Tournament incomplete' if failed or pending else 'Tournament committed',
-        ),
-        tournament=tournament,
-        entries=len(decks),
-        retired_entries=entry_summary.get("retired", 0),
-        decks=len(all_unique),
-        fetched=fetched,
-        skipped=skipped,
-        failed=failed,
-        pending=pending,
+    # Unlike a manual tournament refresh, history plans exactly one bounded
+    # slice. Only unattempted decks with a concrete continuation are deferred.
+    resume, deferred = None, 0
+    if continuation is not None and pending:
+        resume = {'offset': candidates[budget], 'snapshot': _digest(ids)}
+        skipped = resume['offset'] - offset - len(to_fetch)
+        deferred, pending = pending, 0
+    message = 'Tournament slice committed' if deferred else 'Tournament committed'
+    result = jobs.result(
+        updated=fetched, unchanged=skipped, failed=failed, pending=pending,
+        message='Tournament incomplete' if failed or pending else message,
+        tournament=tournament, entries=len(entries), retired_entries=retired,
+        decks=len(to_fetch) + skipped + pending, fetched=fetched, skipped=skipped,
+        resume=resume, deferred_decks=deferred,
     )
+    return dict(result, failed=failed, pending=pending)
+
+
+def _digest(ids):
+    return hashlib.sha256(','.join(ids).encode()).hexdigest()
 
 
 def update_deck(deck_id: str, include_bling: bool = False, client: LimitlessClient | None = None,
@@ -462,6 +411,7 @@ def update_deck(deck_id: str, include_bling: bool = False, client: LimitlessClie
     errors = {}
     for mode in modes:
         for language in ('jp', 'en'):
+            jobs.checkpoint()
             params = {'lang': language}
             if mode == 'bling':
                 params['mode'] = mode
@@ -509,7 +459,10 @@ def update_deck(deck_id: str, include_bling: bool = False, client: LimitlessClie
         else:
             partial_modes[mode] = 'missing_both'
 
+    jobs.checkpoint()
     conn = database.get_db_connection()
+    if not conn:
+        raise RuntimeError('Database unavailable')
     warnings = []
     try:
         cursor = conn.cursor()
@@ -589,7 +542,7 @@ def update_deck(deck_id: str, include_bling: bool = False, client: LimitlessClie
     )
 
 
-def validated_options(options):
+def validated_options(options, *, batch=False):
     if not isinstance(options, dict):
         raise ValueError('Expected JSON object')
     opts = dict(options)
@@ -602,97 +555,264 @@ def validated_options(options):
         raise ValueError('Invalid regions')
     opts['regions'] = list(dict.fromkeys(regions))
     opts['include_bling'] = parse_bool_flag(opts.get('include_bling'))
-    opts['use_tcgdex'] = parse_bool_flag(opts.get('use_tcgdex'), default=True)
+    # Name expansion may fan out to dozens of HTTP calls per card. Keep it
+    # opt-in on bulk jobs; individual/manual deck lookups retain their default.
+    opts['use_tcgdex'] = parse_bool_flag(opts.get('use_tcgdex'), default=not batch)
     mode = opts.setdefault('mode', 'daily')
     if not isinstance(mode, str) or not mode.isprintable() or not 1 <= len(mode) <= 32:
         raise ValueError('Invalid mode')
     return opts
 
 
-def _run_update(options: dict):
+class _Batch:
+    def __init__(self, client, state, options):
+        self.client = client
+        self.state = state
+        self.options = options
+        self.errors = []
+        self.failed_tournaments = []
+        self.latest = {}
+        self.pending = 0
+        self.deferred = 0
+        self.pages = {}
+
+    def observe(self, region, rows):
+        dates = [t['date'] for t in rows if t.get('date')]
+        if dates:
+            self.latest[region] = max(self.latest.get(region, ''), *dates)
+
+    def tournament(self, entry, continuation=None):
+        jobs.checkpoint()
+        tid = entry['tournament_id']
+        opts = self.options
+        self.state.increment(tournaments_found=1)
+        try:
+            detail = update_tournament(tid, opts['include_bling'], opts['stale_hours'],
+                                       opts.get('max_decks'), self.client, use_tcgdex=opts['use_tcgdex'],
+                                       index_entry=entry, continuation=continuation)
+            total, fetched, skipped, failed = (detail[k] for k in ('decks', 'fetched', 'skipped', 'failed'))
+            if any(type(n) is not int or n < 0 for n in (total, fetched, skipped, failed)):
+                raise ValueError('Invalid deck counts')
+            missed = total - fetched - skipped - failed
+            if (not total or missed < 0 or missed != detail.get('pending', missed) or
+                    (detail.get('success') is False and not (missed or failed))):
+                raise ValueError('Unreconciled tournament')
+            resume, deferred = detail.get('resume'), detail.get('deferred_decks', 0)
+            if resume or deferred:
+                if (continuation is None or not resume or type(deferred) is not int or deferred < 1
+                        or not 0 < resume['offset'] < detail['entries'] or not resume['snapshot']):
+                    raise ValueError('Invalid deck continuation')
+                self.deferred += deferred
+            self.pending += missed
+            if failed:
+                self.failed_tournaments.append(tid)
+            self.state.increment(tournaments_done=1, decks_found=total, decks_fetched=fetched,
+                                 decks_skipped=skipped, decks_failed=failed)
+            return resume
+        except jobs.Fenced:
+            raise
+        except Exception as exc:
+            self.failed_tournaments.append(tid)
+            self.state.increment(tournaments_done=1, decks_found=1, decks_failed=1)
+            log_event('error', tid, 'Tournament update failed', traceback.format_exc())
+            self.state.update(message=f'{tid}: {exc}')
+            return None
+
+    def ranks(self, rows):
+        # Close the read transaction before the next HTTP request, even when
+        # searching past a fully fresh page for one remaining budget slot.
+        if not rows:
+            return {}
+        with closing(database.get_db_connection()) as conn:
+            cursor = conn.cursor()
+            ranks = {}
+            for row in rows:
+                jobs.checkpoint()
+                tid = row['tournament_id']
+                ranks[tid] = _tournament_needs_work(cursor, tid, self.options['stale_hours'], self.options['include_bling'])
+            return ranks
+
+    def daily(self, regions, cursors, scan):
+        opts = self.options
+        target = _region_target(opts.get('max_tournaments'), opts.get('max_tournaments_per_region'))
+        ranks = {}
+        visited = set(scan.get('visited', []))
+
+        def enough(rows):
+            if not target:
+                return False
+            ranks.update(self.ranks([t for t in rows if t['tournament_id'] not in ranks]))
+            return sum(bool(ranks[t['tournament_id']]) for t in rows if t['tournament_id'] not in visited) >= target
+
+        rows = _fetch_indexes(self.client, regions, opts.get('max_index_pages_per_region'),
+                              cursors_out=cursors, errors=self.errors, enough=enough)
+        if not rows and not self.errors:
+            raise RuntimeError('Unexpected empty Limitless index')
+        ranks.update(self.ranks([t for t in rows if t['tournament_id'] not in ranks]))
+        ranked = {r: [] for r in regions}
+        for t in rows:
+            region = t.get('source_region', regions[0])
+            self.observe(region, [t])
+            tid = t['tournament_id']
+            if ranks[tid]:
+                ranked[region].append((ranks[tid], t))
+        # Under a shared cap, even a permanently broken newest event must let
+        # the other events through before taking the first slot again.
+        if all(tid in visited for tid, rank in ranks.items() if rank):
+            visited.clear()
+        for region, items in ranked.items():
+            ranked[region] = [(-1 if t['tournament_id'] in visited else rank, t) for rank, t in items]
+        # Keep source order within priorities. Neither cap can consume fresh rows.
+        per_region = opts.get('max_tournaments_per_region')
+        queues = {r: sorted(items, key=lambda x: (x[0], x[1].get('date') or ''), reverse=True)[:per_region]
+                  for r, items in ranked.items()}
+        ordered = _interleave_regions(queues, regions)
+        # Do not spend a shared last slot refreshing old decks ahead of an
+        # unseen event in the other region. Equal priorities retain round robin.
+        ordered.sort(key=lambda item: (item[0] == 4, item[0] > 0), reverse=True)
+        for _, t in ordered[:opts.get('max_tournaments')]:
+            self.tournament(t)
+            visited.add(t['tournament_id'])
+        scan['visited'] = sorted(visited.intersection(ranks))
+
+    def _history_page(self, region, current):
+        path, page = _SOURCES[region], current['page']
+        self.pages.setdefault(region, []).append(page)
+        if page == 1:
+            current.pop('fingerprint', None)  # never compare across two sweeps
+        try:
+            rows, after, last = _index_page(self.client, path, _index_parser(region), page)
+            fingerprint = _digest(sorted(t['tournament_id'] for t in rows))
+            if page > 1 and current.get('fingerprint') == fingerprint:
+                raise ValueError('Repeated previous index page')
+            if page > 1 and after == 1 and last is None and page < (current.get('last') or 1):
+                raise ValueError('Pagination ended before the advertised last page')
+        except jobs.Fenced:
+            raise
+        except Exception as exc:
+            self.errors.append(f'{path} page {page}: {exc}')
+            # A failed page is not EOF. Visit its successor and retry the hole
+            # on the next sweep. Without a known bound probe just one page ahead.
+            last = current.get('last')
+            wrap = page > 1 and (page >= last if last else current.get('probe'))
+            current.update(page=1 if wrap else page + 1, probe=not wrap)
+            return False
+        if page == 1:
+            self.observe(region, rows)
+        # Freeze only a single page of public IDs and index metadata per region.
+        # New rows on page one cannot shift an unprocessed tail out of the batch.
+        fields = ('tournament_id', 'date', 'format', 'title', 'location', 'players')
+        current.update(after=after, last=last, fingerprint=fingerprint, probe=False,
+                       queue=[{k: row[k] for k in fields if k in row} for row in rows])
+        return True
+
+    def _history_region(self, region, current):
+        """Yield after each paid tournament or page. One slice per event per batch."""
+        opts = self.options
+        remaining = opts.get('max_tournaments_per_region') or opts.get('max_tournaments') or 2
+        seen = set()
+        for _ in range(opts.get('max_index_pages_per_region') or 1):
+            jobs.checkpoint()
+            if not current.get('queue') and not self._history_page(region, current):
+                return
+            queue = current['queue']
+            ranks = self.ranks([t for t in queue if 'resume' not in t])
+            queue[:] = [t for t in queue if t['tournament_id'] not in seen and
+                        ('resume' in t or ranks[t['tournament_id']])]
+            for _ in range(len(queue)):
+                entry = queue[0]
+                tid = entry['tournament_id']
+                seen.add(tid)
+                resume = self.tournament(entry, entry.get('resume', {}))
+                queue.pop(0)
+                if resume:
+                    # Let smaller events through while a large event drains.
+                    queue.append(dict(entry, resume=resume))
+                if not queue:
+                    current['page'] = current['after']
+                remaining -= 1
+                yield tid
+                if not remaining:
+                    return
+            if queue:
+                return
+            current['page'] = current['after']
+            if current['page'] == 1:
+                return
+            # Even a fully fresh page should give the other region a turn.
+            yield current['page']
+
+    def history(self, regions, saved, scan, cursors):
+        streams = []
+        for region in regions:
+            key = f'{_HISTORY}:{region}'
+            current = scan.setdefault(region, {'page': saved.get(key, 1)})
+            streams.append(self._history_region(region, current))
+        budget = self.options.get('max_tournaments')
+        while streams and (budget is None or self.state.tournaments_done < budget):
+            stream = streams.pop(0)
+            if next(stream, None) is not None:
+                streams.append(stream)
+        for region in regions:
+            cursors[f'{_HISTORY}:{region}'] = scan[region]['page']
+
+
+def _run_update(options: dict, *, history=False):
     global update_state
     state = UpdateState()
     state.reset(options['mode'])
-    update_state = state
-    pending = 0
-    cursors = {}
+    if not history:
+        update_state = state
     message = 'Limitless update failed'
+    namespace = _HISTORY if history else 'limitless'
     try:
+        saved, scan = _read_scan(namespace)
+        regions = options['regions']
+        turn = (scan['turn'] - 1) % len(regions)
+        regions = regions[turn:] + regions[:turn]
+        cursors = {}
+        if len(regions) > 1:
+            scan['turn'] = (turn + 1) % len(regions) + 1
+            cursors[f'{namespace}:region_turn'] = scan['turn']
         with closing(LimitlessClient()) as client:
-            all_tournaments = _fetch_indexes(
-                client,
-                options['regions'],
-                options.get('max_index_pages_per_region'),
-                options.get('max_tournaments_per_region'),
-                cursors_out=cursors,
-            )
-            if not all_tournaments:
-                raise RuntimeError('Unexpected empty Limitless index')
-
-            with closing(database.get_db_connection()) as conn:
-                cursor = conn.cursor()
-                for tournament in all_tournaments:
-                    upsert_tournament(cursor, tournament)
-                conn.commit()
-                # P1-15: Filter tournaments needing work BEFORE applying max_tournaments budget!
-                needing = [
-                    t for t in all_tournaments
-                    if _tournament_needs_work(cursor, t['tournament_id'], options['stale_hours'], options['include_bling'])
-                ]
-
-            budget = options.get('max_tournaments')
-            tournaments = needing[:budget] if budget else needing
-            state.update(tournaments_found=len(tournaments))
-
-            for tournament in tournaments:
-                jobs.checkpoint()
-                try:
-                    detail = update_tournament(
-                        tournament['tournament_id'],
-                        options['include_bling'],
-                        options['stale_hours'],
-                        options.get('max_decks'),
-                        client,
-                        use_tcgdex=options['use_tcgdex'],
-                    )
-                    missed = detail['decks'] - detail['fetched'] - detail['skipped'] - detail['failed']
-                    if (not detail['decks'] or missed < 0 or
-                            (detail.get('success') is False and not (missed or detail['failed']))):
-                        raise ValueError('Invalid deck counts')
-                    pending += missed
-                    state.increment(
-                        tournaments_done=1,
-                        decks_found=detail['decks'],
-                        decks_fetched=detail['fetched'],
-                        decks_skipped=detail['skipped'],
-                        decks_failed=detail['failed'],
-                    )
-                except jobs.Fenced:
-                    raise
-                except Exception:
-                    state.increment(tournaments_done=1, decks_found=1, decks_failed=1)
-                    log_event('error', tournament.get('tournament_id'), 'Tournament update failed', traceback.format_exc())
-        message = 'Limitless incomplete' if state.decks_failed or pending else 'Limitless update finished'
-    except Exception as exc:
-        state.increment(decks_found=1, decks_failed=1)
-        message = str(exc)
+            batch = _Batch(client, state, options)
+            if history:
+                batch.history(regions, saved, scan, cursors)
+            else:
+                batch.daily(regions, cursors, scan)
+        jobs.checkpoint()
+        failed = state.decks_failed + len(batch.errors)
+        if failed or batch.pending:
+            message = 'Limitless incomplete' + (': ' + '; '.join(batch.errors) if batch.errors else '')
+        elif history:
+            message = f'Limitless history batch finished; {batch.deferred} decks deferred'
+        else:
+            message = 'Limitless update finished'
     finally:
         state.finish(message)
-    res = jobs.result(
-        updated=state.decks_fetched,
-        unchanged=state.decks_skipped,
-        failed=state.decks_failed,
-        pending=pending,
-        planned=state.decks_found,
-        message=message,
-    )
-    return {**state.to_dict(), **res, 'cursors': cursors if res['success'] else {}}
+    res = jobs.result(updated=state.decks_fetched, unchanged=state.decks_skipped,
+                      failed=failed, pending=batch.pending, message=message)
+    return {**state.to_dict(), **res, 'cursors': cursors if res['success'] else {},
+            'limitless_scan': scan, 'index_errors': batch.errors, 'index_latest_dates': batch.latest,
+            'history_pages': batch.pages, 'deferred_decks': batch.deferred,
+            'failed_tournaments': batch.failed_tournaments}
 
 
 def start_update(options=None, *, background=True, **claim):
-    options = validated_options({} if options is None else options)
+    options = validated_options({} if options is None else options, batch=True)
     return jobs.run('limitless', 'decks:limitless', lambda: _run_update(options),
                     background=background, params=options, **claim)
+
+
+def start_history_batch(options=None, *, background=True, **claim):
+    """One restartable history slice; no separate worker, lock or scheduler."""
+    opts = validated_options({} if options is None else options, batch=True)
+    if not options or 'mode' not in options:
+        opts['mode'] = 'history'
+    if not opts.get('max_decks'):
+        opts['max_decks'] = 10
+    return jobs.run('limitless.history', 'decks:limitless', lambda: _run_update(opts, history=True),
+                    background=background, params=opts, **claim)
 
 
 def get_status() -> dict:

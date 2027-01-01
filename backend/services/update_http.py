@@ -7,7 +7,7 @@ import time
 import uuid
 from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 import requests
 
@@ -91,13 +91,34 @@ def request(url, *, method='get', session=None, timeout=15, attempts=3, budget=5
     # All callers consume finite responses. Bound the *decoded* body even if
     # the peer omits Content-Length or sends a slow, chunked response.
     kwargs['stream'] = True
-    host = urlsplit(url).hostname
+    host = (urlsplit(url).hostname or '').rstrip('.')
     if not host:
         raise requests.RequestException('Missing request host')
     coord = jobs.coordinator()
     with _lock:
         gate = _hosts.setdefault(host, Host())
-    interval = .5 if host == 'ptcgtw.shop' else .10
+    interval = .10
+    if host == 'ptcgtw.shop':
+        import config
+        # Validate the same encoded query as Requests, not just the URL:
+        # a caller can also supply params= or Session.params separately.
+        # Do not inspect request bodies: the detail endpoint accepts POST data.
+        params = kwargs.get('params')
+        if params is not None and not isinstance(params, (dict, str, bytes, list, tuple)):
+            raise requests.RequestException('Unsupported Shop query parameter format')
+        prepared = requests.PreparedRequest()
+        prepared.prepare_url(url, params)
+        query = set(parse_qs(urlsplit(prepared.url).query, keep_blank_values=True))
+        if isinstance(session, requests.Session) and session.params:
+            prepared.prepare_url(url, session.params)
+            query.update(parse_qs(urlsplit(prepared.url).query, keep_blank_values=True))
+        query = {name.casefold() for name in query}
+        if 'search' in query or ('page' in query and not config.JP_DECK_AUTHORIZED_PAGINATION):
+            raise requests.RequestException('Shop page crawling requires upstream permission')
+        # Keep requests across all workers at least ten seconds apart. Don't
+        # allow a redirect to turn a home-feed request into a paged crawl.
+        interval = 10.0
+        kwargs['allow_redirects'] = False
     deadline = time.monotonic() + budget
     if jobs.current():
         deadline = min(deadline, jobs.current().deadline)

@@ -4,6 +4,7 @@ set -eu
 # also serializes simultaneous deploys from multiple containers.
 [ "$(python backend/migration_bundle.py)" = "$(cat /app/migrations.sha256)" ] || exit 1
 python backend/init_db.py
+python backend/catalog_seed.py ingest-if-configured
 export PTCG_SCHEMA_MIGRATED=1
 case "${PTCG_BATTLE_CONTRACT_AUTO_EXPORT:-1}" in
   0|false|FALSE|no|NO|off|OFF) ;;

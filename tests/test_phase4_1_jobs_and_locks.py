@@ -89,7 +89,15 @@ class CoordinationTests(unittest.TestCase):
             (path / '006_example.sql').unlink()
             with self.assertRaisesRegex(RuntimeError, '006'):
                 bundle.migrations(path)
-        for file in ('.github/workflows/deploy.yml', 'deploy/sync-code-to-vps.ps1'):
+        # The actual deployer now pulls the complete git tree, verifies the
+        # container and only then records a successful deployment.
+        pull = (ROOT / 'deploy/auto-deploy.sh').read_text()
+        self.assertIn('git fetch', pull)
+        self.assertIn('/api/ready', pull)
+        self.assertLess(pull.index('pg_dump'), pull.index('git reset --hard'))
+        self.assertLess(pull.index('docker compose'), pull.index('curl --max-time'))
+        self.assertLess(pull.index('curl --max-time'), pull.index('mv -f "$DEPLOYED_FILE.tmp.$$" "$DEPLOYED_FILE"'))
+        for file in ('deploy/sync-code-to-vps.ps1',):
             script = (ROOT / file).read_text().replace("'", "")
             self.assertLess(script.index('/backend/migrations/*.sql'), script.index("--exclude=*.sql"))
             self.assertIn('/api/ready', script)
@@ -108,7 +116,7 @@ class CoordinationTests(unittest.TestCase):
             (src / html).parent.mkdir(parents=True)
             shutil.copy(ROOT / html, src / html)
             (src / 'backup.sql').write_text('must not ship')
-            for index, file in enumerate(('.github/workflows/deploy.yml', 'deploy/sync-code-to-vps.ps1')):
+            for index, file in enumerate(('deploy/sync-code-to-vps.ps1',)):
                 dest = Path(tmp) / str(index)
                 filters = re.findall(r'--(?:include|exclude)=\S+', (ROOT / file).read_text().replace("'", ""))
                 subprocess.run(['rsync', '-a', '--checksum', *filters, str(src) + '/', str(dest) + '/'],

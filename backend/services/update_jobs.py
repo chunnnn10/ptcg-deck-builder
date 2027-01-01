@@ -383,7 +383,10 @@ class Coordinator:
         stats.update(status=status, success=status in SUCCESS)
         now = self.now(conn)
         retry_at = None
-        if row['slot_key'] and status in ('failed', 'partial') and row['attempt'] < MAX_ATTEMPTS:
+        # A backfill is already a recurring bounded retry. Replaying a partly
+        # committed batch every 30s would starve daily work and overrun budgets.
+        if (row['slot_key'] and row['pipeline'] not in ('jp_decks.history', 'limitless.history')
+                and status in ('failed', 'partial') and row['attempt'] < MAX_ATTEMPTS):
             retry_at = now + timedelta(seconds=30 * 2 ** (row['attempt'] - 1) + random.uniform(0, 15))
         now, retry_at = self._stamp(now), self._stamp(retry_at)
         summary = _json(stats)

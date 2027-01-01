@@ -2871,8 +2871,8 @@ def clear_card_roles():
 def start_daily_update():
     from services.deck_importer.deck_updater import start_shop
     data = _payload()
-    return _accepted(start_shop('daily', data.get('bot_count', 3),
-                                **_claim()))
+    pages = None if config.JP_DECK_AUTHORIZED_PAGINATION else {'DJ': 1, 'DE': 1}
+    return _accepted(start_shop('daily', data.get('bot_count', 3), pages_per_source=pages, **_claim()))
 
 
 @main_bp.route('/api/admin/deck-update/full', methods=['POST'])
@@ -2881,8 +2881,13 @@ def start_daily_update():
 def start_full_update():
     from services.deck_importer.deck_updater import start_shop
     data = _payload()
-    return _accepted(start_shop('full', data.get('bot_count', 5),
-                                **_claim()))
+    workers = jobs.integer(data.get('bot_count', 5), 'bot_count', 1, 16)
+    if not config.JP_DECK_AUTHORIZED_PAGINATION:
+        holder = jobs.coordinator().active('decks:shop')
+        if holder:
+            raise jobs.Conflict(holder)
+        raise ValueError('未啟用來源分頁授權，請改用每日更新或補漏。')
+    return _accepted(start_shop('full', workers, **_claim()))
 
 
 @main_bp.route('/api/admin/deck-update/status', methods=['GET'])
@@ -2899,6 +2904,10 @@ def get_deck_update_status():
 def start_deck_gap_fill():
     from services.deck_importer.deck_updater import start_shop
     data = _payload()
+    if not config.JP_DECK_AUTHORIZED_PAGINATION:
+        from services.deck_importer.deck_updater import run_history_batch
+        return _accepted(run_history_batch(data.get('bot_count', 3), pages_per_run=0,
+                                           max_decks=config.JP_DECK_HISTORY_MAX_DECKS, **_claim()))
     return _accepted(start_shop('gap_fill', data.get('bot_count', 3),
                                 pages_per_run=data.get('pages', config.JP_DECK_GAP_FILL_PAGES), **_claim()))
 
@@ -2911,6 +2920,14 @@ def start_deck_detail_backfill():
     data = _payload()
     return _accepted(start_shop('detail_backfill', data.get('bot_count', 3),
                                 max_decks=data.get('max_decks'), stale_days=data.get('stale_days'), **_claim()))
+
+
+@main_bp.route('/api/admin/auto-update/overview')
+@admin_required
+@_job_errors
+def get_update_overview():
+    from services.update_overview import overview
+    return jsonify({'success': True, 'overview': overview()})
 
 
 @main_bp.route('/api/admin/auto-update/runs', methods=['GET'])

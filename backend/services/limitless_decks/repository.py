@@ -439,6 +439,7 @@ def upsert_tournament_deck_entry(
     *,
     entry_id: str | None = None,
     snapshot_generation: int | None = None,
+    has_active: bool | None = None,
 ) -> str | None:
     tournament_id = deck.get("tournament_id")
     deck_id = deck.get("deck_id")
@@ -447,7 +448,8 @@ def upsert_tournament_deck_entry(
     placement = deck.get("placement")
     player_name = deck.get("player_name") or ""
     resolved_entry_id = entry_id or stable_entry_id(str(tournament_id), str(deck_id))
-    has_active = _has_entry_active_col(getattr(cursor, 'connection', None))
+    if has_active is None:
+        has_active = _has_entry_active_col(getattr(cursor, 'connection', None))
     if has_active:
         gen = int(snapshot_generation or 1)
         cursor.execute(
@@ -551,7 +553,7 @@ def sync_tournament_entries(cursor, tournament_id: str, decks: list[dict]) -> di
         eid = stable_entry_id(str(tournament_id), did, occ)
         deck_copy = dict(deck, tournament_id=tournament_id)
         upsert_tournament_deck_entry(
-            cursor, deck_copy, entry_order, entry_id=eid, snapshot_generation=next_gen
+            cursor, deck_copy, entry_order, entry_id=eid, snapshot_generation=next_gen, has_active=has_active
         )
         active_ids.append(eid)
 
@@ -815,6 +817,8 @@ def find_local_tw_card_row_by_name(cursor, card_name: str | None, section: str |
     if row:
         return row
 
+    if not _db.has_table(cursor.connection, 'jp_cards'):
+        return None
     cursor.execute(
         """
         SELECT chinese_name
@@ -1035,6 +1039,8 @@ def prefetch_tcgdex(cards, *, by_id=False):
         return
     with closing(database.get_db_connection()) as conn:
         cur = conn.cursor()
+        if not _db.has_table(conn, 'cards'):
+            return
         misses = [card for card in cards if not resolve_local_tw_card_row(cur, card, use_tcgdex=False)]
         if by_id:
             for card in misses:
@@ -1056,6 +1062,13 @@ def prefetched_match(cursor, card):
         return None
     return _lookup_tw_names(cursor, card.get('_tw_names'),
                             _preferred_card_type(card.get('section'), card.get('card_name') or ''))
+
+
+def _catalog_available(cursor, table: str) -> bool:
+    # A source deck is independent of the optional local card catalogues.
+    # Do not open a failed PostgreSQL transaction by querying a missing table.
+    conn = cursor.connection
+    return _db.has_table(conn, table) and bool(_db.one(conn, f'SELECT 1 FROM {table} LIMIT 1'))
 
 
 def save_decklist(cursor, deck_id: str, parsed: dict, *, generation: int | None = None, stamp_fetched_at: bool = False) -> None:
@@ -1090,32 +1103,27 @@ def save_decklist(cursor, deck_id: str, parsed: dict, *, generation: int | None 
     )
 
     has_009 = _has_limitless_009(getattr(cursor, 'connection', None))
+    check_jp = language == 'jp' and _catalog_available(cursor, 'jp_cards')
+    check_tw = _catalog_available(cursor, 'cards')
     gen = int(generation or 1)
     for idx, card in enumerate(parsed.get("cards", []), start=1):
         line_order = card.get("line_order") if card.get("line_order") is not None else idx
         card_count = card.get("count") if card.get("count") is not None else 1
         local_jp_card_id = None
-        if language == "jp":
+        if check_jp:
             local_jp_card_id = find_local_jp_card(
                 cursor, card.get("set_code"), card.get("set_number"), card.get("card_name"),
             )
-        tw_row, conf = resolve_local_tw_card_row_with_confidence(
-            cursor,
-            {
-                "language": language,
-                "set_code": card.get("set_code"),
-                "set_number": card.get("set_number"),
-                "card_name": card.get("card_name"),
-                "section": card.get("section"),
-            },
-            use_tcgdex=False,
-        )
-        local_tw_card_id = tw_row.get("card_id") if tw_row else None
-        if not local_tw_card_id:
-            prefetched = prefetched_match(cursor, dict(card, language=language))
-            if prefetched:
-                local_tw_card_id = prefetched.get("card_id")
+        local_tw_card_id, conf = None, 0.0
+        if check_tw:
+            source = {k: card.get(k) for k in ('set_code', 'set_number', 'card_name', 'section')}
+            source['language'] = language
+            tw_row, conf = resolve_local_tw_card_row_with_confidence(cursor, source, use_tcgdex=False)
+            if not tw_row:
+                tw_row = prefetched_match(cursor, dict(source, _tw_names=card.get('_tw_names')))
                 conf = 0.75
+            if tw_row:
+                local_tw_card_id = tw_row.get('card_id')
         if has_009:
             cursor.execute(
                 """
@@ -1459,47 +1467,49 @@ def create_mappings_for_deck(cursor, deck_id: str, mode: str, *, generation: int
     return len(accepted_rows)
 
 
-def deck_needs_fetch(cursor, deck_id: str, stale_hours: int = 24, *, include_bling=False) -> bool:
-    if int(stale_hours or 0) <= 0:
-        return True
-    if _has_limitless_009(getattr(cursor, 'connection', None)):
-        modes = ('normal', 'bling') if include_bling else ('normal',)
-        cursor.execute(
-            """
-            SELECT mode, language, generation, status, gap_reason,
-                   (fetched_at > CURRENT_TIMESTAMP - %s * interval '1 hour') AS fresh
-            FROM limitless_deck_snapshots
-            WHERE deck_id = %s AND mode = ANY(%s::text[])
-            """,
-            (int(stale_hours), deck_id, list(modes)),
-        )
-        snaps = {(r["mode"], r["language"]): r for r in cursor.fetchall()}
-        for mode in modes:
-            jp = snaps.get((mode, "jp"))
-            en = snaps.get((mode, "en"))
-            if not jp or not en:
-                return True
-            if jp["status"] != "published" or en["status"] != "published":
-                return True
-            if jp["gap_reason"] or en["gap_reason"]:
-                return True
-            if int(jp["generation"] or 0) <= 0 or jp["generation"] != en["generation"]:
-                return True
-            if not jp["fresh"] or not en["fresh"]:
-                return True
-        return False
+def deck_work(cursor, deck_ids, stale_hours: int, include_bling: bool) -> dict[str, int]:
+    """Rank missing (3), gapped (2), stale (1) and verified fresh (0) in one read.
 
+    A pair of snapshot headers alone is not proof of publication. A deleted,
+    truncated or mixed-generation card list must go through both languages again.
+    """
+    ids = list(dict.fromkeys(deck_ids))
+    if not ids:
+        return {}
+    modes = ['normal', 'bling'] if include_bling else ['normal']
     cursor.execute(
         """
-        SELECT 1 FROM limitless_decks d
-        WHERE d.deck_id = %s
-          AND d.fetched_at > CURRENT_TIMESTAMP - %s * interval '1 hour'
-          AND (SELECT count(DISTINCT (c.mode, c.language)) FROM limitless_deck_cards c
-               WHERE c.deck_id=d.deck_id AND (c.mode='normal' OR %s)) = %s
-        """,
-        (deck_id, stale_hours, include_bling, 4 if include_bling else 2),
+        SELECT s.deck_id, s.mode, s.language, s.generation, s.card_count,
+               s.status='published' AND s.gap_reason='' AND s.generation>0
+                 AND s.raw_hash<>'' AND s.line_count>0 AND s.card_count>0
+                 AND count(c.id)=s.line_count AND sum(c.count)=s.card_count
+                 AND min(c.line_order)=1 AND max(c.line_order)=s.line_count
+                 AND bool_and(c.generation=s.generation AND c.count>0
+                     AND btrim(coalesce(c.card_name,''))<>'') AS valid,
+               s.fetched_at > CURRENT_TIMESTAMP - %s * interval '1 hour' AS fresh
+        FROM limitless_deck_snapshots s
+        LEFT JOIN limitless_deck_cards c USING (deck_id, mode, language)
+        WHERE s.deck_id=ANY(%s::text[]) AND s.mode=ANY(%s::text[])
+        GROUP BY s.deck_id, s.mode, s.language
+        """, (int(stale_hours or 0), ids, modes),
     )
-    return cursor.fetchone() is None
+    snaps = {(r['deck_id'], r['mode'], r['language']): r for r in cursor.fetchall()}
+    work = dict.fromkeys(ids, 0)
+    for did in ids:
+        for mode in modes:
+            jp, en = (snaps.get((did, mode, lang)) for lang in ('jp', 'en'))
+            if not jp or not en:
+                work[did] = 3
+            elif (not jp['valid'] or not en['valid'] or jp['generation'] != en['generation']
+                  or jp['card_count'] != en['card_count']):
+                work[did] = max(work[did], 2)
+            elif not jp['fresh'] or not en['fresh'] or not stale_hours:
+                work[did] = max(work[did], 1)
+    return work
+
+
+def deck_needs_fetch(cursor, deck_id: str, stale_hours: int = 24, *, include_bling=False) -> bool:
+    return bool(deck_work(cursor, [deck_id], stale_hours, include_bling)[deck_id])
 
 
 def list_tournaments(q: str = "", page: int = 1, region: str = "", fmt: str = "") -> dict:

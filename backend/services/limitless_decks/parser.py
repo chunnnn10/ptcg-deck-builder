@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import re
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from urllib.parse import urljoin, urlparse
 
 from bs4 import BeautifulSoup
@@ -15,26 +15,22 @@ def absolute_url(href: str | None) -> str:
     return urljoin(BASE_URL, href or "")
 
 
-def tournament_id_from_url(href: str | None) -> str | None:
-    path = urlparse(absolute_url(href)).path
-    match = re.search(r"/tournaments/jp/(\d+)", path)
+def _source_id(href: str | None, prefix: str) -> str | None:
+    url = urlparse(absolute_url(href))
+    if url.netloc != urlparse(BASE_URL).netloc or url.scheme != 'https':
+        return None
+    match = re.fullmatch(prefix + r'/(jp/)?([0-9]+)/?', url.path)
     if match:
-        return f"jp-{match.group(1)}"
-    match = re.search(r"/tournaments/(\d+)", path)
-    if match:
-        return match.group(1)
+        return ('jp-' if match[1] else '') + match[2]
     return None
+
+
+def tournament_id_from_url(href: str | None) -> str | None:
+    return _source_id(href, '/tournaments')
 
 
 def deck_id_from_url(href: str | None) -> str | None:
-    path = urlparse(absolute_url(href)).path
-    match = re.search(r"/decks/list/jp/(\d+)", path)
-    if match:
-        return f"jp-{match.group(1)}"
-    match = re.search(r"/decks/list/(\d+)", path)
-    if match:
-        return match.group(1)
-    return None
+    return _source_id(href, '/decks/list')
 
 
 def tournament_url_from_id(tournament_id: str) -> str:
@@ -107,42 +103,61 @@ def _parse_infobox(soup: BeautifulSoup) -> dict:
     }
 
 
-def has_next_index_page(html: str, current_page: int) -> bool | None:
-    """Inspect real pagination links in index HTML; return True/False if pagination exists, None if absent."""
+def index_pagination(html: str, current_page: int) -> tuple[bool | None, int | None]:
+    """Return (has_next, known_last). A redirected first page is not a short final page."""
     if not isinstance(html, (str, bytes)):
-        return None
-    soup = BeautifulSoup(html or "", "html.parser")
-    nav = soup.select_one(".pagination, ul.pagination, nav[aria-label*='page' i]")
-    page_nums = set()
-    for link in soup.select("a[href*='page=']"):
-        match = re.search(r"[?&]page=(\d+)", link.get("href") or "")
-        if match:
-            page_nums.add(int(match.group(1)))
-    if page_nums:
-        return any(num > current_page for num in page_nums)
+        return None, None
+    soup = BeautifulSoup(html or '', 'html.parser')
+    nav = soup.select_one(".pagination, nav[aria-label*='page' i]")
     if nav:
-        next_link = nav.select_one("a[rel='next'], a.next")
-        return next_link is not None
-    return None
+        active = nav.select_one('[aria-current="page"], .active')
+        current = nav.get('data-current') or (active.get_text(strip=True) if active else None)
+        if current is not None and (not current.isdecimal() or int(current) != current_page):
+            raise ValueError(f'Unexpected pagination: requested page {current_page}, got {current}')
+        last = nav.get('data-max')
+        if last is not None:
+            if not last.isdecimal() or not current_page <= int(last) <= 2147483647:
+                raise ValueError(f'Invalid pagination upper bound for page {current_page}')
+            return current_page < int(last), int(last)
+    links = nav or soup
+    if links.select_one('a[rel="next"], a.next'):
+        return True, None
+    nums = {int(m[1]) for link in links.select('a[href*="page="]')
+            if (m := re.search(r'[?&]page=([0-9]+)', link['href']))}
+    if nums or nav:
+        return any(n > current_page for n in nums), None
+    return None, None
+
+
+def has_next_index_page(html: str, current_page: int) -> bool | None:
+    return index_pagination(html, current_page)[0]
+
+
+def _index_entry(row, *, jp: bool):
+    link = row.select_one('a[href*="/tournaments/"]')
+    tid = tournament_id_from_url(link.get('href') if link else None)
+    date = _parse_date(row.get('data-date'))
+    # Completed events cannot be later than today in the easternmost zone.
+    latest = (datetime.now(timezone.utc) + timedelta(hours=14)).date().isoformat()
+    if not tid or tid.startswith('jp-') != jp or not date or date > latest:
+        raise ValueError('Invalid tournament index link, region or date')
+    return tid, date
 
 
 def parse_global_tournament_index(html: str) -> list[dict]:
     soup = BeautifulSoup(html, "html.parser")
     tournaments = []
-    for row in soup.select("tr[data-date][data-name]"):
-        link = row.select_one('a[href^="/tournaments/"]')
-        tournament_id = tournament_id_from_url(link.get("href") if link else None)
-        if not tournament_id:
-            continue
+    for row in soup.select('tr[data-date][data-name], table.completed-tournaments tr:has(td)'):
+        tournament_id, date = _index_entry(row, jp=False)
         tournaments.append({
             "tournament_id": tournament_id,
             "source_region": "global",
-            "title": row.get("data-name") or _clean_text(link.get_text(" ", strip=True) if link else ""),
-            "date": _parse_date(row.get("data-date")),
+            "title": row.get("data-name") or _clean_text(row.get_text(" ", strip=True)),
+            "date": date,
             "location": row.get("data-country") or "",
             "format": row.get("data-format") or "",
             "players": _int_or_none(row.get("data-players")),
-            "url": absolute_url(link.get("href")),
+            "url": tournament_url_from_id(tournament_id),
         })
     return tournaments
 
@@ -150,11 +165,8 @@ def parse_global_tournament_index(html: str) -> list[dict]:
 def parse_jp_tournament_index(html: str) -> list[dict]:
     soup = BeautifulSoup(html, "html.parser")
     tournaments = []
-    for row in soup.select("table.data-table tr[data-date][data-shop]"):
-        link = row.select_one('a[href*="/tournaments/jp/"]')
-        tournament_id = tournament_id_from_url(link.get("href") if link else None)
-        if not tournament_id:
-            continue
+    for row in soup.select('tr[data-date][data-shop], table.completed-tournaments tr:has(td)'):
+        tournament_id, date = _index_entry(row, jp=True)
         city = row.get("data-city") or ""
         shop = row.get("data-shop") or ""
         title = f"City League {city}".strip()
@@ -162,11 +174,11 @@ def parse_jp_tournament_index(html: str) -> list[dict]:
             "tournament_id": tournament_id,
             "source_region": "jp",
             "title": title,
-            "date": _parse_date(row.get("data-date")),
+            "date": date,
             "location": shop,
             "format": "standard-jp",
             "players": None,
-            "url": absolute_url(link.get("href")),
+            "url": tournament_url_from_id(tournament_id),
         })
     return tournaments
 
@@ -176,6 +188,8 @@ def parse_tournament_detail(html: str, url: str, source_region: str | None = Non
     tournament_id = tournament_id_from_url(url)
     source_region = source_region or ("jp" if str(tournament_id or "").startswith("jp-") else "global")
     info = _parse_infobox(soup)
+    if soup.select_one('table.completed-tournaments'):
+        raise ValueError('Received an index instead of a tournament')
     decks = []
 
     for row in soup.select("tr[data-rank]"):
@@ -220,6 +234,10 @@ def parse_tournament_detail(html: str, url: str, source_region: str | None = Non
                 "source_region": source_region,
             })
 
+    # Do not retire entries from a partially parsed result table.
+    linked_rows = soup.select('tr:has(a[href*="/decks/list/"])')
+    if len(linked_rows) != len(decks):
+        raise ValueError('Unparsed tournament deck links')
     return {
         "tournament": {
             "tournament_id": tournament_id,
@@ -272,6 +290,13 @@ def parse_decklist(html: str, language: str, mode: str) -> dict:
         raise ValueError(f"Unsupported mode: {mode}")
 
     soup = BeautifulSoup(html, "html.parser")
+    selected_lang = soup.select_one('[data-query="lang"] option[selected]')
+    selected_mode = soup.select_one('[data-query="mode"] option[selected]')
+    if ((selected_lang and selected_lang.get('value') != language) or
+            any(el['data-lang'] != language for el in soup.select('.decklist[data-lang], .decklist-card[data-lang]'))):
+        raise ValueError('Decklist language mismatch')
+    if selected_mode and selected_mode.get('value') not in (('regular', 'normal') if mode == 'normal' else ('bling',)):
+        raise ValueError('Decklist mode mismatch')
     title_el = soup.select_one(".decklist-title")
     title = _strip_price_from_title(title_el.get_text(" ", strip=True) if title_el else "")
     image_map = _image_map_from_visual_cards(soup)
@@ -280,28 +305,35 @@ def parse_decklist(html: str, language: str, mode: str) -> dict:
 
     for column in soup.select(".decklist-column"):
         heading = column.select_one(".decklist-column-heading")
-        section = _section_from_heading(heading.get_text(" ", strip=True) if heading else "")
-        for link in column.select("a.card-link"):
+        label = heading.get_text(' ', strip=True) if heading else ''
+        section = _section_from_heading(label)
+        expected = re.search(r'\(([0-9]+)\)', label)
+        start = len(cards)
+        links = column.select('a.card-link')
+        wrappers = column.select('.decklist-card')
+        if wrappers and len(wrappers) != len(links):
+            raise ValueError('Incomplete decklist card links')
+        for link in links:
             count_el = link.select_one(".card-count")
             name_el = link.select_one(".card-name")
             href = link.get("href") or ""
-            match = re.search(r"/cards/(jp|en)/([^/]+)/([^/?#]+)", href)
-            if match:
-                link_lang = match.group(1).lower()
-                if link_lang != language:
-                    raise ValueError(
-                        f"Decklist language mismatch: requested {language}, found /cards/{link_lang}/"
-                    )
-            count = _int_or_none(count_el.get_text(strip=True) if count_el else "")
-            if not count or count <= 0:
+            url = urlparse(absolute_url(href))
+            match = re.fullmatch(r"/cards/(jp|en)/([^/]+)/([^/]+)/?", url.path)
+            if not match or url.netloc != urlparse(BASE_URL).netloc or url.scheme != 'https':
+                raise ValueError('Invalid decklist card link')
+            # Even an English page can contain an unreleased JP printing with
+            # ?translate=en. Never publish that printing as an English one.
+            if match[1] != language:
+                raise ValueError(f"Decklist language mismatch: requested {language}, found /cards/{match[1]}/")
+            quantity = count_el.get_text(strip=True) if count_el else ''
+            if not re.fullmatch(r'[1-9][0-9]*', quantity):
                 raise ValueError(f"Invalid or missing card count in {language}/{mode} decklist")
+            count = int(quantity)
             card_name = _clean_text(name_el.get_text(" ", strip=True) if name_el else "")
             if not card_name:
                 raise ValueError(f"Missing card name in {language}/{mode} decklist")
 
-            set_img = link.select_one("img.set")
-            set_code = match.group(2) if match else (set_img.get("alt") if set_img else "")
-            set_number = match.group(3) if match else ""
+            set_code, set_number = match[2], match[3]
             line_order += 1
             cards.append({
                 "language": language,
@@ -315,6 +347,9 @@ def parse_decklist(html: str, language: str, mode: str) -> dict:
                 "limitless_card_url": absolute_url(href) if href else "",
                 "limitless_image_url": image_map.get((set_code, set_number), ""),
             })
+
+        if expected and int(expected[1]) != sum(c['count'] for c in cards[start:]):
+            raise ValueError('Decklist section count mismatch')
 
     raw_text = build_raw_text(cards)
     raw_hash = hashlib.sha256(raw_text.encode("utf-8")).hexdigest() if raw_text else ""

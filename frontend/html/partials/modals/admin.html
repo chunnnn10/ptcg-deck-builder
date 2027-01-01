@@ -676,7 +676,7 @@
 
             <!-- Tabs -->
             <div class="flex border-b border-gray-700 bg-gray-850 overflow-x-auto custom-scroll">
-                <button @click="deckAdminTab = 'jp'"
+                <button @click="openDeckAdmin"
                         :class="deckAdminTab === 'jp' ? 'bg-gray-900 text-red-400 border-b-2 border-red-500' : 'text-gray-400 hover:text-white hover:bg-gray-800'"
                         class="px-4 sm:px-6 py-3 font-bold text-xs sm:text-sm transition flex items-center gap-2 whitespace-nowrap shrink-0">
                     <span class="ms" aria-hidden="true">temple_buddhist</span> 日本
@@ -686,7 +686,7 @@
                         class="px-4 sm:px-6 py-3 font-bold text-xs sm:text-sm transition flex items-center gap-2 whitespace-nowrap shrink-0">
                     <span class="ms" aria-hidden="true">flag</span> 美國
                 </button>
-                <button @click="deckAdminTab = 'cl'"
+                <button @click="openLimitlessAdmin"
                         :class="deckAdminTab === 'cl' ? 'bg-gray-900 text-yellow-400 border-b-2 border-yellow-500' : 'text-gray-400 hover:text-white hover:bg-gray-800'"
                         class="px-4 sm:px-6 py-3 font-bold text-xs sm:text-sm transition flex items-center gap-2 whitespace-nowrap shrink-0">
                     <span class="ms" aria-hidden="true">emoji_events</span> LimitLess
@@ -701,6 +701,31 @@
             <!-- Content -->
             <div class="flex-1 overflow-y-auto p-3 sm:p-6 custom-scroll">
 
+                <section v-if="deckAdminTab === 'jp' || deckAdminTab === 'cl'" class="mb-4 p-4 bg-gray-800 rounded-xl text-sm">
+                    <div class="flex items-center justify-between gap-2">
+                        <h3 class="font-bold text-white">資料同步</h3>
+                        <button class="text-yellow-400 py-2" @click="loadUpdateOverview" :disabled="updateOverview.loading">[[ updateOverview.loading ? '讀取中…' : '重新整理' ]]</button>
+                    </div>
+                    <p v-if="updateOverview.error" class="text-red-400" role="alert">[[ updateOverview.error ]]</p>
+                    <template v-if="updateOverview.snapshot">
+                        <div class="text-xs text-gray-400 mb-3">[[ updateOverview.snapshot.zone ]] · 截至 [[ updateOverview.snapshot.as_of ]] · 下次日更 [[ updateOverview.snapshot.next_daily ]] · 每 [[ updateOverview.snapshot.interval ]] 分鐘補漏</div>
+                        <div class="grid gap-2 sm:grid-cols-2 text-xs mb-3">
+                            <div class="p-2 rounded bg-gray-900">奶爸 · 庫內最新牌組日期<br>日本 [[ updateOverview.snapshot.dates.shop_jp || '未有資料' ]] ／ 國際 [[ updateOverview.snapshot.dates.shop_en || '未有資料' ]]</div>
+                            <div class="p-2 rounded bg-gray-900">Limitless · 庫內最新賽事日期<br>日本 [[ updateOverview.snapshot.dates.limitless_jp || '未有資料' ]] ／ 全球 [[ updateOverview.snapshot.dates.limitless_global || '未有資料' ]]</div>
+                        </div>
+                        <div v-for="job in updateOverview.snapshot.jobs" :key="job.pipeline" class="py-2 border-t border-gray-700">
+                            <div class="flex flex-wrap gap-2 justify-between"><b>[[ pipelineTitles[job.pipeline] ]]</b>
+                                <span :class="['partial','failed'].includes(job.status) ? 'text-red-400' : 'text-gray-300'">[[ pipelineStates[job.status] || job.status ]]</span></div>
+                            <div class="text-xs text-gray-400">最近嘗試 [[ job.last_attempt || '—' ]] · 最近成功 [[ job.last_success || '—' ]]</div>
+                            <div class="text-xs text-gray-300" v-if="job.last_attempt">最近一批：寫入 [[ job.changed ]] · 無變 [[ job.unchanged ]] · 失敗或隔離 [[ job.failed ]] · 待處理 [[ job.pending ]]</div>
+                            <div class="text-xs text-red-400 break-words" v-if="job.error">[[ job.error ]]</div>
+                            <div class="text-xs text-yellow-400" v-if="job.retry_at">預計重試 [[ job.retry_at ]]</div>
+                        </div>
+                        <div class="text-xs text-gray-300 mt-2">奶爸待補詳情 [[ updateOverview.snapshot.shop_backlog ]] · Limitless 已記錄缺口 [[ updateOverview.snapshot.limitless_snapshot_gaps ]]</div>
+                        <p v-if="!updateOverview.snapshot.paged_shop" class="text-xs text-yellow-400 mt-2">奶爸只同步兩個首頁及已入庫的待補詳情。未獲分頁授權，未涵蓋全部歷史。</p>
+                    </template>
+                </section>
+
                 <!-- ========== 日本牌組管理 ========== -->
                 <div v-if="deckAdminTab === 'jp'" class="space-y-6">
 
@@ -712,16 +737,16 @@
                         </div>
                         <div class="grid grid-cols-2 md:grid-cols-3 gap-2 text-center text-sm">
                             <div class="bg-gray-750 rounded p-2">
-                                <div class="text-xs text-gray-500">最新更新時間</div>
+                                <div class="text-xs text-gray-500">奶爸日更最近成功</div>
                                 <div class="font-bold text-green-400 text-xs mt-1">[[ dailyUpdateState.last_run || '尚未執行' ]]</div>
                             </div>
                             <div class="bg-gray-750 rounded p-2">
                                 <div class="text-xs text-gray-500">下次預計</div>
-                                <div class="font-bold text-yellow-400 text-xs mt-1">[[ dailyUpdateState.next_run || '-' ]]</div>
+                                <div class="font-bold text-yellow-400 text-xs mt-1">[[ (updateOverview.snapshot && updateOverview.snapshot.next_daily) || '-' ]]</div>
                             </div>
                             <div class="bg-gray-750 rounded p-2">
                                 <div class="text-xs text-gray-500">缺漏偵測</div>
-                                <div class="font-bold text-pink-400 text-xs mt-1">[[(dailyUpdateState.gap_fill && dailyUpdateState.gap_fill.last_run) || '尚未執行']]</div>
+                                <div class="font-bold text-pink-400 text-xs mt-1">[[ (dailyUpdateState.history && dailyUpdateState.history.last_run) || (dailyUpdateState.gap_fill && dailyUpdateState.gap_fill.last_run) || '尚未執行' ]]</div>
                             </div>
                         </div>
 
@@ -906,7 +931,7 @@
                                 </div>
                                 <span class="text-xs text-gray-500">(最少 1，越多越快)</span>
                             </div>
-                            <button @click="startFullUpdate"
+                            <button v-if="updateOverview.snapshot && updateOverview.snapshot.paged_shop" @click="startFullUpdate"
                                     class="bg-blue-600 hover:bg-blue-500 text-white px-6 py-3 rounded-full font-bold shadow-lg shadow-blue-600/30 transition transform hover:scale-105 text-sm flex items-center">
                                 <span class="ms mr-2" aria-hidden="true">play_arrow</span> 開始完整更新
                             </button>

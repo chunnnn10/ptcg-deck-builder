@@ -1043,7 +1043,28 @@ function useAdminUpdate() {
         } catch (e) { console.error('Stats error:', e); }
     };
 
+    const updateOverview = reactive({ snapshot: null, error: '', loading: false });
+    const pipelineTitles = { card_db: '官方卡庫', 'jp_decks.daily': '奶爸 · 日更',
+        'jp_decks.history': '奶爸 · 補漏', limitless: 'Limitless · 日更', 'limitless.history': 'Limitless · 補漏' };
+    const pipelineStates = { disabled: '已停用', waiting: '等候派工', queued: '排隊中', running: '更新中',
+        partial: '部分完成', failed: '失敗', cancelling: '停止中', cancelled: '已取消',
+        succeeded: '已完成', no_change: '本批無變動' };
+    const loadUpdateOverview = async () => {
+        if (updateOverview.loading) return;
+        updateOverview.loading = true;
+        try {
+            const res = await fetch('/api/admin/auto-update/overview', { cache: 'no-store' });
+            const data = await parseJsonSafe(res);
+            if (!res.ok || !data.success || !data.overview) throw new Error('unavailable');
+            updateOverview.snapshot = data.overview;
+            updateOverview.error = '';
+        } catch {
+            updateOverview.error = '未能讀取最新狀態，先前資料只供參考。';
+        } finally { updateOverview.loading = false; }
+    };
+
     const openDeckAdmin = () => {
+        loadUpdateOverview();
         showDeckAdmin.value = true;
         deckAdminTab.value = 'jp';
         loadDbStats();
@@ -1052,6 +1073,7 @@ function useAdminUpdate() {
     };
 
     const openLimitlessAdmin = () => {
+        loadUpdateOverview();
         showDeckAdmin.value = true;
         deckAdminTab.value = 'cl';
         loadDbStats();
@@ -2188,6 +2210,7 @@ function useAdminUpdate() {
         mappingState,
         openDeckAdmin,
         openLimitlessAdmin,
+        updateOverview, loadUpdateOverview, pipelineTitles, pipelineStates,
         startMapping,
         pollMappingStatus,
 
