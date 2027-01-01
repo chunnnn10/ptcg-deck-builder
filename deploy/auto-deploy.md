@@ -10,8 +10,17 @@ systemd timer. When `origin/main` moves it:
 3. `docker compose --env-file .env.production -f docker-compose.prod.yml -f docker-compose.prod.local.yml up -d --build db ptcg-web`,
 4. waits up to 180s for `http://127.0.0.1:5577/api/ready`.
 
-A commit that fails readiness is recorded in `$STATE_DIR/failed_sha` and not
-retried until `main` moves again.
+The timer gates on `$STATE_DIR/deployed_sha` (written only after `/api/ready`
+returns OK), never on git HEAD: a fresh clone already sits at `origin/main` and
+a failed build has already moved HEAD, so a HEAD-based gate would skip those
+deploys forever. On success the script also atomically refreshes
+`/usr/local/bin/ptcg-autodeploy` from `deploy/auto-deploy.sh` when they differ,
+so the systemd copy stays in sync with the repo.
+
+Any failure (DB backup, `docker compose up --build`, or readiness timeout)
+records the commit in `$STATE_DIR/failed_sha` + `$STATE_DIR/failed_at` and
+retries the same commit after `RETRY_AFTER` seconds (default 300) instead of
+giving up until `main` moves again.
 
 ## One-time host setup
 
