@@ -102,10 +102,38 @@ def _printing(card: Card, aliases: Mapping) -> dict:
             'ptcgl_code': card.get('ptcgl_code') or _code(aliases, pid, raw, pivot, key)}
 
 
+_MEGA_M_PREFIX_RE = re.compile(r'^M(?:\s+|[A-Z\u30a0-\u30ff\u4e00-\u9fff])')
+
+
 def _box_key(label: str) -> str:
     name = token(label).replace('寶可夢', '').replace('的規則', '').replace('規則', '')
-    return {'太晶': 'tera', 'テラスタル': 'tera', '支援者': 'supporter', '物品': 'item', '物品卡': 'item',
+    return {'太晶': 'tera', 'テラスタル': 'tera', 'tera': 'tera',
+            '超級進化ex': 'mega', '超級進化': 'mega', 'メガシンカex': 'mega',
+            'megaevolutionex': 'mega', 'mega': 'mega',
+            '支援者': 'supporter', '物品': 'item', '物品卡': 'item',
             '光輝': 'radiant', 'v-union放置方法': 'v_union_setup'}.get(name, name or 'rule')
+
+
+def _is_mega_ex(card: Card, boxes: list[dict]) -> bool:
+    tags = {token(t) for t in many(card.get('tags')) + many(card.get('subtypes')) + many(card.get('rule_boxes'))}
+    if tags & {'mega', 'lcex'} or token(card.get('special')) == 'lcex':
+        return True
+    for box in boxes:
+        if _box_key(box.get('name', '')) == 'mega':
+            return True
+        eff = text(box.get('effect'))
+        if ('超級進化' in eff and '3' in eff) or ('mega evolution' in eff.casefold() and '3' in eff):
+            return True
+    for field in ('name', 'canonical_tw_name', 'japanese_name', 'canonical_jp_name', 'enName', 'en_name', 'canonical_en_name'):
+        raw = text(card.get(field))
+        if not raw:
+            continue
+        compact = re.sub(r'[\s\-]+', '', raw).casefold()
+        if not compact.endswith('ex'):
+            continue
+        if raw.startswith(('超級', 'メガ')) or raw.casefold().startswith('mega ') or _MEGA_M_PREFIX_RE.match(raw):
+            return True
+    return False
 
 
 def _card_layers(card: Card, key: str, tw: bool) -> tuple[dict, dict]:
@@ -114,6 +142,9 @@ def _card_layers(card: Card, key: str, tw: bool) -> tuple[dict, dict]:
     label = ('Basic Energy' if basic else 'Special Energy') if kind == 'energy' else subtype(card)
     attacks, abilities, boxes, effect = split_skills(card)
     retreat = card.get('retreat_cost') if card.get('retreat_cost') is not None else card.get('retreat')
+    rule_boxes = {_box_key(b['name']) for b in boxes}
+    if kind == 'pokemon' and _is_mega_ex(card, boxes):
+        rule_boxes.add('mega')
     core = {
         'logical_card_key': key, 'supertype': kind, 'subtypes': [label] if label else [],
         'hp': integer(card.get('hp')) if kind == 'pokemon' else 0,
@@ -122,7 +153,7 @@ def _card_layers(card: Card, key: str, tw: bool) -> tuple[dict, dict]:
         'evolves_from_name': text(card.get('evolves_from') or card.get('evolveFrom')),
         'retreat_cost': len(retreat) if isinstance(retreat, list) else integer(retreat),
         'weaknesses': _affinities(card, 'weakness'), 'resistances': _affinities(card, 'resistance'),
-        'abilities': [], 'attacks': [], 'rule_boxes': sorted({_box_key(b['name']) for b in boxes}),
+        'abilities': [], 'attacks': [], 'rule_boxes': sorted(rule_boxes),
         'regulation_marks': marks(card), 'logic_facts': [],
     }
     locale = {'name': text(card.get('name') if tw else card.get('canonical_tw_name')),

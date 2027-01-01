@@ -4,13 +4,15 @@ from __future__ import annotations
 from collections.abc import Iterable
 from copy import deepcopy
 
-from .catalog import CardCatalog, normalized
-from .combat import (afflicted, attack, can_attack, checkup, knock_out, resolve_combat,
-                     retreat_cost)
+from .catalog import CardCatalog, normalize_energy_type, normalized
+from .combat import (LOCK_KIND, LOCK_PASSIVE, active_locks, afflicted, attack, can_attack, checkup,
+                     has_condition_immunity, knock_out, locked, resolve_combat, retreat_cost)
 from .deck_adapter import validate_deck
-from .effects import can_evolve, discard_stadium, evolve, ids, matches, ready, take
-from .energy import can_pay_retreat_cost, energy_kind
+from .effects import (can_evolve, discard_stadium, effective_max_bench, evolve, ids, matches,
+                      queue_trigger, ready, sync_bench_limits, take)
+from .energy import can_pay_retreat_cost, energy_kind, is_team_rocket_pokemon
 from .facts import rule
+from .hp_rules import max_hp
 from .models import (CardInstance, Command, DeckEntry, Json, MatchState, Phase, PlayerState,
                      PokemonInPlay, RuleError)
 from .prompts import PromptType as Q, ask, respond
@@ -91,7 +93,20 @@ class BattleEngine:
         p = state.current
         state.phase = Phase.MAIN
         state.turn_number += 1
-        state.turn_flags.clear()
+        # Preserve unexpired cross-turn keys (locks, KO tracking, next-turn DR/EX immunity).
+        kept: Json = {}
+        for k, v in state.turn_flags.items():
+            if k.startswith('lock:') and isinstance(v, dict) and int(v.get('expiry', 0)) >= state.turn_number:
+                kept[k] = v
+            elif k == 'ko_by_turn' and isinstance(v, dict):
+                recent = {pid: t for pid, t in v.items() if int(t) >= state.turn_number - 1}
+                if recent:
+                    kept[k] = recent
+            elif k in ('next_turn_dr', 'prevent_ex_damage') and isinstance(v, list):
+                live = [e for e in v if isinstance(e, dict) and int(e.get('expiry', 0)) >= state.turn_number]
+                if live:
+                    kept[k] = live
+        state.turn_flags = kept
         p.energy_attached_this_turn = p.supporter_played_this_turn = False
         p.retreated_this_turn = p.stadium_played_this_turn = False
         for m in p.board:
@@ -127,7 +142,11 @@ class BattleEngine:
 
     def _trainer_actions(self, state: MatchState, card: CardInstance) -> Iterable[Json]:
         p, key = state.current, card.logical_card_key
-        trainer_type = self.catalog.rules(key).trainer_type
+        rules = self.catalog.rules(key)
+        trainer_type = rules.trainer_type
+        lock_kind = LOCK_KIND.get(trainer_type)
+        if lock_kind and locked(state, self.catalog, p.player_id, lock_kind):
+            return
         base = {'type': 'PLAY_TRAINER', 'card_id': card.instance_id}
         if trainer_type == 'Pokémon Tool':
             for m in p.board:
@@ -137,10 +156,12 @@ class BattleEngine:
             if not p.stadium_played_this_turn and (not state.stadium or normalized(self.catalog.name(key)) !=
                                                   normalized(self.catalog.name(state.stadium.logical_card_key))):
                 yield base
-        elif trainer_type == 'Supporter' and (p.supporter_played_this_turn or
-                                               state.turn_number == 1 and p.player_id == state.first_player):
+        elif trainer_type == 'Supporter' and (
+                p.supporter_played_this_turn
+                or (state.turn_number == 1 and p.player_id == state.first_player
+                    and not rules.trainer.get('first_turn_allowed'))):
             return
-        elif ready(state, self.catalog, self.catalog.rules(key).trainer, from_hand=True):
+        elif ready(state, self.catalog, rules.trainer, from_hand=True):
             yield base
 
     def get_legal_actions(self, state: MatchState, player_id: str) -> list[Json]:
@@ -154,12 +175,13 @@ class BattleEngine:
         if player_id != state.active_player or state.phase != Phase.MAIN:
             return []
         p = state.current
+        bench_cap = effective_max_bench(state, self.catalog, p)
         actions = []
         for card in p.hand:
             data = self.catalog.get_core(card.logical_card_key)
             ref = card.instance_id
             if data['supertype'] == 'pokemon':
-                if data['stage'] == 'Basic' and len(p.bench) < p.max_bench_size:
+                if data['stage'] == 'Basic' and len(p.bench) < bench_cap:
                     actions.append({'type': 'PLAY_BASIC', 'card_id': ref})
                 elif data['stage'] != 'Basic':
                     for m in p.board:
@@ -173,17 +195,18 @@ class BattleEngine:
             if not m.ability_used_this_turn:
                 for index, ability in enumerate(self.catalog.rules(m.top.logical_card_key).abilities):
                     if (not ability.get('trigger') and (not ability.get('active_only') or m is p.active)
-                            and ready(state, self.catalog, ability)):
+                            and ready(state, self.catalog, ability, mon=m)):
                         actions.append({'type': 'USE_ABILITY', 'pokemon_id': m.instance_id, 'ability_index': index})
         if state.stadium and not state.turn_flags.get('stadium_used'):
             if ready(state, self.catalog, self.catalog.rules(state.stadium.logical_card_key).trainer):
                 actions.append({'type': 'USE_STADIUM'})
         if p.active:
+            rcost = retreat_cost(p, self.catalog, state)
             if (not p.retreated_this_turn and p.bench
                     and p.active.effect_markers.get('retreat_lock') != state.turn_number
                     and self.catalog.rules(p.active.top.logical_card_key).trainer.get('op') != 'PLAY_DOLL'
                     and not afflicted(p.active, 'asleep', 'paralyzed')
-                    and can_pay_retreat_cost(p.active, retreat_cost(p, self.catalog), self.catalog, state)):
+                    and can_pay_retreat_cost(p.active, rcost, self.catalog, state)):
                 actions.append({'type': 'RETREAT'})
             if self.catalog.rules(p.active.top.logical_card_key).trainer.get('op') == 'PLAY_DOLL' and p.bench:
                 actions.append({'type': 'RETURN_DOLL'})
@@ -240,7 +263,7 @@ class BattleEngine:
                         printing_id=p.active.top.printing_id,
                         target_id=p.active.instance_id)
             p.retreated_this_turn = True
-            state.enqueue(rule('ENERGY_DISCARD', count=retreat_cost(p, self.catalog), reason='retreat'),
+            state.enqueue(rule('ENERGY_DISCARD', count=retreat_cost(p, self.catalog, state), reason='retreat'),
                           rule('PROMOTE', player_id=p.player_id))
         elif kind == 'RETURN_DOLL':
             state.event(kind, player_id=p.player_id,
@@ -261,9 +284,13 @@ class BattleEngine:
             mon.ability_used_this_turn = True
             if step.get('once'):
                 state.turn_flags[step['once']] = True
+            if step.get('once_family'):
+                state.turn_flags[f'family:{step["once_family"]}'] = True
             if step.get('power'):
                 p.powers_used.append(step['power'])
-            state.enqueue(step)
+            inner = {k: v for k, v in step.items() if k != 'once_family'}
+            inner['_source_mon_id'] = mon.instance_id
+            state.enqueue(inner)
         elif kind == 'USE_STADIUM':
             state.event(kind, player_id=p.player_id,
                         card_key=state.stadium.logical_card_key,
@@ -278,10 +305,13 @@ class BattleEngine:
                             card_key=card.logical_card_key,
                             printing_id=card.printing_id,
                             target_id=card.instance_id, target_zone='bench')
+                sync_bench_limits(state, self.catalog)
+                queue_trigger(state, self.catalog, p.bench[-1], 'bench')
             elif kind == 'EVOLVE':
                 mon = p.pokemon(cmd['target_id'])
                 from_key = mon.top.logical_card_key
                 evolve(state, self.catalog, mon, card)
+                sync_bench_limits(state, self.catalog)
                 state.event(kind, player_id=p.player_id,
                             card_key=card.logical_card_key,
                             printing_id=card.printing_id,
@@ -298,10 +328,31 @@ class BattleEngine:
                             target_key=mon.top.logical_card_key,
                             target_id=mon.instance_id,
                             target_zone='active' if mon is p.active else 'bench')
-                if mon is not p.active and energy_kind(card, self.catalog) == 'jet':
+                ekind = energy_kind(card, self.catalog)
+                mon_types = {normalize_energy_type(t) for t in self.catalog.get_core(mon.top.logical_card_key).get('types', [])}
+                if ekind == 'tr_energy' and not is_team_rocket_pokemon(mon, self.catalog):
+                    p.discard.append(take(mon.attached_energy, card.instance_id))
+                elif ekind == 'jet' and mon is not p.active:
                     p.promote(mon.instance_id)
+                elif ekind == 'enriching':
+                    drawn = min(4, len(p.deck))
+                    p.draw(4)
+                    if drawn:
+                        state.event('DRAW', player_id=p.player_id, count=drawn)
+                elif ekind == 'telepathic' and 'Psychic' in mon_types:
+                    if p.deck and len(p.bench) < effective_max_bench(state, self.catalog, p):
+                        state.enqueue(rule('SEARCH_DECK', filter='basic,type:Psychic', count=2,
+                                           destination='bench', optional=True, reveal=True, shuffle=True))
+                elif ekind == 'bubbly_water' and 'Water' in mon_types:
+                    mon.special_conditions.clear()
+                elif has_condition_immunity(mon, state, self.catalog):
+                    mon.special_conditions.clear()
             elif kind == 'PLAY_TRAINER':
-                trainer_type = self.catalog.rules(card.logical_card_key).trainer_type
+                rules = self.catalog.rules(card.logical_card_key)
+                trainer_type = rules.trainer_type
+                lock_kind = LOCK_KIND.get(trainer_type)
+                if lock_kind and locked(state, self.catalog, p.player_id, lock_kind):
+                    raise RuleError('Locked')
                 if trainer_type == 'Pokémon Tool':
                     mon = p.pokemon(cmd['target_id'])
                     mon.attached_tools.append(card)
@@ -321,15 +372,25 @@ class BattleEngine:
                                 card_key=card.logical_card_key,
                                 printing_id=card.printing_id,
                                 trainer_type=trainer_type)
+                    # Clear special conditions immediately if Stadium grants CONDITION_IMMUNITY.
+                    for pl in state.players.values():
+                        for m in pl.board:
+                            if has_condition_immunity(m, state, self.catalog):
+                                m.special_conditions.clear()
+                    sync_bench_limits(state, self.catalog)
+                    # If a stadium (e.g. Gravity Mountain) dropped max HP below damage, trigger KO.
+                    if any(m.total_damage >= max_hp(state, self.catalog, m)
+                           for pl in state.players.values() for m in pl.board):
+                        state.enqueue(rule('KNOCK_OUT'))
                 else:
                     state.event(kind, player_id=p.player_id,
                                 card_key=card.logical_card_key,
                                 printing_id=card.printing_id,
                                 trainer_type=trainer_type)
-                    if self.catalog.rules(card.logical_card_key).trainer.get('op') == 'PLAY_DOLL':
+                    if rules.trainer.get('op') == 'PLAY_DOLL':
                         p.play_basic(card, state.turn_number)
                         return
                     p.discard.append(card)
                     if trainer_type == 'Supporter':
                         p.supporter_played_this_turn = True
-                    state.enqueue(self.catalog.rules(card.logical_card_key).trainer)
+                    state.enqueue(rules.trainer)

@@ -5,7 +5,8 @@ from copy import deepcopy
 from dataclasses import asdict
 
 from .catalog import CardCatalog
-from .combat import estimate_attack_damage, retreat_cost
+from .combat import active_locks, estimate_attack_damage, retreat_cost
+from .hp_rules import hp_view
 from .models import CardInstance, Json, MatchState, PlayerState, PokemonInPlay
 
 _EVENT_CATEGORY = {
@@ -17,16 +18,21 @@ _EVENT_CATEGORY = {
     'PLAY_TRAINER': 'play_trainer',
     'USE_STADIUM': 'play_trainer',
     'USE_ABILITY': 'use_ability',
+    'ABILITY': 'use_ability',
     'DECLARE_ATTACK': 'attack',
     'DAMAGE': 'damage',
     'CONFUSION_DAMAGE': 'damage',
     'CHECKUP_DAMAGE': 'damage',
     'CONDITION': 'damage',
+    'COUNTERS_MOVED': 'damage',
+    'COUNTERS_PLACED': 'damage',
+    'LOCK': 'damage',
     'KNOCK_OUT': 'knockout',
     'PRIZE': 'prize',
     'RETREAT': 'retreat',
     'PROMOTE': 'retreat',
     'RETURN_DOLL': 'retreat',
+    'RETURN_SELF': 'retreat',
     'HEAL': 'heal',
     'GAME_OVER': 'victory',
     'CONCEDE': 'victory',
@@ -34,6 +40,7 @@ _EVENT_CATEGORY = {
     'COIN_FLIP': 'coin',
 }
 _COND_ZH = {'poisoned': '中毒', 'burned': '灼傷', 'asleep': '睡眠', 'paralyzed': '麻痺', 'confused': '混亂'}
+_LOCK_ZH = {'item': '物品卡', 'supporter': '支援者卡', 'stadium': '競技場卡'}
 _REASON_ZH = {
     'PRIZES': '取完所有獎賞卡',
     'NO_POKEMON': '對手場上沒有剩餘寶可夢',
@@ -50,6 +57,9 @@ def card_view(card: CardInstance, catalog: CardCatalog) -> Json:
     local_url, remote_url = catalog.image_urls(card.printing_id)
     rules = catalog.rules(key)
     marks = row.get('regulation_marks') or []
+    support = rules.support or {'status': 'not_applicable', 'unsupported_clauses': []}
+    support_status = support.get('status', 'not_applicable')
+    unsupported_clauses = deepcopy(support.get('unsupported_clauses', []))
     view = {
         **asdict(card),
         'image_url': local_url,
@@ -62,6 +72,10 @@ def card_view(card: CardInstance, catalog: CardCatalog) -> Json:
         'is_synthetic': card.printing_id.startswith('demo:') or not (local_url or remote_url),
         'prize_value': rules.prize_value,
         'ace_spec': rules.ace_spec,
+        'mega': bool(rules.mega),
+        'effect_supported': support_status in ('full', 'not_applicable'),
+        'support_status': support_status,
+        'unsupported_clauses': unsupported_clauses,
         'energy_types': deepcopy(row.get('types') or []),
     }
     for field in ('name', 'subtype_label', 'effect_text', 'rule_text'):
@@ -74,30 +88,45 @@ def card_view(card: CardInstance, catalog: CardCatalog) -> Json:
     for group in ('abilities', 'attacks'):
         texts = {item['name_key']: item for item in loc[group]}
         view[group] = []
-        for skill in row[group]:
+        for idx, skill in enumerate(row[group]):
             text = texts.get(skill['name_key'], {})
             item = {k: deepcopy(skill[k]) for k in ('name_key', 'energy_cost', 'damage_base', 'damage_modifier') if k in skill}
-            view[group].append({**item, 'name': text.get('name', ''), 'effect': text.get('effect', '')})
+            if group == 'abilities':
+                step = rules.abilities[idx] if idx < len(rules.abilities) else {}
+                eff = str(text.get('effect') or '').strip()
+                supported = True if not eff else bool(step and step.get('op') and step.get('op') != 'UNSUPPORTED')
+            else:
+                atk = rules.attacks[idx] if idx < len(rules.attacks) else None
+                supported = bool(atk.supported) if atk is not None else True
+            view[group].append({**item, 'name': text.get('name', ''), 'effect': text.get('effect', ''),
+                                'supported': supported})
     return view
 
 
 def _pokemon(mon: PokemonInPlay, catalog: CardCatalog, *, state: MatchState | None = None,
              player_id: str | None = None, is_active: bool = False) -> Json:
     stack = [card_view(c, catalog) for c in mon.evolution_stack]
-    if catalog.rules(mon.top.logical_card_key).trainer.get('op') == 'PLAY_DOLL':
-        stack[-1]['hp'] = 30
+    top_rules = catalog.rules(mon.top.logical_card_key)
+    if top_rules.trainer.get('op') == 'PLAY_DOLL':
+        stack[-1]['hp'] = int(top_rules.trainer.get('hp', 30))
     if is_active and state is not None and player_id is not None:
         for idx, atk in enumerate(stack[-1]['attacks']):
             atk['damage_preview'] = estimate_attack_damage(state, catalog, player_id, idx)
+    hv = hp_view(state, catalog, mon) if state is not None else None
+    eff_max_hp = hv['max_hp'] if hv is not None else int(stack[-1]['hp'])
+    hp_bonus = hv['bonus'] if hv is not None else 0
+    hp_mods = hv['modifiers'] if hv is not None else []
+    rem_hp = hv['remaining_hp'] if hv is not None else max(0, eff_max_hp - mon.total_damage)
     result = {'instance_id': mon.instance_id, 'card': stack[-1], 'evolution_stack': stack,
               'attached_energy': [card_view(c, catalog) for c in mon.attached_energy],
               'attached_tools': [card_view(c, catalog) for c in mon.attached_tools],
               'damage_counters': mon.damage_counters, 'total_damage': mon.total_damage,
-              'remaining_hp': max(0, stack[-1]['hp'] - mon.total_damage),
+              'max_hp': eff_max_hp, 'hp_bonus': hp_bonus, 'hp_modifiers': hp_mods,
+              'remaining_hp': rem_hp,
               'special_conditions': mon.special_conditions.copy(), 'turn_played': mon.turn_played,
               'turn_evolved': mon.turn_evolved, 'ability_used_this_turn': mon.ability_used_this_turn}
     if is_active and state is not None and player_id is not None:
-        result['effective_retreat_cost'] = retreat_cost(state.players[player_id], catalog)
+        result['effective_retreat_cost'] = retreat_cost(state.players[player_id], catalog, state)
     return result
 
 
@@ -108,7 +137,7 @@ def _player(state: MatchState, p: PlayerState, catalog: CardCatalog, own: bool) 
     view.update(powers_used=p.powers_used.copy(),
                 hand_count=len(p.hand), deck_count=len(p.deck), prize_count=len(p.prizes),
                 active=_pokemon(p.active, catalog, state=state, player_id=p.player_id, is_active=True) if p.active else None,
-                bench=[_pokemon(mon, catalog) for mon in p.bench],
+                bench=[_pokemon(mon, catalog, state=state, player_id=p.player_id) for mon in p.bench],
                 discard=[card_view(c, catalog) for c in p.discard])
     if own:
         view['hand'] = [card_view(c, catalog) for c in p.hand]
@@ -116,7 +145,8 @@ def _player(state: MatchState, p: PlayerState, catalog: CardCatalog, own: bool) 
 
 
 def _event_view(event: Json, state: MatchState, catalog: CardCatalog, live_board_ids: set[str]) -> Json:
-    public = ('type', 'turn', 'player_id', 'amount', 'heads', 'reason', 'winner', 'prizes', 'condition', 'count')
+    public = ('type', 'turn', 'player_id', 'amount', 'heads', 'reason', 'winner', 'prizes', 'condition', 'count',
+              'lock', 'expiry_turn', 'accepted', 'trigger')
     out: Json = {k: event[k] for k in public if k in event}
     kind = event.get('type', '')
     pid = event.get('player_id')
@@ -195,8 +225,10 @@ def _format_event_zh(out: Json, kind: str, pname: str, card_name: str, from_name
         return f'{pname} 使用了「{card_name}」' if card_name else f'{pname} 使用訓練家卡'
     if kind == 'USE_STADIUM':
         return f'{pname} 發動競技場「{card_name}」效果' if card_name else f'{pname} 使用競技場'
-    if kind == 'USE_ABILITY':
+    if kind in ('USE_ABILITY', 'ABILITY'):
         aname = out.get('ability_name', '')
+        if kind == 'ABILITY' and not out.get('accepted', True):
+            return f'{pname} 略過發動特性'
         if card_name and aname:
             return f'{pname} 發動「{card_name}」特性【{aname}】'
         return f'{pname} 發動特性'
@@ -217,6 +249,14 @@ def _format_event_zh(out: Json, kind: str, pname: str, card_name: str, from_name
     if kind == 'CONDITION':
         who = f'「{target_name}」' if target_name else f'{pname} 的戰鬥寶可夢'
         return f'{who}陷入【{cond}】狀態'
+    if kind == 'COUNTERS_MOVED':
+        return f'{pname} 改放了 {out.get("count", 0)} 個傷害指示物'
+    if kind == 'COUNTERS_PLACED':
+        who = f'「{target_name}」' if target_name else f'{pname} 的寶可夢'
+        return f'在{who}身上放置了 {out.get("count", 0)} 個傷害指示物'
+    if kind == 'LOCK':
+        lkind = _LOCK_ZH.get(str(out.get('lock', '')), str(out.get('lock', '')))
+        return f'{pname} 下回合無法從手牌使出{lkind}'
     if kind == 'KNOCK_OUT':
         who = f'「{card_name}」' if card_name else f'{pname} 的寶可夢'
         prizes = out.get('prizes', 0)
@@ -229,6 +269,8 @@ def _format_event_zh(out: Json, kind: str, pname: str, card_name: str, from_name
         return f'{pname} 派出「{card_name}」進入戰鬥區' if card_name else f'{pname} 派出新的戰鬥寶可夢'
     if kind == 'RETURN_DOLL':
         return f'{pname} 收回「{card_name}」' if card_name else f'{pname} 收回人偶'
+    if kind == 'RETURN_SELF':
+        return f'{pname} 將「{card_name}」與附加卡放回手牌' if card_name else f'{pname} 將寶可夢放回手牌'
     if kind == 'HEAL':
         who = f'「{target_name}」' if target_name else f'{pname} 的寶可夢'
         return f'{who}恢復了 {out.get("amount", 0)} 點 HP'
@@ -256,6 +298,22 @@ def prompt_view(state: MatchState, catalog: CardCatalog, viewer: str | None) -> 
         for option in result['options']:
             if option['id'] in cards:
                 option['card'] = card_view(cards[option['id']], catalog)
+    elif zone == 'opp_hand':
+        cards = {c.instance_id: c for c in state.opponent(viewer).hand}
+        for option in result['options']:
+            if option['id'] in cards:
+                option['card'] = card_view(cards[option['id']], catalog)
+    elif zone in ('attached_energy', 'opp_attached_energy', 'tools'):
+        if zone == 'opp_attached_energy':
+            pool = [c for m in state.opponent(viewer).board for c in m.attached_energy]
+        elif zone == 'attached_energy':
+            pool = [c for m in state.players[viewer].board for c in m.attached_energy]
+        else:
+            pool = [c for pl in state.players.values() for m in pl.board for c in m.attached_tools]
+        cards = {c.instance_id: c for c in pool}
+        for option in result['options']:
+            if option['id'] in cards:
+                option['card'] = card_view(cards[option['id']], catalog)
     return result
 
 
@@ -263,10 +321,12 @@ def project_view(state: MatchState, catalog: CardCatalog, viewer_player_id: str 
     """Return a detached JSON-ready view. Missing/unknown identity means spectator."""
     live_board_ids = {m.instance_id for p in state.players.values() for m in p.board}
     projected_events = [_event_view(e, state, catalog, live_board_ids) for e in state.event_log]
+    lock_target = viewer_player_id if viewer_player_id in state.players else state.active_player
     return {'match_id': state.match_id, 'version': len(state.command_log), 'turn_number': state.turn_number,
             'active_player': state.active_player, 'first_player': state.first_player, 'phase': state.phase,
             'players': {key: _player(state, p, catalog, key == viewer_player_id) for key, p in state.players.items()},
             'stadium': card_view(state.stadium, catalog) if state.stadium else None,
+            'locks': active_locks(state, catalog, lock_target),
             'pending_prompt': prompt_view(state, catalog, viewer_player_id),
             'event_log': projected_events,
             'recent_events': projected_events[-24:],
