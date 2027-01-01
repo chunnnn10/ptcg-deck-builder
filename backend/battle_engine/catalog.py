@@ -10,6 +10,7 @@ from copy import deepcopy
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from .evolution_chains import backfill_catalog_evolutions
 from .models import Json
 
 if TYPE_CHECKING:
@@ -59,7 +60,7 @@ def normalize_energy_type(value: str) -> str:
 
 
 def normalized(name: str) -> str:
-    return re.sub(r"[\s'’【】<>]", '', unicodedata.normalize('NFKC', name)).casefold()
+    return re.sub(r"[\s'’【】<>＜＞]", '', unicodedata.normalize('NFKC', name)).casefold()
 
 
 def _document(doc: Json, field: str, *, wrapped: bool = False) -> Json:
@@ -153,6 +154,7 @@ class CardCatalog:
             if (not isinstance(row, dict) or row.get('logical_card_key') not in obj.core
                     or row.get('printing_id') != pid):
                 raise ValueError(f'Invalid printing: {pid}')
+        backfill_catalog_evolutions(obj.core, obj.locale_zh_tw, populate_basic_name=True)
         obj._index()
         if obj._preferred.keys() != obj.core.keys():
             raise ValueError('Every card needs a printing')
@@ -254,6 +256,7 @@ class CardCatalog:
             key = core['logical_card_key']
             self.core[key], self.locale_zh_tw[key] = core, loc
             self.printings[printing['printing_id']] = printing
+        backfill_catalog_evolutions(self.core, self.locale_zh_tw, populate_basic_name=True)
         self._index()
 
     @staticmethod

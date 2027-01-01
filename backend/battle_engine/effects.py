@@ -7,6 +7,7 @@ from typing import Iterable
 
 from .catalog import CardCatalog, normalize_energy_type, normalized
 from .energy import energy_kind, extract_energy_units
+from .evolution_chains import resolve_basic_for_stage2, resolve_evolves_from
 from .facts import rule
 from .hp_rules import hp_view, max_hp
 from .models import CardInstance, Json, MatchState, PlayerState, PokemonInPlay
@@ -223,17 +224,23 @@ def can_evolve(state: MatchState, catalog: CardCatalog, mon: PokemonInPlay, card
     if state.turn_number <= 2 or mon.turn_played == state.turn_number or mon.turn_evolved == state.turn_number:
         return False
     top, new = catalog.get_core(mon.top.logical_card_key), catalog.get_core(card.logical_card_key)
-    if new['supertype'] != 'pokemon' or not new['evolves_from_name']:
+    if new['supertype'] != 'pokemon':
+        return False
+    previous = new.get('evolves_from_name') or resolve_evolves_from(
+        catalog.name(card.logical_card_key), new.get('stage', ''))
+    if not previous:
         return False
     old_name = normalized(catalog.name(mon.top.logical_card_key))
-    previous = new['evolves_from_name']
     if candy:
         if top['stage'] != 'Basic' or new['stage'] != 'Stage 2':
             return False
         if new.get('basic_name'):
             return normalized(new['basic_name']) == old_name
-        return any(stage['stage'] == 'Stage 1' and normalized(stage['evolves_from_name']) == old_name
-                   for stage in map(catalog.get_core, catalog.keys_named(previous)))
+        if any(stage['stage'] == 'Stage 1' and normalized(stage['evolves_from_name']) == old_name
+               for stage in map(catalog.get_core, catalog.keys_named(previous))):
+            return True
+        basic = resolve_basic_for_stage2(catalog.name(card.logical_card_key), previous)
+        return bool(basic and normalized(basic) == old_name)
     if normalized(previous) != old_name:
         return False
     return (top['stage'], new['stage']) in {('Basic', 'Stage 1'), ('Stage 1', 'Stage 2'), ('Basic', '其他')}

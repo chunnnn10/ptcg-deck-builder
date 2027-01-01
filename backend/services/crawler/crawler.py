@@ -18,6 +18,12 @@ from services.card_identity import CardIdentityHub, hooks
 from services.card_identity.keys import make_jp_pivot_key
 from services.crawler import ledger, images
 from services.regulation import standard_marks as _standard_marks
+try:
+    from battle_engine.evolution_chains import normalize_card_name as _norm_evo_name
+    from battle_engine.evolution_chains import resolve_evolves_from as _resolve_evolves_from
+except ImportError:
+    from backend.battle_engine.evolution_chains import normalize_card_name as _norm_evo_name
+    from backend.battle_engine.evolution_chains import resolve_evolves_from as _resolve_evolves_from
 
 # ==========================================
 # 全域狀態變數
@@ -610,11 +616,24 @@ def parse_detail_page(card_id):
         #                                               → <li.step.active> 超級甲賀忍蛙ex
         # evolves_from = 上一層 ul 中的 li.step 文字
         # evolution_parents = 所有上層祖先的 {name, evolves_from} 列表 (用來級聯寫入)
+        def _step_text(step_el):
+            if not step_el:
+                return ''
+            step_a = step_el.find('a')
+            return (step_a or step_el).get_text(strip=True)
+
         evolves_from = None
         evolution_parents = []  # [{name: '呱頭蛙', evolves_from: '呱呱泡蛙'}, ...]
         evo = soup.select_one('.evolution')
         if evo:
             active_step = evo.select_one('.step.active')
+            if not active_step and name:
+                # 訓練家寶可夢（如 <瑪俐的>詐唬魔）在官網 .evolution 區塊有時缺少 .active，改以正規化名稱比對
+                target_norm = _norm_evo_name(name)
+                for candidate in evo.select('li.step'):
+                    if _norm_evo_name(_step_text(candidate)) == target_norm:
+                        active_step = candidate
+                        break
             if active_step:
                 current_ul = active_step.find_parent('ul')
                 while current_ul:
@@ -623,32 +642,41 @@ def parse_detail_page(card_id):
                         upper_ul = wrapper_li.find_parent('ul')
                         if upper_ul:
                             step_li = upper_ul.select_one('li.step')
-                            if step_li:
-                                step_a = step_li.find('a')
-                                if step_a:
-                                    step_name = step_a.get_text(strip=True)
-                                    if not evolves_from:
-                                        evolves_from = step_name
-                                    # 找該 step 的上一層
-                                    parent_of_step_ul = step_li.find_parent('ul')
-                                    if parent_of_step_ul:
-                                        parent_wrapper_li = parent_of_step_ul.find_parent('li')
-                                        if parent_wrapper_li:
-                                            grand_ul = parent_wrapper_li.find_parent('ul')
-                                            if grand_ul:
-                                                grand_step = grand_ul.select_one('li.step')
-                                                if grand_step:
-                                                    grand_a = grand_step.find('a')
-                                                    if grand_a:
-                                                        evolution_parents.append({
-                                                            'name': step_name,
-                                                            'evolves_from': grand_a.get_text(strip=True)
-                                                        })
+                            step_name = _step_text(step_li)
+                            if step_name:
+                                if not evolves_from:
+                                    evolves_from = step_name
+                                # 找該 step 的上一層
+                                parent_of_step_ul = step_li.find_parent('ul')
+                                if parent_of_step_ul:
+                                    parent_wrapper_li = parent_of_step_ul.find_parent('li')
+                                    if parent_wrapper_li:
+                                        grand_ul = parent_wrapper_li.find_parent('ul')
+                                        if grand_ul:
+                                            grand_step = grand_ul.select_one('li.step')
+                                            grand_name = _step_text(grand_step)
+                                            if grand_name:
+                                                evolution_parents.append({
+                                                    'name': step_name,
+                                                    'evolves_from': grand_name,
+                                                })
                             current_ul = upper_ul
                         else:
                             break
                     else:
                         break
+            elif evolution_stage in ('1階進化', 'Stage 1', '2階進化', 'Stage 2'):
+                parent_sel = ('.evolutionStep.first li.step'
+                              if evolution_stage in ('1階進化', 'Stage 1')
+                              else '.evolutionStep.second li.step')
+                candidates = list(dict.fromkeys(filter(None, (_step_text(el) for el in evo.select(parent_sel)))))
+                if len(candidates) == 1:
+                    evolves_from = candidates[0]
+
+        if card_type == 'Pokémon' and not evolves_from and evolution_stage in ('1階進化', 'Stage 1', '2階進化', 'Stage 2'):
+            inferred = _resolve_evolves_from(name, evolution_stage)
+            if inferred:
+                evolves_from = inferred
 
         # ── Regulation Mark & Collector Number ──
         regulation_mark = ''

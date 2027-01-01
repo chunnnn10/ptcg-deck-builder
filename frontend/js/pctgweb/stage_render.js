@@ -236,6 +236,66 @@ function profile(player, side, ui) {
     n.append(image, meta);
     $('profiles').append(n);
 }
+const normName = value => String(value || '').normalize('NFKC').replace(/[\s'’【】<>＜＞]/g, '').toLowerCase();
+const RARE_CANDY_NAMES = new Set(['神奇糖果', 'rarecandy', 'ふしぎなアメ']);
+
+function evolutionUnplayableReason(card, match) {
+    const view = match?.view;
+    if (!card || !view || view.phase !== 'MAIN' || view.pending_prompt) return '';
+    const own = ownSide(match);
+    if (view.active_player !== own) return '';
+    const player = view.players?.[own];
+    if (!player) return '';
+    const board = [player.active, ...(Array.isArray(player.bench) ? player.bench : [])].filter(Boolean);
+    const turn = numberValue(view.turn_number);
+    const supertype = String(card.supertype || '').toLowerCase();
+    const stage = String(card.stage || '').toLowerCase();
+    const subtypes = Array.isArray(card.subtypes) ? card.subtypes.map(s => String(s || '').toLowerCase()) : [];
+
+    // Rare Candy (item lock already checked by unplayableReason)
+    if (RARE_CANDY_NAMES.has(normName(card.name))) {
+        if (Number.isFinite(turn) && turn <= 2) return '先攻／後攻第一回合無法使用神奇糖果進化';
+        const hand = Array.isArray(player.hand) ? player.hand : [];
+        const hasStage2 = hand.some(c => {
+            if (!c || String(c.supertype || '').toLowerCase() !== 'pokemon') return false;
+            const st = String(c.stage || '').toLowerCase();
+            return st === 'stage 2' || st === '2階進化';
+        });
+        if (!hasStage2) return '手牌沒有對應的 2 階進化卡，無法使用神奇糖果';
+        const hasEligibleBasic = board.some(mon => {
+            const st = String(mon?.card?.stage || '').toLowerCase();
+            if (st !== 'basic' && st !== '基礎') return false;
+            return mon.turn_played !== turn && mon.turn_evolved !== turn;
+        });
+        if (!hasEligibleBasic) return '場上沒有可進化的基礎寶可夢（基礎寶可夢需在上一回合即出場）';
+        return '手牌沒有對應的 2 階進化卡或場上沒有可進化的基礎寶可夢';
+    }
+
+    // Evolution Pokémon (Stage 1 / Stage 2 / evolution with evolves_from_name)
+    const isEvo = supertype === 'pokemon' && (
+        stage === 'stage 1' || stage === 'stage 2' || stage === '1階進化' || stage === '2階進化'
+        || subtypes.includes('stage 1') || subtypes.includes('stage 2')
+        || Boolean(card.evolves_from_name)
+    );
+    if (!isEvo) return '';
+    if (Number.isFinite(turn) && turn <= 2) return '先攻／後攻第一回合無法進化';
+    const fromName = String(card.evolves_from_name || '').trim();
+    if (fromName) {
+        const fromKey = normName(fromName);
+        const matchesBoard = board.filter(mon => normName(mon?.card?.name) === fromKey);
+        if (matchesBoard.length) {
+            if (matchesBoard.every(mon => mon.turn_played === turn)) {
+                return `「${fromName}」本回合剛出場，下一回合才能進化`;
+            }
+            if (matchesBoard.every(mon => mon.turn_evolved === turn)) {
+                return `「${fromName}」本回合已進化過，下一回合才能再進化`;
+            }
+        }
+        return `場上沒有可進化的「${fromName}」（或本回合剛出場）`;
+    }
+    return '場上沒有可進化的目標（或本回合剛出場）';
+}
+
 function hand(player, opponent, board, ui) {
     const { W, H, compact, portrait } = board;
     const backs = $('opponent-hand');
@@ -268,7 +328,7 @@ function hand(player, opponent, board, ui) {
         const b = card ? button('', () => {
             const acts = handActions(ui.match, card);
             if (!acts.length && !ui.onBoard) {
-                const reason = unplayableReason(card, ui.match);
+                const reason = unplayableReason(card, ui.match) || evolutionUnplayableReason(card, ui.match);
                 if (reason) toast(reason);
             }
             ui.clickHand(card);

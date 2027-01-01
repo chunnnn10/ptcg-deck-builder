@@ -17,6 +17,11 @@ from .keys import (basic_for_card, compute_logical_card_key, make_jp_pivot_key, 
 from .rules import (Card, card_types, clean, decoded, energy_types, integer, many, marks,
                     split_skills, subtype, supertype, text, token)
 
+try:
+    from battle_engine.evolution_chains import backfill_catalog_evolutions
+except ImportError:
+    from backend.battle_engine.evolution_chains import backfill_catalog_evolutions
+
 VERSION = 'ptcg-hub-v1'
 _ZH_SUBTYPES = {
     'Basic': '基礎', 'Stage 1': '1階進化', 'Stage 2': '2階進化', 'Item': '物品', 'Supporter': '支援者',
@@ -116,7 +121,7 @@ def _box_key(label: str) -> str:
 
 def _is_mega_ex(card: Card, boxes: list[dict]) -> bool:
     tags = {token(t) for t in many(card.get('tags')) + many(card.get('subtypes')) + many(card.get('rule_boxes'))}
-    if tags & {'mega', 'lcex'} or token(card.get('special')) == 'lcex':
+    if 'mega' in tags:
         return True
     for box in boxes:
         if _box_key(box.get('name', '')) == 'mega':
@@ -213,6 +218,7 @@ def export_contract_from_cards(cards_iterable: Iterable[Card], jp_cards_map: Map
     for printing in printings.values():
         if not printing['ptcgl_code']:
             printing['ptcgl_code'] = sibling_codes.get(printing['logical_card_key'], '')
+    backfill_catalog_evolutions(core, locale, populate_basic_name=False)
     docs = {
         'cards-core.json': {'schema_version': VERSION, 'cards': core},
         'cards-printings.json': {'schema_version': VERSION, 'printings': printings},
