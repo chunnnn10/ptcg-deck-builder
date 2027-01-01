@@ -38,8 +38,9 @@ def ask(state: MatchState, kind: PromptType, player_id: str, title: str,
         options: Iterable[str | Json], then: Json, minimum: int = 1, maximum: int = 1,
         **metadata: object) -> None:
     choices = [{'id': opt} if isinstance(opt, str) else opt for opt in options]
-    maximum = min(maximum, len(choices))
-    if minimum > maximum or state.pending_prompt:
+    if not metadata.get('distribution'):
+        maximum = min(maximum, len(choices))
+    if minimum > maximum or state.pending_prompt or (metadata.get('distribution') and not choices):
         raise RuntimeError(f'Unresolvable prompt: {kind}')
     state.prompt_serial += 1
     state.pending_prompt = Prompt(f'q{state.prompt_serial}', kind, player_id, title, minimum, maximum,
@@ -52,10 +53,11 @@ def respond(state: MatchState, catalog: CardCatalog, player_id: str, command: Co
     if not q or q.player_id != player_id or command.get('prompt_id') != q.prompt_id:
         raise RuleError('Not your prompt or stale prompt ID')
     selected = command.get('selection')
+    allow_dup = bool(q.metadata.get('distribution'))
     if (set(command) != {'type', 'prompt_id', 'selection'} or not isinstance(selected, list)
             or not q.min_select <= len(selected) <= q.max_select
             or not all(isinstance(s, str) for s in selected)
-            or len(set(selected)) != len(selected)
+            or (not allow_dup and len(set(selected)) != len(selected))
             or not set(selected).issubset({o['id'] for o in q.options})):
         raise RuleError('Invalid selection')
     if 'required_units' in q.metadata:
@@ -66,5 +68,9 @@ def respond(state: MatchState, catalog: CardCatalog, player_id: str, command: Co
         types = {o['element'] for o in q.options if o['id'] in selected}
         if len(types) != len(selected):
             raise RuleError('Select different types')
+    if q.metadata.get('different_names'):
+        names = {o['name'] for o in q.options if o['id'] in selected}
+        if len(names) != len(selected):
+            raise RuleError('Select different names')
     state.pending_prompt = None
     state.effect_queue[0] = {**state.effect_queue[0], 'selection': selected.copy()}
