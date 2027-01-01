@@ -462,6 +462,55 @@ class EvolutionEngineGameplayTests(unittest.TestCase):
         })
         self.assertEqual(s.players[P1].active.top.logical_card_key, grimm.logical_card_key)
 
+    def test_marnie_rare_candy_triggers_punk_up_end_to_end(self):
+        """Combined integration: Rare Candy into <瑪俐的>長毛巨魔ex (real_cards) triggers 龐克練肌 and allows 暗影子彈."""
+        cat = deepcopy(self.cat)
+        cat.add_supplemental_cards({
+            'e_dark': {'name': '基本惡能量', 'supertype': 'energy', 'subtype': 'Basic Energy', 'types': ['Darkness']},
+        })
+        eng = BattleEngine(cat)
+        imp = self.mon('<瑪俐的>搗蛋小妖', turn_played=1, cat=cat)
+        grimm = self.card('<瑪俐的>長毛巨魔ex', cat=cat)
+        candy = self.card('神奇糖果', cat=cat)
+        dark1 = self.card('e_dark', cat=cat)
+        dark2 = self.card('e_dark', cat=cat)
+
+        rules = cat.rules(grimm.logical_card_key)
+        self.assertEqual(rules.support['status'], 'full')
+        self.assertFalse(rules.mega)
+        self.assertEqual(rules.prize_value, 2)
+
+        state = self.make_state(active=imp, bench=[], hand=[candy, grimm], turn=3, cat=cat)
+        state.players[P1].deck.extend([dark1, dark2])
+
+        s = eng.apply_command(state, P1, {'type': 'PLAY_TRAINER', 'card_id': candy.instance_id})
+        s = eng.apply_command(s, P1, {
+            'type': 'RESPOND_PROMPT', 'prompt_id': s.pending_prompt.prompt_id, 'selection': [imp.instance_id],
+        })
+        s = eng.apply_command(s, P1, {
+            'type': 'RESPOND_PROMPT', 'prompt_id': s.pending_prompt.prompt_id, 'selection': [grimm.instance_id],
+        })
+        self.assertEqual(s.players[P1].active.top.logical_card_key, grimm.logical_card_key)
+        self.assertIsNotNone(s.pending_prompt)
+        self.assertIn('龐克練肌', s.pending_prompt.title_zh)
+
+        # Accept 龐克練肌 -> pick 2 Basic Darkness Energy -> attach both to Active Grimmsnarl ex
+        s = eng.apply_command(s, P1, {
+            'type': 'RESPOND_PROMPT', 'prompt_id': s.pending_prompt.prompt_id, 'selection': ['yes'],
+        })
+        picked = [o['id'] for o in s.pending_prompt.options[:2]]
+        self.assertEqual(len(picked), 2)
+        s = eng.apply_command(s, P1, {
+            'type': 'RESPOND_PROMPT', 'prompt_id': s.pending_prompt.prompt_id, 'selection': picked,
+        })
+        while s.pending_prompt is not None:
+            s = eng.apply_command(s, P1, {
+                'type': 'RESPOND_PROMPT', 'prompt_id': s.pending_prompt.prompt_id, 'selection': [imp.instance_id],
+            })
+        self.assertEqual(len(s.players[P1].active.attached_energy), 2)
+        actions = eng.get_legal_actions(s, P1)
+        self.assertTrue(any(a['type'] == 'DECLARE_ATTACK' for a in actions))
+
 
 class CrawlerEvolutionFallbackTests(unittest.TestCase):
     def test_crawler_evolution_missing_active_plain_text_and_missing_block_fallback(self):

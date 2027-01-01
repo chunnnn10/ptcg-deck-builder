@@ -209,7 +209,7 @@ def _has_supported_op(node: Any) -> bool:
 def _is_mega(row: Json, raw_name: str, norm_name: str, boxes: set[str], tags: set[str]) -> bool:
     if row.get('supertype') != 'pokemon':
         return False
-    if (boxes | tags) & {'mega', 'lcex'} or normalized(str(row.get('special') or '')) == 'lcex':
+    if 'mega' in (boxes | tags):
         return True
     if norm_name.endswith('ex'):
         if raw_name.startswith(('超級', 'メガ')) or raw_name.casefold().startswith('mega '):
