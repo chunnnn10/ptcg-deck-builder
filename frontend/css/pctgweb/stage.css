@@ -285,3 +285,12 @@ button.skillBtn:not([aria-disabled=true]):active,.withdraw:has(button:active){tr
 .round{width:48px;height:48px;border-radius:50%;background:linear-gradient(#fff,#dbeafe);color:#0f172a;box-shadow:0 4px 1px #64748b,0 6px 14px rgba(0,0,0,.42);font-size:22px;transition:transform .14s,background .14s}
 .round.big{width:60px;height:60px;background:rgba(15,27,48,.9);border:3.5px solid #fff;color:#fff;font-size:28px}
 .round:hover,.round[aria-pressed=true]{transform:scale(1.08);background:var(--blue);color:#fff}
+
+/* H/I/J transparency: dynamic max-HP bonus on the HP pill and turn lock capsules. */
+.hpMini .hpBonus{margin-left:2px;font-style:normal;font-weight:900;font-size:11px;color:#86efac}
+.hpMini .hpBonus.neg{color:#fca5a5}
+.lockBar{display:flex;flex-wrap:wrap;justify-content:center;gap:4px;max-width:100%;pointer-events:none}
+.lockBar[hidden]{display:none}
+.lockChip{display:inline-flex;align-items:center;justify-content:center;gap:4px;max-width:calc(100% - 6px);padding:3px 10px;border-radius:999px;font-size:12px;font-weight:800;line-height:1.25;text-align:center;color:#fef3c7;background:rgba(120,53,15,.9);border:1px solid rgba(253,224,71,.72);box-shadow:0 2px 8px rgba(8,18,38,.4);white-space:normal;overflow-wrap:anywhere}
+.portraitMode .lockChip,.compact .lockChip{font-size:11px;padding:2px 8px}
+.compact .lockBar{gap:3px}

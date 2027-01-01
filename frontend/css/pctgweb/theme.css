@@ -240,3 +240,33 @@ dialog::backdrop{background:#030b1b6b}
 /* Bound hit rails synchronously, even in the frame before resize is delivered. */
 #stage{max-width:calc(100dvw / var(--stage-scale));max-height:calc(100dvh / var(--stage-scale))}
 .hand-tray{max-width:100%}
+
+/* H/I/J transparency: support badges, unsupported clause notices, Mega ex prize badge, lobby note. */
+.supportFlag{position:absolute;right:2px;top:3%;z-index:4;padding:1px 4px;border-radius:5px;font-size:10px;font-weight:800;line-height:1.25;letter-spacing:.02em;color:#fde68a;background:rgba(15,23,42,.86);border:1px solid rgba(253,230,138,.55);pointer-events:none}
+.hand-item .supportFlag{font-size:10px}
+.supportRibbon{position:absolute;left:-8px;top:18px;transform:translateZ(34px);padding:3px 9px;border-radius:8px;font-size:13px;font-weight:900;letter-spacing:.04em;box-shadow:0 4px 12px rgba(6,14,32,.5);pointer-events:none;white-space:nowrap}
+.supportRibbon.none{color:#fff7ed;background:linear-gradient(135deg,#475569,#1e293b);border:1px solid rgba(248,250,252,.45)}
+.supportRibbon.partial{color:#fef3c7;background:linear-gradient(135deg,#92400e,#78350f);border:1px solid rgba(253,230,138,.55)}
+.megaBadge{display:inline-block;padding:2px 10px;border-radius:999px;font-size:11px;font-weight:900;letter-spacing:.03em;line-height:1.35;text-align:center;color:#fdf4ff;background:linear-gradient(120deg,#7e22ce,#db2777);border:1px solid #f5d0fe;box-shadow:0 2px 8px rgba(126,34,206,.35);white-space:nowrap}
+.zoomCard>.megaBadge{position:absolute;left:50%;bottom:12px;transform:translateX(-50%) translateZ(36px);max-width:94%;margin:0;white-space:normal;pointer-events:none;z-index:3}
+@media(max-width:740px) and (orientation:portrait){.zoomCard>.megaBadge{font-size:10px;padding:2px 7px;bottom:6px}}
+@media(max-height:569px) and (orientation:landscape){.zoomCard>.megaBadge{font-size:9px;padding:1px 6px;bottom:4px}}
+.supportNotice{display:grid;gap:4px;padding:9px 11px;border-radius:10px;font-size:13px;line-height:1.4;color:#f8fafc;background:rgba(15,27,48,.92);border:1px solid rgba(148,163,184,.5);transform:translateZ(1px)}
+.supportNotice.none{border-color:rgba(248,113,113,.65);background:linear-gradient(160deg,rgba(127,29,29,.55),rgba(15,27,48,.94))}
+.supportNotice.partial{border-color:rgba(253,224,71,.6);background:linear-gradient(160deg,rgba(120,83,17,.45),rgba(15,27,48,.94))}
+.supportNotice strong{font-size:14px;font-weight:900;letter-spacing:.02em}
+.supportNotice .supportHint{color:#cbd5e1;font-weight:700;font-size:12.5px}
+.supportNotice .clauseList{margin:0;padding:0 0 0 16px;display:grid;gap:3px}
+.supportNotice .clauseList li{font-size:12.5px;line-height:1.4;color:#e2e8f0}
+.supportNotice .clauseList b{margin-right:4px;color:#fde68a;font-weight:800}
+.supportNotice .clauseList span{white-space:pre-line;overflow-wrap:anywhere}
+.supportNotice .clauseList em{margin-left:4px;font-style:normal;font-size:11px;padding:0 4px;border-radius:4px;background:rgba(148,163,184,.28);color:#cbd5e1;white-space:nowrap}
+.skillBtn .unsupportedTag{align-self:center;flex:none;margin-left:4px;padding:1px 6px;border-radius:999px;font-size:11px;font-weight:900;color:#fef3c7;background:rgba(120,53,15,.92);border:1px solid rgba(253,224,71,.6);white-space:nowrap}
+.moves .blockReason{border-color:rgba(253,224,71,.5);color:#fef3c7}
+.hpTag3d .hpMax{font-size:18px;font-style:normal;color:#64748b;margin-left:-4px}
+.hpTag3d .hpBonus{font-size:16px;font-style:normal;font-weight:900;color:#15803d}
+.hpTag3d .hpBonus.neg{color:#b91c1c}
+.withdraw .miniMeta .hpBonus{font-style:normal;font-weight:900;color:#15803d}
+.withdraw .miniMeta .hpBonus.neg{color:#b91c1c}
+.deck-meta .support-note{font-size:12px;font-weight:700;color:#fde68a;background:rgba(120,53,15,.45);border:1px solid rgba(253,224,71,.4);border-radius:7px;padding:3px 8px;justify-self:start}
+.portraitMode #toast:not(:empty),.compact #toast:not(:empty){white-space:normal;max-width:92%;width:max-content;line-height:1.35;font-size:15px;padding:6px 14px}

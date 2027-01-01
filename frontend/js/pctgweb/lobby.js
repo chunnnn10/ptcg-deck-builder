@@ -7,6 +7,18 @@ const sources = { demo: '示範牌組', builder: '組牌器', workspace: '雲端
 const seatState = [null, ...[1, 2].map(() => ({ source: 'demo', customText: '', shareCode: '' }))];
 let demoDecks, cloudDecks, bridgeDeck, loadCode;
 export const currentMode = () => document.querySelector('[name=mode]:checked').value;
+// H/I/J transparency: a deck may contain cards whose effects are not implemented yet.
+// This is a non-blocking note only; the deck can still be used.
+function unimplementedCount(deck) {
+    const cards = Array.isArray(deck?.cards) && deck.cards.length ? deck.cards
+        : deck?.key_cards || deck?.preview_cards || deck?.previewCards || [];
+    let total = 0;
+    for (const card of Array.isArray(cards) ? cards : []) {
+        if (card?.support_status !== 'unimplemented') continue;
+        total += typeof card.count === 'number' && card.count > 0 ? card.count : 1;
+    }
+    return total;
+}
 function roles() {
     const mode = currentMode();
     $('role1').textContent = mode === 'bot_vs_bot' ? '電腦 1' : '玩家 1';
@@ -96,6 +108,8 @@ function renderSeat(n) {
         }
         const text = d.description || d.validation_note || (d.source === 'public_deck' ? '公開試玩' : sources[st.source]);
         info.append(title, el('span', 'desc', text), thumbs);
+        const pending = unimplementedCount(d);
+        if (pending) info.append(el('span', 'support-note', `含 ${pending} 張未實裝效果卡，仍可開局`));
         choose.append(cover, info);
         wrap.append(choose, button('查看牌表', () => browse(name, d.cards), 'deck-list-btn'));
         list.append(wrap);
