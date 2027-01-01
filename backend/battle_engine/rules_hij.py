@@ -146,6 +146,9 @@ _TRAINER_BOILERPLATE = frozenset({
     '在自己的回合時可將不限張數的寶可夢道具卡附於自己的寶可夢身上1隻寶可夢只可附上1張寶可夢道具卡並且保持附加狀態',
     '在自己的回合時只可將1張競技場卡放置於戰鬥場旁邊若其他名稱的競技場卡被放置則將這張卡丟到棄牌區',
     '寶可夢道具卡附於自己的寶可夢使用1隻寶可夢只可附上1張寶可夢道具卡並且保持附加狀態',
+    '重洗牌庫',
+    '並且重洗牌庫',
+    '重洗自己的牌庫',
 })
 
 
@@ -187,7 +190,12 @@ def _trainer_guard(sentence: str) -> Json | None:
 
 def _trainer_template(sentence: str) -> Json | None:
     """Return one executable step for a regularised official zh-TW sentence."""
-    if (m := re.fullmatch(r'從自己的牌庫(?:選擇|抽出)(\d+)張(?:太晶的)?寶可夢卡?在給對手看過後加入手牌', sentence)):
+    sentence = sentence.replace(',', '')
+    if (m := re.fullmatch(r'從自己的牌庫(?:選擇|抽出)(?:最多)?(\d+)張寶可夢卡\(["「]?擁有規則的寶可夢["」]?除外\)在給對手看過後加入手牌', sentence)):
+        return _search('plain_pokemon', int(m.group(1)), reveal=True, shuffle=True)
+    if (m := re.fullmatch(r'從自己的牌庫(?:選擇|抽出)(?:最多)?(\d+)張\[?基礎\]?寶可夢卡\(["「]?擁有規則的寶可夢["」]?除外\)(?:在給對手看過後)?放置於備戰區', sentence)):
+        return _search('plain_basic', int(m.group(1)), destination='bench', reveal=True, shuffle=True)
+    if (m := re.fullmatch(r'從自己的牌庫(?:選擇|抽出)(?:最多)?(\d+)張(?:太晶的)?寶可夢卡?在給對手看過後加入手牌', sentence)):
         return _search('pokemon', int(m.group(1)), reveal=True, shuffle=True)
     if (m := re.fullmatch(r'從自己的牌庫(?:選擇|抽出)(\d+)張\[(\w+)\]寶可夢卡在給對手看過後加入手牌', sentence)):
         kind = {'太晶': 'tera'}.get(m.group(2), f'type:{_TYPE_ZH.get(m.group(2), m.group(2))}')
