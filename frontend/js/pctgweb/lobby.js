@@ -124,7 +124,14 @@ export async function initLobby(request, run) {
     ]);
     Object.assign(artSources, demo.art_sources);
     demoDecks = demo.decks;
-    cloudDecks = [...(ws.decks || []), ...(pub.decks || [])].map(d => ({ ...d, cloudKey: `${d.source}:${d.id}` }));
+    const wsDecks = ws.decks || [];
+    const seenIds = new Set(wsDecks.map(d => String(d.id || '')).filter(Boolean));
+    const pubDecks = (pub.decks || []).filter(d => {
+        const id = String(d.id || '');
+        const src = String(d.source_item_id || '');
+        return !(id && seenIds.has(id)) && !(src && seenIds.has(src));
+    });
+    cloudDecks = [...wsDecks, ...pubDecks].map(d => ({ ...d, cloudKey: `${d.source}:${d.id}` }));
     if (ws.authenticated && ws.username) {
         $('auth-pill').textContent = ws.username;
         $('auth-pill').hidden = false;
@@ -133,7 +140,8 @@ export async function initLobby(request, run) {
         const id = st.shareCode.trim().match(/(?:^|\/card\/)([A-Za-z0-9]{6})\/?(?:[?#].*)?$/)?.[1];
         if (!id) throw new Error('請輸入 6 位分享碼或組牌器分享連結。');
         const data = await request(`/api/deck/${id.toUpperCase()}`);
-        if (!Array.isArray(data.deck)) throw new Error('未能載入組牌器牌組。');
+        const isDeckV2 = data?.deck && typeof data.deck === 'object' && Array.isArray(data.deck.lines);
+        if (!Array.isArray(data?.deck) && !isDeckV2) throw new Error('未能載入組牌器牌組。');
         area.value = st.customText = JSON.stringify(data.deck, null, 2);
     });
     for (const n of [1, 2]) {
@@ -178,7 +186,10 @@ export function buildDeckSpec(n) {
     if (!/^[\[{]/.test(text)) return { deck_text: text };
     let parsed;
     try { parsed = JSON.parse(text); } catch { throw new Error(`P${n} 的 JSON 格式不正確。`); }
-    const cards = Array.isArray(parsed) ? parsed : (parsed.cards ?? parsed.deck);
-    if (!Array.isArray(cards)) throw new Error(`P${n} 需要卡牌陣列或包含 cards 的物件。`);
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed) && Array.isArray(parsed.lines)) {
+        return { cards: parsed };
+    }
+    const cards = Array.isArray(parsed) ? parsed : (parsed?.cards ?? parsed?.deck ?? parsed?.entries);
+    if (!Array.isArray(cards)) throw new Error(`P${n} 需要卡牌陣列或包含 cards / lines 的物件。`);
     return { cards };
 }

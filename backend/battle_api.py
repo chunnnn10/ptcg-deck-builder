@@ -26,9 +26,11 @@ import time
 if __package__:
     from . import battle_engine as core
     from .battle_engine.catalog import OFFICIAL_TW_CARD_IMG_BASE, VERSION, resolve_image_urls
+    from .services import deck_contract
 else:  # gunicorn --chdir backend app:app
     import battle_engine as core
     from battle_engine.catalog import OFFICIAL_TW_CARD_IMG_BASE, VERSION, resolve_image_urls
+    from services import deck_contract
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -715,6 +717,8 @@ class BattleMatchService:
             if not isinstance(text, str) or len(text) > 32768 or any(len(s) > 512 for s in text.splitlines()):
                 raise core.DeckValidationError('Invalid deck')
             return core.adapt_deck_builder_payload(text, catalog)
+        if isinstance(spec['cards'], dict):
+            return core.adapt_deck_builder_payload(spec['cards'], catalog)
         if isinstance(spec['cards'], list):
             if len(spec['cards']) > 60:
                 raise core.DeckValidationError('Expected exactly 60 cards')
@@ -723,16 +727,17 @@ class BattleMatchService:
                 if not isinstance(row, dict):
                     cleaned.append(row)
                     continue
-                if row.get('card_id') not in (None, '') and not row.get('printing_id') and row.get('name'):
-                    try:
-                        catalog.printing_for_legacy(row['card_id'])
-                    except KeyError:
-                        if catalog.keys_named(str(row['name'])):
-                            item = dict(row)
-                            item.pop('card_id', None)
-                            cleaned.append(item)
-                            continue
-                cleaned.append(row)
+                item = None
+                for id_field in ('printing_id', 'printingId', 'card_id'):
+                    raw_id = row.get(id_field)
+                    if raw_id not in (None, ''):
+                        try:
+                            catalog.printing_for_legacy(raw_id)
+                        except KeyError:
+                            if row.get('name') and catalog.keys_named(str(row['name'])):
+                                item = dict(row) if item is None else item
+                                item.pop(id_field, None)
+                cleaned.append(item if item is not None else row)
             return core.adapt_deck_builder_payload({'cards': cleaned}, catalog)
         return core.adapt_deck_builder_payload(spec, catalog)
 
@@ -902,18 +907,24 @@ def _get_db_connection():
 def _card_image_pair(card: dict, catalog: core.CardCatalog | None) -> tuple[str, str]:
     raw_url = str(card.get('image_url') or '').strip()
     img_file = str(card.get('image_file') or '').strip()
-    card_id = str(card.get('card_id') or '').strip()
-    pid = str(card.get('printing_id') or '').strip()
+    card_id = str(card.get('card_id') or card.get('cardId') or '').strip()
+    pid = str(card.get('printing_id') or card.get('printingId') or '').strip()
+    lkey = str(card.get('logical_card_key') or card.get('logicalCardKey') or '').strip()
 
     if catalog is not None:
         try:
-            if pid and pid in catalog.printings:
-                local_u, remote_u = catalog.image_urls(pid)
-                if local_u or remote_u:
-                    return local_u, remote_u
-            if card_id:
-                resolved_pid = catalog.printing_for_legacy(card_id)
-                local_u, remote_u = catalog.image_urls(resolved_pid)
+            for ref in (pid, card_id):
+                if not ref:
+                    continue
+                try:
+                    resolved_pid = ref if ref in catalog.printings else catalog.printing_for_legacy(ref)
+                    local_u, remote_u = catalog.image_urls(resolved_pid)
+                    if local_u or remote_u:
+                        return local_u, remote_u
+                except KeyError:
+                    continue
+            if lkey and lkey in catalog.core:
+                local_u, remote_u = catalog.image_urls(catalog.default_printing_id(lkey))
                 if local_u or remote_u:
                     return local_u, remote_u
             if card.get('name') and catalog.keys_named(str(card['name'])):
@@ -925,7 +936,7 @@ def _card_image_pair(card: dict, catalog: core.CardCatalog | None) -> tuple[str,
             pass
 
     if raw_url:
-        local_u, remote_u = resolve_image_urls({'image_url': raw_url, 'legacy_card_id': card_id})
+        local_u, remote_u = resolve_image_urls({'image_url': raw_url, 'legacy_card_id': card_id or pid})
         return local_u, remote_u
     if img_file:
         if img_file.startswith(('http://', 'https://')):
@@ -933,9 +944,78 @@ def _card_image_pair(card: dict, catalog: core.CardCatalog | None) -> tuple[str,
         local_u = img_file if img_file.startswith('/') else f'/images/{img_file}'
         remote_u = OFFICIAL_TW_CARD_IMG_BASE + Path(img_file).name if _TW_IMG_RE.search(img_file) else ''
         return local_u, remote_u
-    if card_id.isdigit():
-        fname = f'tw{int(card_id):08d}.png'
+    numeric_id = card_id if card_id.isdigit() else (pid if pid.isdigit() else '')
+    if numeric_id:
+        fname = f'tw{int(numeric_id):08d}.png'
         return f'/images/{fname}', OFFICIAL_TW_CARD_IMG_BASE + fname
+    return '', ''
+
+
+def _extract_builder_deck_rows(parsed) -> list[dict]:
+    """Extract normalized quantity rows from DeckV2 (lines), legacy lists, or wrapped dicts."""
+    if isinstance(parsed, dict) and 'lines' not in parsed and 'schemaVersion' not in parsed:
+        if isinstance(parsed.get('entries'), list):
+            return [r for r in parsed['entries'] if isinstance(r, dict)]
+
+    if isinstance(parsed, (list, dict)):
+        try:
+            norm = deck_contract.normalize_deck_entries(parsed)
+        except Exception:
+            norm = None
+        if norm and norm.get('entries'):
+            rows = []
+            for entry in norm['entries']:
+                card = dict(entry.get('card') or {})
+                if entry.get('printingId') and not card.get('printingId') and not card.get('printing_id'):
+                    card['printingId'] = entry['printingId']
+                card['qty'] = entry['qty']
+                rows.append(card)
+            return rows
+
+    if isinstance(parsed, dict):
+        for field in ('lines', 'entries', 'cards', 'deck', 'instances'):
+            val = parsed.get(field)
+            if isinstance(val, list):
+                rows = [r for r in val if isinstance(r, dict)]
+                if field == 'lines' and isinstance(parsed.get('unresolved'), list):
+                    rows.extend(r for r in parsed['unresolved'] if isinstance(r, dict))
+                return rows
+    elif isinstance(parsed, list):
+        return [r for r in parsed if isinstance(r, dict)]
+    return []
+
+
+def _resolve_catalog_identity(
+    catalog: core.CardCatalog | None,
+    *,
+    pid: str,
+    card_id: str,
+    lkey: str,
+    name: str,
+) -> tuple[str, str]:
+    """Return (resolved_printing_id, resolved_logical_card_key) or ('', '')."""
+    if catalog is None:
+        return '', ''
+    for ref in (pid, card_id):
+        if not ref:
+            continue
+        try:
+            resolved_pid = ref if ref in catalog.printings else catalog.printing_for_legacy(ref)
+            return resolved_pid, str(catalog.get_printing(resolved_pid).get('logical_card_key') or '')
+        except (KeyError, ValueError, TypeError):
+            continue
+    if lkey and lkey in catalog.core:
+        try:
+            return catalog.default_printing_id(lkey), lkey
+        except (KeyError, ValueError, TypeError):
+            return '', lkey
+    if name:
+        try:
+            if catalog.keys_named(name):
+                resolved_lkey = catalog.resolve_by_name(name)
+                return catalog.default_printing_id(resolved_lkey), resolved_lkey
+        except (KeyError, ValueError, TypeError):
+            pass
     return '', ''
 
 
@@ -951,17 +1031,7 @@ def _normalize_builder_deck(row: dict, source: str, service: BattleMatchService)
     else:
         parsed = []
 
-    if isinstance(parsed, dict):
-        if isinstance(parsed.get('entries'), list):
-            raw_cards = parsed['entries']
-        elif isinstance(parsed.get('cards'), list):
-            raw_cards = parsed['cards']
-        else:
-            raw_cards = []
-    elif isinstance(parsed, list):
-        raw_cards = parsed
-    else:
-        raw_cards = []
+    raw_cards = _extract_builder_deck_rows(parsed)
 
     catalog = None
     is_fallback_fixture = False
@@ -990,14 +1060,56 @@ def _normalize_builder_deck(row: dict, source: str, service: BattleMatchService)
                 cnt = 1
         if cnt <= 0:
             continue
-        name = str(item.get('name') or item.get('card_name') or '').strip()
-        card_id = str(item.get('card_id') or '').strip()
-        lkey = str(item.get('logical_card_key') or '').strip()
+        name = str(
+            item.get('name') or item.get('card_name') or item.get('chinese_name') or item.get('tw_name') or ''
+        ).strip()
+        card_id = str(item.get('card_id') or item.get('cardId') or '').strip()
+        lkey = str(item.get('logical_card_key') or item.get('logicalCardKey') or '').strip()
         pid = str(item.get('printing_id') or item.get('printingId') or '').strip()
         if not (name or card_id or lkey or pid):
             continue
-        item_for_img = {**item, 'printing_id': pid} if pid and not item.get('printing_id') else item
-        local_u, remote_u = _card_image_pair(item_for_img, catalog)
+
+        resolved_pid, resolved_lkey = _resolve_catalog_identity(
+            catalog, pid=pid, card_id=card_id, lkey=lkey, name=name
+        )
+        card_type = str(item.get('card_type') or item.get('supertype') or '')
+        sub_type = str(item.get('sub_type') or item.get('stage') or '')
+        element_type = str(item.get('element_type') or '')
+        support_status = str(item.get('support_status') or '')
+        local_u, remote_u = '', ''
+
+        if catalog is not None and resolved_lkey:
+            core_row = catalog.get_core(resolved_lkey)
+            printing_row = catalog.get_printing(resolved_pid) if resolved_pid in catalog.printings else {}
+            if not name:
+                name = catalog.name(resolved_lkey)
+            pid = resolved_pid or pid
+            lkey = resolved_lkey
+            # Align card_id with the resolved printing so deck_adapter never rejects mismatched legacy IDs.
+            legacy_id = str(printing_row.get('legacy_card_id') or '').strip()
+            card_id = legacy_id if legacy_id else ('' if resolved_pid else card_id)
+            if not card_type:
+                card_type = str(core_row.get('supertype') or '')
+            if not sub_type:
+                subtypes = core_row.get('subtypes') or []
+                sub_type = str(core_row.get('stage') or (subtypes[0] if subtypes else ''))
+            if not element_type:
+                types = core_row.get('types') or []
+                element_type = str(types[0] if types else '')
+            if not support_status:
+                try:
+                    support_status = str((catalog.rules(resolved_lkey).support or {}).get('status') or '')
+                except Exception:
+                    support_status = ''
+            if resolved_pid:
+                local_u, remote_u = catalog.image_urls(resolved_pid)
+        elif not card_id and pid.isdigit():
+            card_id = pid
+
+        if not (local_u or remote_u):
+            item_for_img = {**item, 'printing_id': pid, 'card_id': card_id, 'logical_card_key': lkey, 'name': name}
+            local_u, remote_u = _card_image_pair(item_for_img, catalog)
+
         gkey = (pid or card_id or lkey, name, local_u)
         if gkey in grouped:
             grouped[gkey]['count'] += cnt
@@ -1007,10 +1119,12 @@ def _normalize_builder_deck(row: dict, source: str, service: BattleMatchService)
                 'count': cnt,
                 'image_url': local_u,
                 'remote_image_url': remote_u,
-                'card_type': str(item.get('card_type') or item.get('supertype') or ''),
-                'sub_type': str(item.get('sub_type') or item.get('stage') or ''),
-                'element_type': str(item.get('element_type') or ''),
+                'card_type': card_type,
+                'sub_type': sub_type,
+                'element_type': element_type,
             }
+            if support_status:
+                entry['support_status'] = support_status
             if card_id:
                 entry['card_id'] = card_id
             if lkey:
@@ -1096,6 +1210,7 @@ def _workspace_decks(service: BattleMatchService) -> dict:
         return {'authenticated': True, 'username': username, 'decks': []}
 
     decks = []
+    workspace_ids: set[str] = set()
     try:
         cur = conn.cursor()
         cur.execute(
@@ -1109,20 +1224,51 @@ def _workspace_decks(service: BattleMatchService) -> dict:
             (str(user_id),),
         )
         for row in cur.fetchall():
-            decks.append(_normalize_builder_deck(dict(row), 'workspace', service))
+            row_dict = dict(row)
+            ws_id = str(row_dict.get('id') or '').strip()
+            if ws_id:
+                workspace_ids.add(ws_id)
+            decks.append(_normalize_builder_deck(row_dict, 'workspace', service))
 
-        cur.execute(
-            """
-            SELECT id, name, content, created_at
-            FROM decks
-            WHERE user_id = %s AND revoked_at IS NULL
-            ORDER BY created_at DESC NULLS LAST
-            LIMIT 30
-            """,
-            (str(user_id),),
-        )
+        try:
+            cur.execute(
+                """
+                SELECT d.id, d.source_item_id,
+                       COALESCE(r.name, d.name) AS name,
+                       COALESCE(r.content, d.content) AS content,
+                       COALESCE(r.created_at, d.created_at) AS created_at
+                FROM decks d
+                LEFT JOIN deck_releases r
+                  ON r.id = d.current_release_id AND r.share_id = d.id AND r.user_id = d.user_id
+                WHERE d.user_id = %s AND d.revoked_at IS NULL
+                  AND (d.current_release_id IS NULL OR r.id IS NOT NULL)
+                ORDER BY COALESCE(r.created_at, d.created_at) DESC NULLS LAST
+                LIMIT 30
+                """,
+                (str(user_id),),
+            )
+        except Exception:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+            cur = conn.cursor()
+            cur.execute(
+                """
+                SELECT id, name, content, created_at
+                FROM decks
+                WHERE user_id = %s AND revoked_at IS NULL
+                ORDER BY created_at DESC NULLS LAST
+                LIMIT 30
+                """,
+                (str(user_id),),
+            )
         for row in cur.fetchall():
-            decks.append(_normalize_builder_deck(dict(row), 'saved_deck', service))
+            row_dict = dict(row)
+            src_id = str(row_dict.get('source_item_id') or '').strip()
+            if src_id and src_id in workspace_ids:
+                continue
+            decks.append(_normalize_builder_deck(row_dict, 'saved_deck', service))
     except Exception:
         logging.getLogger(__name__).warning('Failed loading workspace decks for battle arena', exc_info=True)
     finally:
@@ -1140,17 +1286,44 @@ def _public_decks(service: BattleMatchService) -> dict:
     decks = []
     try:
         cur = conn.cursor()
-        cur.execute(
-            """
-            SELECT id, name, content, created_at
-            FROM decks
-            WHERE is_public = 1 AND revoked_at IS NULL
-            ORDER BY created_at DESC NULLS LAST
-            LIMIT 20
-            """
-        )
+        try:
+            cur.execute(
+                """
+                SELECT d.id, d.source_item_id,
+                       COALESCE(r.name, d.name) AS name,
+                       COALESCE(r.content, d.content) AS content,
+                       COALESCE(r.created_at, d.created_at) AS created_at
+                FROM decks d
+                LEFT JOIN deck_releases r
+                  ON r.id = d.current_release_id AND r.share_id = d.id AND r.user_id = d.user_id
+                WHERE d.is_public = 1 AND d.revoked_at IS NULL
+                  AND (d.current_release_id IS NULL OR r.id IS NOT NULL)
+                ORDER BY COALESCE(r.created_at, d.created_at) DESC NULLS LAST
+                LIMIT 20
+                """
+            )
+        except Exception:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+            cur = conn.cursor()
+            cur.execute(
+                """
+                SELECT id, name, content, created_at
+                FROM decks
+                WHERE is_public = 1 AND revoked_at IS NULL
+                ORDER BY created_at DESC NULLS LAST
+                LIMIT 20
+                """
+            )
         for row in cur.fetchall():
-            decks.append(_normalize_builder_deck(dict(row), 'public_deck', service))
+            row_dict = dict(row)
+            entry = _normalize_builder_deck(row_dict, 'public_deck', service)
+            src_id = str(row_dict.get('source_item_id') or '').strip()
+            if src_id:
+                entry['source_item_id'] = src_id
+            decks.append(entry)
     except Exception:
         logging.getLogger(__name__).warning('Failed loading public decks for battle arena', exc_info=True)
     finally:

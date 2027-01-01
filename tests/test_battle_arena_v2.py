@@ -1054,5 +1054,155 @@ console.log(JSON.stringify({
         self.assertGreaterEqual(out['toastCount'], 2)
 
 
+class DeckV2CloudDeckNormalizationTests(unittest.TestCase):
+    """Regression tests for Wave 4.4/4.5 DeckV2 (`lines`) cloud decks not showing as 0 張 / 空牌組."""
+
+    def test_deck_v2_lines_with_minimal_printing_ids_hydrates_and_starts_match(self):
+        from backend.battle_api import BattleMatchService, InMemoryMatchStore, _normalize_builder_deck
+
+        service = BattleMatchService(store=InMemoryMatchStore())
+        # Ensure catalog has basic energy supplement (same as runtime demo init)
+        cat = service.engine.catalog
+        imp_pid = cat.printing_for_legacy('12608')  # <瑪俐的>搗蛋小妖
+        morg_pid = cat.printing_for_legacy('12609')  # <瑪俐的>詐唬魔
+        grimm_pid = cat.printing_for_legacy('12610')  # <瑪俐的>長毛巨魔ex
+        dark_pid = cat.default_printing_id(cat.resolve_by_name('基本惡能量'))
+        ultra_pid = cat.printing_for_legacy('10064')  # 高級球 (or fallback by name) if present
+        _ = (imp_pid, morg_pid, grimm_pid, ultra_pid)
+
+        # Case 1: Minimal DeckV2 `lines` with numeric legacy printingId + qty only (no name/card_type/image_url)
+        deck_v2_minimal = {
+            'schemaVersion': 2,
+            'title': '【ポケカ】2026/12/02 ジムバトル優勝・注目デッキまとめ【ハドウシーカー環境】',
+            'format': 'standard',
+            'rulesVersion': 'ptcg-rules-v1:standard:HIJ',
+            'lines': [
+                {'printingId': '12608', 'qty': 4},
+                {'printingId': '12609', 'qty': 2},
+                {'printingId': '12610', 'qty': 3},
+                {'printingId': '10064', 'qty': 4},
+                {'printingId': dark_pid, 'qty': 47},
+            ],
+            'sourceRef': None,
+            'unresolved': [],
+        }
+        norm = _normalize_builder_deck(
+            {'id': 'ws-jp-1', 'name': deck_v2_minimal['title'], 'content': json.dumps(deck_v2_minimal)},
+            'workspace',
+            service,
+        )
+        self.assertEqual(norm['card_count'], 60)
+        self.assertTrue(norm['playable'], norm)
+        self.assertEqual(norm['validation_note'], '')
+        self.assertTrue(norm['cover_image_url'] or norm['cover_remote_image_url'])
+        self.assertGreaterEqual(len(norm['preview_cards']), 4)
+        by_name = {c['name']: c for c in norm['cards']}
+        self.assertIn('<瑪俐的>長毛巨魔ex', by_name)
+        self.assertEqual(by_name['<瑪俐的>長毛巨魔ex']['count'], 3)
+        self.assertEqual(by_name['<瑪俐的>長毛巨魔ex']['card_type'], 'pokemon')
+        self.assertEqual(by_name['<瑪俐的>長毛巨魔ex']['support_status'], 'full')
+        self.assertIn('<瑪俐的>詐唬魔', by_name)
+        self.assertEqual(by_name['<瑪俐的>詐唬魔']['count'], 2)
+        # Ace Pokémon ex should win deck cover art over basic energy / items
+        self.assertEqual(norm['preview_cards'][0]['name'], '<瑪俐的>長毛巨魔ex')
+
+        # Match creation succeeds with BOTH normalized cards AND direct DeckV2 dict (自訂 tab paste)
+        created1 = service.create_match({'mode': 'pve', 'deck1': {'cards': norm['cards']}, 'deck2': {'demo_id': 'water'}})
+        self.assertTrue(created1['match_id'])
+        created2 = service.create_match({'mode': 'pve', 'deck1': {'cards': deck_v2_minimal}, 'deck2': {'demo_id': 'water'}})
+        self.assertTrue(created2['match_id'])
+
+        # Case 2: DeckV2 with `name` + `printingId` (exact deck_codec.js output) & legacy `entries` still works
+        deck_v2_named = {
+            **deck_v2_minimal,
+            'lines': [
+                {'printingId': '12608', 'qty': 4, 'name': '<瑪俐的>搗蛋小妖'},
+                {'printingId': '12609', 'qty': 2, 'name': '<瑪俐的>詐唬魔'},
+                {'printingId': '12610', 'qty': 3, 'name': '<瑪俐的>長毛巨魔ex'},
+                {'printingId': '10064', 'qty': 4, 'name': '高級球'},
+                {'printingId': dark_pid, 'qty': 47, 'name': '基本惡能量'},
+            ],
+        }
+        norm_named = _normalize_builder_deck(
+            {'id': 'ws-jp-2', 'name': '瑪俐 DeckV2', 'content': json.dumps(deck_v2_named)},
+            'workspace',
+            service,
+        )
+        self.assertEqual(norm_named['card_count'], 60)
+        self.assertTrue(norm_named['playable'], norm_named)
+
+        # Case 3: Legacy instance list with stale count=4 (P0-07) counts 60, not 240
+        stale_instances = (
+            [{'uniqueId': f'u-{i}', 'card_id': '12608', 'name': '<瑪俐的>搗蛋小妖', 'count': 4} for i in range(4)]
+            + [{'uniqueId': f'e-{i}', 'printingId': dark_pid, 'name': '基本惡能量', 'count': 4} for i in range(56)]
+        )
+        norm_legacy = _normalize_builder_deck(
+            {'id': 'ws-legacy', 'name': '舊實例清單', 'content': json.dumps(stale_instances)},
+            'workspace',
+            service,
+        )
+        self.assertEqual(norm_legacy['card_count'], 60)
+        self.assertTrue(norm_legacy['playable'], norm_legacy)
+
+    def test_workspace_decks_deduplicates_published_workspace_items_and_reads_releases(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from backend.battle_api import BattleMatchService, InMemoryMatchStore, _workspace_decks
+
+        service = BattleMatchService(store=InMemoryMatchStore())
+        cat = service.engine.catalog
+        dark_pid = cat.default_printing_id(cat.resolve_by_name('基本惡能量'))
+        v2_json = json.dumps({
+            'schemaVersion': 2,
+            'title': '工作區原檔',
+            'format': 'standard',
+            'lines': [{'printingId': '12608', 'qty': 4}, {'printingId': dark_pid, 'qty': 56}],
+            'unresolved': [],
+        })
+
+        seen_sql = []
+
+        class FakeCursor:
+            def __init__(self):
+                self._rows = []
+
+            def execute(self, sql, params=None):
+                seen_sql.append(sql)
+                if 'FROM user_workspace' in sql:
+                    self._rows = [{'id': 'ws-1', 'name': '工作區原檔', 'content': v2_json,
+                                   'created_at': '2026-12-30', 'updated_at': '2026-12-30'}]
+                elif 'FROM decks' in sql:
+                    self._rows = [
+                        # Duplicate of ws-1 -> must be deduplicated
+                        {'id': 'SHR001', 'source_item_id': 'ws-1', 'name': '工作區原檔',
+                         'content': v2_json, 'created_at': '2026-12-30'},
+                        # Standalone legacy share -> must be kept
+                        {'id': 'SHR002', 'source_item_id': None, 'name': '獨立分享牌組',
+                         'content': v2_json, 'created_at': '2026-12-29'},
+                    ]
+
+            def fetchall(self):
+                return self._rows
+
+        class FakeConn:
+            def cursor(self):
+                return FakeCursor()
+
+            def close(self):
+                pass
+
+        fake_user = SimpleNamespace(is_authenticated=True, id='user-1', username='tester')
+        with patch.dict(sys.modules, {'flask_login': SimpleNamespace(current_user=fake_user)}), \
+             patch('backend.battle_api._get_db_connection', return_value=FakeConn()):
+            res = _workspace_decks(service)
+
+        self.assertTrue(any('deck_releases' in s for s in seen_sql))
+
+        self.assertTrue(res['authenticated'])
+        self.assertEqual([d['id'] for d in res['decks']], ['ws-1', 'SHR002'])
+        self.assertEqual([d['card_count'] for d in res['decks']], [60, 60])
+        self.assertTrue(all(d['playable'] for d in res['decks']))
+
+
 if __name__ == '__main__':
     unittest.main()
