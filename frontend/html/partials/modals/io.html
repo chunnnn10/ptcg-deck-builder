@@ -518,7 +518,7 @@
         <div class="px-5 py-4 border-b border-gray-700 bg-gray-800 flex justify-between items-center gap-3">
             <h2 id="io-output-title" class="text-xl font-bold text-white">
                 <span class="ms mr-2 text-blue-400" aria-hidden="true">[[ showPrintModal ? 'print' : 'output' ]]</span>
-                [[ showLiveModal ? 'PTCG Live 轉換器' : showPrintModal ? '列印 / 合成牌組圖片' : '匯出牌組' ]]
+                [[ showLiveModal ? 'PTCG Live 轉換器' : showPrintModal ? '牌表 PNG / 列印' : '匯出牌組' ]]
             </h2>
             <button type="button" @click="closeOutput" aria-label="關閉匯出" class="p-1 text-gray-400 hover:text-white"><span class="ms" aria-hidden="true">close</span></button>
         </div>
@@ -565,12 +565,53 @@
                     </template>
                 </template>
                 <template v-else-if="showPrintModal">
-                    <p class="text-xs text-gray-400">選擇格式後會先核對圖片，再逐頁下載 PNG。缺圖時不會自動下載。</p>
+                    <section v-if="deckSheet" aria-label="單張高清牌表" class="space-y-3">
+                        <div class="flex flex-wrap items-center justify-between gap-1">
+                            <h3 class="font-bold text-white text-base">單張高清牌表</h3>
+                            <span class="text-blue-200">[[ deckSheet.lines.length ]] 款 · [[ ioOutput.total - ioOutput.missing ]] 張</span>
+                        </div>
+                        <p class="text-xs text-gray-300">每行 9 款，同一印刷合計，異畫分開。各類按首次出現次序排列。</p>
+                        <details v-if="deckSheet.lines.length" class="text-xs">
+                            <summary class="cursor-pointer text-blue-200 py-1">[[ deckSheet.summary ]] · 核對明細</summary>
+                            <ol class="mt-1 max-h-44 overflow-y-auto custom-scroll space-y-1">
+                                <li v-for="(row, i) in deckSheet.lines" :key="row.printingId" class="flex justify-between gap-2">
+                                    <span class="min-w-0 break-words">[[ i + 1 ]]. [[ row.category ]] · [[ row.name ]] <span class="text-gray-400">[[ row.printingId ]]</span></span>
+                                    <strong class="shrink-0">× [[ row.qty ]]</strong>
+                                </li>
+                            </ol>
+                        </details>
+                        <div v-if="ioOutput.missing" role="alert" class="rounded-lg bg-amber-950/40 border border-amber-800 p-3 text-amber-200">
+                            <p class="font-bold">尚有 [[ ioOutput.missing ]] 張未解，請先核對印刷再產生完整牌表。</p>
+                            <p v-for="(row, i) in deckSheet.unresolved" :key="i" class="break-words">[[ row.name ]] [[ row.code ]] × [[ row.qty ]]</p>
+                        </div>
+                        <div v-else-if="deckSheet.missing.length" role="alert" class="rounded-lg bg-amber-950/40 border border-amber-800 p-3 text-amber-200">
+                            <p class="font-bold">缺圖 [[ deckSheet.missing.length ]] 款（[[ deckSheet.missingCount ]] 張），未有產生牌表。</p>
+                            <p class="text-xs my-1">可重試載入。若已修改牌組或補回卡面，請關閉後重新開啟以更新快照。</p>
+                            <p v-for="row in deckSheet.missing" :key="row.printingId" class="break-words">[[ row.name ]] [[ row.printingId ]] × [[ row.qty ]] · [[ row.reason ]]</p>
+                        </div>
+                        <template v-if="deckSheet.url">
+                            <a :href="deckSheet.url" target="_blank" rel="noopener" class="block cursor-zoom-in">
+                                <img :src="deckSheet.url" alt="完整牌表預覽，按圖放大" class="w-full max-h-[40vh] object-contain rounded-lg">
+                            </a>
+                            <p class="text-xs text-gray-300" role="status">PNG · [[ deckSheet.width ]] × [[ deckSheet.height ]] 像素。按圖放大，手機亦可長按圖片儲存。</p>
+                        </template>
+                        <p v-else-if="deckSheet.done != null" role="status" class="text-blue-200 text-center py-3">
+                            [[ deckSheet.done === deckSheet.lines.length ? '正在核對 PNG…' : `正在合成牌表 · ${deckSheet.done} / ${deckSheet.lines.length} 款` ]]
+                        </p>
+                        <button v-else @click="generateDeckImage('sheet')" :disabled="generating || ioOutput.checking || !!ioOutput.missing"
+                                class="w-full bg-emerald-700 hover:bg-emerald-600 disabled:opacity-50 py-3 rounded-lg font-bold text-white">
+                            <span class="ms mr-1" aria-hidden="true">image</span>[[ deckSheet.missing.length ? '重試產生牌表 PNG' : '產生牌表 PNG' ]]
+                        </button>
+                    </section>
+                    <div class="border-t border-gray-700 pt-4">
+                        <h3 class="font-bold text-white text-base mb-1">逐張列印</h3>
+                        <p class="text-xs text-gray-400">保留每張卡，逐頁下載 PNG。缺圖時不會自動下載。</p>
+                    </div>
                     <div class="grid grid-cols-2 gap-3">
                         <button @click="generateDeckImage('A4')" :disabled="generating || ioOutput.checking" class="bg-blue-600 hover:bg-blue-500 disabled:opacity-50 py-3 rounded-lg font-bold text-white">A4 · 9 張 / 頁</button>
                         <button @click="generateDeckImage('A3')" :disabled="generating || ioOutput.checking" class="bg-purple-600 hover:bg-purple-500 disabled:opacity-50 py-3 rounded-lg font-bold text-white">A3 · 18 張 / 頁</button>
                     </div>
-                    <p v-if="generating" role="status" class="text-center text-amber-300"><span class="ms animate-spin mr-2" aria-hidden="true">progress_activity</span>[[ currentGenPage ? `正在合成第 ${currentGenPage} / ${totalGenPages} 頁…` : '正在載入圖片…' ]]</p>
+                    <p v-if="generating && deckSheet.done == null" role="status" class="text-center text-amber-300"><span class="ms animate-spin mr-2" aria-hidden="true">progress_activity</span>[[ currentGenPage ? `正在合成第 ${currentGenPage} / ${totalGenPages} 頁…` : '正在載入圖片…' ]]</p>
                     <div v-else-if="printMissing.length" class="rounded-lg bg-amber-950/40 border border-amber-800 p-3 text-amber-200">
                         <p class="font-bold mb-1">缺圖或未解 [[ ioOutput.total - printAvailable ]] 張，以下卡片不會列印：</p>
                         <p v-for="(row, i) in printMissing" :key="i" class="break-words">[[ row.name ]] [[ row.printingId ]] × [[ row.qty ]]</p>
@@ -580,8 +621,10 @@
             <p v-if="outputMessage" role="status" class="text-blue-200">[[ outputMessage ]]</p>
             <p v-if="outputError" role="alert" class="text-red-200 rounded-lg bg-red-950/40 border border-red-800 p-3 break-words">[[ outputError ]]</p>
         </div>
-        <div class="px-4 py-3 bg-gray-800 border-t border-gray-700 flex items-center justify-end gap-2 text-sm">
+        <div class="px-4 py-3 bg-gray-800 border-t border-gray-700 flex flex-wrap shrink-0 items-center justify-end gap-2 text-sm">
             <button @click="closeOutput" class="px-3 py-2 hover:text-white">[[ isConverting || generating ? '取消' : '關閉' ]]</button>
+            <a v-if="showPrintModal && deckSheet?.url" :href="deckSheet.url" :download="deckSheet.filename"
+               class="rounded-lg px-4 py-3 font-bold bg-emerald-700 hover:bg-emerald-600 text-white"><span class="ms mr-1" aria-hidden="true">download</span>下載牌表 PNG</a>
             <button v-if="showExportModal" @click="copyExportText" :disabled="!exportTextContent || !ioOutput" class="bg-blue-600 hover:bg-blue-500 disabled:opacity-50 px-4 py-2 rounded-lg text-white font-bold">複製到剪貼簿</button>
             <button v-if="showLiveModal" @click="copyLiveString" :disabled="!canCopyLive" class="bg-blue-600 hover:bg-blue-500 disabled:opacity-50 px-4 py-2 rounded-lg text-white font-bold">複製 Live 牌表</button>
             <button v-if="showPrintModal && printMissing.length && printAvailable && !generating" @click="confirmPartialImage" class="rounded-lg px-4 py-2 font-bold bg-amber-700 hover:bg-amber-600 text-white">只下載有圖片的 [[ printAvailable ]] 張</button>

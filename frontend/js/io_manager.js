@@ -915,6 +915,13 @@ function useIOManager(deck, addToDeck, currentDeckName, workspaceAPI = null) {
     const totalGenPages = ref(0);
     const printMissing = ref([]);
     const printAvailable = ref(0);
+    const deckSheet = ref(null);
+    const clearSheetPreview = () => {
+        if (deckSheet.value?.url) {
+            URL.revokeObjectURL(deckSheet.value.url);
+            deckSheet.value.url = "";
+        }
+    };
     const showLiveModal = ref(false);
     const liveDeckString = ref("");
     const liveNotFound = ref([]);
@@ -930,6 +937,8 @@ function useIOManager(deck, addToDeck, currentDeckName, workspaceAPI = null) {
     const closeOutput = () => {
         output = null;
         cancelRequest("output");
+        clearSheetPreview();
+        deckSheet.value = null;
         ioOutput.value = liveStats.value = null;
         showExportModal.value = showPrintModal.value = showLiveModal.value = false;
         outputError.value = outputMessage.value = liveDeckString.value = exportTextContent.value = "";
@@ -937,6 +946,7 @@ function useIOManager(deck, addToDeck, currentDeckName, workspaceAPI = null) {
         isConverting.value = livePartialConfirmed.value = generating.value = false;
         printAvailable.value = currentGenPage.value = totalGenPages.value = 0;
     };
+    Vue.onUnmounted?.(closeOutput);
     for (const [kind, visible] of Object.entries(outputs)) {
         onChange(visible, show => { if (!show && output?.kind === kind) closeOutput(); });
     }
@@ -956,6 +966,7 @@ function useIOManager(deck, addToDeck, currentDeckName, workspaceAPI = null) {
             if (!total) throw new Error("牌組是空的。");
             ioOutput.value = { title: snap.doc.title, total, missing, warnings: [], checking: true };
             if (kind === "text") regenerateExportText();
+            if (kind === "print") prepareDeckSheet(snap);
             const warnings = [];
             const report = await validateSnapshot(snap.doc, warnings);
             if (!outputCurrent(snap)) return;
@@ -1110,6 +1121,66 @@ function useIOManager(deck, addToDeck, currentDeckName, workspaceAPI = null) {
     };
 
     const openPrintModal = () => openOutput("print");
+
+    // 牌表按印刷（不是名稱、規則或圖片網址）合計。類內沿用快照的首次出現次序。
+    const sheetGroups = ["寶可夢", "訓練家", "能量", "未分類"];
+    const sheetGroup = card => {
+        for (const value of [card.card_type, card.supertype, card.card_supertype, card.category,
+            card.logical_card_key?.split?.("::")[0], card.section, card.type, card.sub_type, card.card_subtype]) {
+            const type = String(value || "").toLowerCase().replace(/[\s_-]/g, "").replace("é", "e");
+            if (/^(pokemon(card)?|寶可夢卡?|ポケモン)$/.test(type)) return 0;
+            if (/^(trainers?|supporter|item|stadium|(?:pokemon)?tool|訓練家卡?|支援者|物品|競技場|場地|(?:寶可夢)?道具|トレーナーズ)$/.test(type)) return 1;
+            if (/^(?:basic|special)?energy$|^(?:基本|特殊)?(?:能量卡?|エネルギー)$/.test(type)) return 2;
+        }
+        return 3;
+    };
+    const sheetImageURL = card => {
+        if (card.catalogMissing) return "";
+        const src = typeof card.image_url === "string" ? card.image_url.trim() : "";
+        if (/^data:image\//i.test(src)) return src;
+        // 只讀本機卡面；不跟隨匯入文件中的外站網址，亦不以同名卡補圖。
+        if (src) {
+            try {
+                const url = new URL(src, location.href);
+                if (url.origin === location.origin && /^(https?|blob):$/.test(url.protocol)) return url.href;
+            } catch { /* 只有確切的本機檔名才可補圖 */ }
+        }
+        if (typeof card.image_file === "string" && /^[\w.-]+\.(?:png|webp|jpe?g)$/i.test(card.image_file)) {
+            const jp = card.language === "jp" || card.region === "jp" || printingRegion(printingId(card)) === "JP";
+            return `/${jp ? "images_jp" : "images"}/${card.image_file}`;
+        }
+        return "";
+    };
+    const prepareDeckSheet = snap => {
+        const byPrint = new Map();
+        for (const card of snap.cards) {
+            const id = printingId(card);
+            // 舊卡庫的裸 ID 與相應的區域前綴指同一印刷，不能跨區合併。
+            const key = id.includes(":") ? id : `${printingRegion(id).toLowerCase()}:${id}`;
+            if (!byPrint.has(key)) byPrint.set(key, {
+                printingId: id, name: cardName(card), qty: 0, group: 3, urls: new Set()
+            });
+            const row = byPrint.get(key);
+            row.qty++;
+            if (row.group === 3) row.group = sheetGroup(card);
+            const url = sheetImageURL(card);
+            if (url) row.urls.add(url);
+        }
+        const rows = [...byPrint.values()].sort((a, b) => a.group - b.group);
+        snap.sheetRows = rows;
+        const counts = sheetGroups.map(() => 0);
+        const lines = rows.map(({ printingId, name, qty, group }) => {
+            counts[group] += qty;
+            return { printingId, name, qty, category: sheetGroups[group] };
+        });
+        const name = snap.doc.title.replace(/[\\/:*?"<>|\x00-\x1f]/g, "_").trim().slice(0, 60);
+        deckSheet.value = {
+            lines, unresolved: copy(snap.doc.unresolved), missing: [], done: null, url: "",
+            summary: sheetGroups.flatMap((label, i) => counts[i] ? [`${label} ${counts[i]} 張`] : []).join(" · "),
+            filename: `${name || "牌組"}_牌表_${rows.length}款_${snap.cards.length}張.png`
+        };
+    };
+
     const loadImage = (url, signal) => new Promise(resolve => {
         if (!url || signal?.aborted) return resolve(null);
         const img = new Image();
@@ -1128,6 +1199,135 @@ function useIOManager(deck, addToDeck, currentDeckName, workspaceAPI = null) {
         img.onerror = cancel;
         img.src = url;
     });
+
+    // 滿行 9 款，四行為 3840 × 2160。每格預留 8px 間距，短表收窄畫布，長表等比縮小。
+    const sheetCols = 9, cellWidth = 384, cellHeight = 534, sheetWidth = 3840;
+    const sheetLayout = count => {
+        const cols = Math.min(count, sheetCols);
+        const width = Math.round(sheetWidth * cols / sheetCols);
+        const height = Math.ceil(count / sheetCols) * cellHeight + 24;
+        // 限制畫布面積及長邊，避免流動裝置超出記憶體後輸出空白圖片。
+        const scale = Math.min(2, sheetWidth / width, Math.sqrt(14500000 / (width * height)), 12288 / height);
+        if (scale * 66 < 12) throw new Error(`${count} 款卡超出單張圖片可清楚顯示的範圍，請減少款數。`);
+        return { width, height, scale, left: (width - cols * cellWidth) / 2 + 4 };
+    };
+    const drawSheetPaper = (ctx, { width, height }) => {
+        const paper = ctx.createLinearGradient(0, 0, 0, height);
+        paper.addColorStop(0, "#f5f5f5");
+        paper.addColorStop(1, "#e8e9ea");
+        ctx.fillStyle = paper;
+        ctx.fillRect(0, 0, width, height);
+        // 交錯的鏤空四芒星紋，毋須載入素材或字型。
+        ctx.fillStyle = "rgba(75, 81, 90, 0.08)";
+        for (let y = 0, row = 0; y < height + 36; y += 106, row++) {
+            for (let x = row % 2 ? 58 : 210; x < width + 36; x += 304) {
+                ctx.beginPath();
+                ctx.arc(x, y, 36, 0, Math.PI * 2);
+                ctx.moveTo(x, y - 26);
+                ctx.quadraticCurveTo(x + 4, y - 4, x + 24, y);
+                ctx.quadraticCurveTo(x + 4, y + 4, x, y + 26);
+                ctx.quadraticCurveTo(x - 4, y + 4, x - 24, y);
+                ctx.quadraticCurveTo(x - 4, y - 4, x, y - 26);
+                ctx.fill("evenodd");
+            }
+        }
+    };
+    const drawSheetCard = (ctx, left, index, img, qty) => {
+        const w = cellWidth - 8, h = cellHeight - 8;
+        const fit = Math.min(w / img.naturalWidth, h / img.naturalHeight);
+        const iw = img.naturalWidth * fit, ih = img.naturalHeight * fit;
+        ctx.save();
+        ctx.translate(left + index % sheetCols * cellWidth, 16 + Math.floor(index / sheetCols) * cellHeight);
+        ctx.fillStyle = "#fafafa";
+        ctx.beginPath();
+        ctx.roundRect(0, 0, w, h, 20);
+        ctx.fill();
+        ctx.drawImage(img, (w - iw) / 2, (h - ih) / 2, iw, ih);
+        const label = String(qty);
+        ctx.font = "bold 66px Arial, sans-serif";
+        ctx.textAlign = "center";
+        const text = ctx.measureText(label);
+        const badgeWidth = Math.max(114, Math.ceil(text.width) + 40);
+        const cy = h - 54;
+        ctx.beginPath();
+        ctx.roundRect((w - badgeWidth) / 2, cy - 42, badgeWidth, 84, 13);
+        ctx.fillStyle = "#070707";
+        ctx.fill();
+        ctx.lineWidth = 3;
+        ctx.strokeStyle = "rgba(255,255,255,0.7)";
+        ctx.stroke();
+        ctx.fillStyle = "#fff";
+        ctx.fillText(label, w / 2, cy + (text.actualBoundingBoxAscent - text.actualBoundingBoxDescent) / 2);
+        ctx.restore();
+    };
+    const loadSheetFace = async (row, signal) => {
+        for (const url of row.urls) {
+            const img = await loadImage(url, signal);
+            if (img?.naturalWidth > 0 && img.naturalHeight > 0) return img;
+            if (signal?.aborted) break;
+        }
+        return null;
+    };
+    const renderDeckSheet = async snap => {
+        const sheet = deckSheet.value, rows = snap.sheetRows;
+        if (!rows.length || snap.doc.unresolved.length) return;
+        const layout = sheetLayout(rows.length);
+        const canvas = document.createElement("canvas");
+        let url;
+        try {
+            sheet.done = 0;
+            const width = canvas.width = Math.floor(layout.width * layout.scale);
+            const height = canvas.height = Math.floor(layout.height * layout.scale);
+            const ctx = canvas.getContext("2d");
+            if (!ctx) throw new Error("瀏覽器未能建立畫布。請關閉其他分頁再試。");
+            ctx.scale(layout.scale, layout.scale);
+            ctx.imageSmoothingQuality = "high";
+            drawSheetPaper(ctx, layout);
+            let drawn = 0;
+            const missing = [];
+            // 每次只保留一行解碼後的卡圖。不同速度的圖片仍按快照位置繪製。
+            for (let i = 0; i < rows.length; i += sheetCols) {
+                const batch = rows.slice(i, i + sheetCols);
+                const images = await Promise.all(batch.map(row => loadSheetFace(row, snap.task.signal)));
+                if (!outputCurrent(snap)) return;
+                batch.forEach((row, j) => {
+                    if (!images[j]) {
+                        missing.push({ ...sheet.lines[i + j], reason: row.urls.size ? "載入失敗或逾時" : "沒有可用的本機卡圖" });
+                        return;
+                    }
+                    drawSheetCard(ctx, layout.left, i + j, images[j], row.qty);
+                    drawn += row.qty;
+                });
+                sheet.done += batch.length;
+            }
+            if (missing.length) {
+                sheet.missing = missing;
+                sheet.missingCount = sumQty(missing);
+                return;
+            }
+            if (drawn !== ioOutput.value.total || drawn !== sumQty(snap.doc.lines)) throw new Error("合成張數與快照不符。");
+            const blob = await new Promise(resolve => canvas.toBlob(resolve, "image/png"));
+            if (!outputCurrent(snap)) return;
+            if (!blob?.size || blob.type !== "image/png" || ctx.isContextLost?.()) throw new Error("無法產生完整 PNG。");
+            canvas.width = canvas.height = 0; // 先釋放合成畫布才解碼大圖
+            url = URL.createObjectURL(blob);
+            // 先解碼實際檔案，預覽及下載共用同一個 Blob；不聲稱瀏覽器已儲存。
+            const preview = await loadImage(url, snap.task.signal);
+            if (!outputCurrent(snap)) return;
+            if (preview?.naturalWidth !== width || preview.naturalHeight !== height) {
+                throw new Error("未能核對 PNG 尺寸。請重試。");
+            }
+            sheet.width = width;
+            sheet.height = height;
+            sheet.url = url;
+            url = null;
+        } finally {
+            if (url) URL.revokeObjectURL(url);
+            if (canvas.width) canvas.width = canvas.height = 0;
+            sheet.done = null;
+        }
+    };
+
     const drawPages = async (snap, images, format) => {
         const cols = format === "A4" ? 3 : 6;
         const perPage = cols * 3;
@@ -1157,7 +1357,8 @@ function useIOManager(deck, addToDeck, currentDeckName, workspaceAPI = null) {
     };
     const generateDeckImage = async (format, partial = false) => {
         const snap = output;
-        if (!outputCurrent(snap) || !ioOutput.value || snap.kind !== "print" || generating.value) return;
+        if (!outputCurrent(snap) || !ioOutput.value || ioOutput.value.checking || snap.kind !== "print" || generating.value) return;
+        if (!partial && !["sheet", "A4", "A3"].includes(format)) return;
         if (partial && (!snap.print || !snap.print.images.length)) return;
         generating.value = true;
         currentGenPage.value = totalGenPages.value = 0;
@@ -1167,6 +1368,9 @@ function useIOManager(deck, addToDeck, currentDeckName, workspaceAPI = null) {
             printMissing.value = [];
             printAvailable.value = 0;
             snap.print = null;
+            clearSheetPreview();
+            deckSheet.value.missing = [];
+            if (format === "sheet") return await renderDeckSheet(snap);
             const cache = new Map();
             const loaded = await Promise.all(snap.cards.map(card => {
                 const url = card.image_url;
@@ -1183,7 +1387,8 @@ function useIOManager(deck, addToDeck, currentDeckName, workspaceAPI = null) {
             }
             await drawPages(snap, images, format);
         } catch (e) {
-            if (outputCurrent(snap)) outputError.value = `合成失敗（第 ${currentGenPage.value || 1} 頁）：${errorText(e)}`;
+            if (outputCurrent(snap)) outputError.value = format === "sheet" ? `未能產生牌表：${errorText(e)}`
+                : `合成失敗（第 ${currentGenPage.value || 1} 頁）：${errorText(e)}`;
         } finally { if (outputCurrent(snap)) generating.value = false; }
     };
     const confirmPartialImage = () => generateDeckImage(null, true);
@@ -1418,7 +1623,7 @@ function useIOManager(deck, addToDeck, currentDeckName, workspaceAPI = null) {
         closeImportMissingNotice: cancelImport, confirmPendingMissingImport: confirmImport,
         ioOutput, outputError, outputMessage, closeOutput,
         showExportModal, exportTextContent, exportWithId, openExportModal, regenerateExportText, copyExportText, downloadDeckJSON,
-        showPrintModal, generating, currentGenPage, totalGenPages, printMissing, printAvailable,
+        showPrintModal, generating, currentGenPage, totalGenPages, printMissing, printAvailable, deckSheet,
         openPrintModal, generateDeckImage, confirmPartialImage,
         showLiveModal, liveDeckString, liveNotFound, isConverting, liveStats, liveMappings,
         livePartialConfirmed, canCopyLive, openLiveModal, copyLiveString,
