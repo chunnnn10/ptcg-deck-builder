@@ -6,8 +6,16 @@ from dataclasses import asdict
 
 from .catalog import CardCatalog
 from .combat import active_locks, estimate_attack_damage, retreat_cost
+from .facts import PASSIVE_OPS
 from .hp_rules import hp_view
 from .models import CardInstance, Json, MatchState, PlayerState, PokemonInPlay
+
+_ALLOWED_ONCE_FLAGS = frozenset({'quick_search', 'adrena_brain'})
+_INTERNAL_TURN_FLAGS = frozenset({
+    'stadium_used', 'attack_boost', 'turn_damage_boosts', 'next_turn_dr',
+    'prevent_ex_damage', 'boomerang_return', 'nitro_return', 'end_hand_limit',
+    'extra_prize_on_ko', 'ko_by_turn',
+})
 
 _EVENT_CATEGORY = {
     'START_TURN': 'turn_start',
@@ -91,15 +99,33 @@ def card_view(card: CardInstance, catalog: CardCatalog) -> Json:
         for idx, skill in enumerate(row[group]):
             text = texts.get(skill['name_key'], {})
             item = {k: deepcopy(skill[k]) for k in ('name_key', 'energy_cost', 'damage_base', 'damage_modifier') if k in skill}
+            extra: Json = {}
             if group == 'abilities':
                 step = rules.abilities[idx] if idx < len(rules.abilities) else {}
                 eff = str(text.get('effect') or '').strip()
-                supported = True if not eff else bool(step and step.get('op') and step.get('op') != 'UNSUPPORTED')
+                op = step.get('op') if isinstance(step, dict) else None
+                supported = True if not eff else bool(op and op != 'UNSUPPORTED')
+                if supported and op and op != 'UNSUPPORTED':
+                    fam = step.get('once_family') or step.get('once') or ''
+                    if not fam and op == 'SEQUENCE':
+                        for ch in step.get('steps', []):
+                            if isinstance(ch, dict) and (ch.get('once_family') or ch.get('once')):
+                                fam = ch.get('once_family') or ch.get('once')
+                                break
+                    if op in PASSIVE_OPS:
+                        extra['limit_scope'] = 'passive'
+                    elif step.get('unlimited'):
+                        extra['limit_scope'] = 'unlimited'
+                    elif fam:
+                        extra['limit_scope'] = 'player_wide'
+                    else:
+                        extra['limit_scope'] = 'per_copy'
+                    extra['once_family'] = str(fam) if fam else ''
             else:
                 atk = rules.attacks[idx] if idx < len(rules.attacks) else None
                 supported = bool(atk.supported) if atk is not None else True
             view[group].append({**item, 'name': text.get('name', ''), 'effect': text.get('effect', ''),
-                                'supported': supported})
+                                'supported': supported, **extra})
     return view
 
 
@@ -317,6 +343,23 @@ def prompt_view(state: MatchState, catalog: CardCatalog, viewer: str | None) -> 
     return result
 
 
+def _once_family_used(state: MatchState, catalog: CardCatalog) -> dict[str, bool]:
+    used: dict[str, bool] = {}
+    for k, v in state.turn_flags.items():
+        if k.startswith('family:') and v:
+            used[k.removeprefix('family:')] = True
+    allowed_once = set(_ALLOWED_ONCE_FLAGS)
+    for p in state.players.values():
+        for mon in p.board:
+            for ab in catalog.rules(mon.top.logical_card_key).abilities:
+                if isinstance(ab, dict) and isinstance(ab.get('once'), str) and ab['once']:
+                    allowed_once.add(ab['once'])
+    for key in allowed_once:
+        if key not in _INTERNAL_TURN_FLAGS and not key.startswith('lock:') and state.turn_flags.get(key) is True:
+            used[key] = True
+    return used
+
+
 def project_view(state: MatchState, catalog: CardCatalog, viewer_player_id: str | None = None) -> Json:
     """Return a detached JSON-ready view. Missing/unknown identity means spectator."""
     live_board_ids = {m.instance_id for p in state.players.values() for m in p.board}
@@ -327,6 +370,7 @@ def project_view(state: MatchState, catalog: CardCatalog, viewer_player_id: str 
             'players': {key: _player(state, p, catalog, key == viewer_player_id) for key, p in state.players.items()},
             'stadium': card_view(state.stadium, catalog) if state.stadium else None,
             'locks': active_locks(state, catalog, lock_target),
+            'once_family_used': _once_family_used(state, catalog),
             'pending_prompt': prompt_view(state, catalog, viewer_player_id),
             'event_log': projected_events,
             'recent_events': projected_events[-24:],

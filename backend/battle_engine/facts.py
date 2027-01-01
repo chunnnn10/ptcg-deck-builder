@@ -156,12 +156,16 @@ BUILTIN_STADIUMS = {normalized(n): meta for aliases, meta in _BUILTIN_STADIUM_RO
 _ABILITIES = [
     (('煉獄支配', 'Infernal Reign', 'れんごくしはい'),
      rule('ATTACH_ENERGY_FROM_DECK', filter='energy:Fire', count=3, trigger='evolve')),
-    (('音速搜索', '音速搜尋', 'Quick Search', 'マッハサーチ'), search('any', once='quick_search', required=True)),
+    (('音速搜索', '音速搜尋', 'Quick Search', 'マッハサーチ'),
+     search('any', once='quick_search', once_family='mach_search', required=True)),
     (('隱藏牌', 'Concealed Cards', 'かくしふだ'), rule('DISCARD_DRAW', filter='energy', count=2)),
     (('洗鍊', '洗練', 'Refinement'), rule('DISCARD_DRAW', filter='any', count=2)),
     (('瞬步', 'Fleet-Footed'), rule('DRAW', count=1, active_only=True)),
     (('偵查指令', '偵察指令', '空氣郵件', '空気メール'), rule('LOOK_TOP', count=2, take=1)),
-    (('串聯單元', '雙重渦輪', 'Tandem Unit', 'タンデムユニット'), search('lightning_basic', 2, 'bench')),
+    (('串聯單元', '串聯裝置', 'Tandem Unit', 'タンデムユニット'), search('lightning_basic', 2, 'bench')),
+    (('重啟', 'Restart', 'リスタート'), rule('DRAW_UNTIL', count=3)),
+    (('咒詛炸彈', 'Cursed Blast', 'Curse Bomb', 'カースドボム', 'のろいのボム'),
+     rule('SELF_KO_PLACE_COUNTERS', count=13, target='opponent_any')),
     (('星星入口', 'Star Portal'), rule('ATTACH_ENERGY_FROM_DECK', filter='energy:Water', zone='discard',
                                      count=3, target_type='Water', power='VSTAR')),
     (('搜尋寶石',), search('trainer', 2, trigger='evolve', tera=True)),
@@ -185,6 +189,26 @@ SIGNATURES = {
 }
 CONDITIONS = {'中毒': 'Poisoned', '灼傷': 'Burned', '燒傷': 'Burned', '睡眠': 'Asleep',
               '麻痺': 'Paralyzed', '混亂': 'Confused'}
+_CURSED_BLAST_NAMES = frozenset(normalized(n) for n in (
+    '咒詛炸彈', 'Cursed Blast', 'Curse Bomb', 'カースドボム', 'のろいのボム',
+))
+_DUSCLOPS_NAMES = frozenset(normalized(n) for n in ('彷徨夜靈', 'Dusclops', 'サマヨール'))
+
+
+def _cursed_blast_count(eff_text: str, raw_name: str, row: Json) -> int:
+    if re.search(r'(?<!\d)5\s*(?:個|damage\s+counters?)', eff_text, re.I):
+        return 5
+    if re.search(r'(?<!\d)13\s*(?:個|damage\s+counters?)', eff_text, re.I):
+        return 13
+    if normalized(raw_name) in _DUSCLOPS_NAMES:
+        return 5
+    for field_name in ('enName', 'en_name', 'english_name', 'jp_name', 'japanese_name'):
+        if normalized(str(row.get(field_name) or '')) in _DUSCLOPS_NAMES:
+            return 5
+    hp = int(row.get('hp') or 0)
+    if 0 < hp <= 100:
+        return 5
+    return 13
 
 
 def _walk_steps(node: Any):
@@ -480,7 +504,9 @@ def compile_rules(key: str, row: Json, loc: Json) -> CardRuleFacts:
                                 'text': trainer.get('clause') or loc.get('effect_text', ''),
                                 'reason': trainer.get('reason', 'needs_op')})
     elif row['supertype'] == 'energy' and 'Basic Energy' not in row.get('subtypes', []):
-        if _hij is not None:
+        if row.get('passives'):
+            trainer_passives = list(row['passives'])
+        elif _hij is not None:
             _, trainer_passives, u = _hij.compile_trainer_text(key, row, loc, 'Special Energy')
             unsupported.extend(u)
 
@@ -503,7 +529,7 @@ def compile_rules(key: str, row: Json, loc: Json) -> CardRuleFacts:
             ability, u = _hij.compile_ability_text(key, row, idx, label, eff_text)
             unsupported.extend(u)
         elif normalized(label) in ABILITIES:
-            ability = ABILITIES[normalized(label)]
+            ability = dict(ABILITIES[normalized(label)])
         elif _hij is not None:
             ability, u = _hij.compile_ability_text(key, row, idx, label, eff_text)
             unsupported.extend(u)
@@ -518,6 +544,12 @@ def compile_rules(key: str, row: Json, loc: Json) -> CardRuleFacts:
                     ability = rule('UNSUPPORTED', clause=cleaned, reason='no_template', source='ability', index=idx)
                     unsupported.append({'source': 'ability', 'index': idx, 'label': label or key,
                                         'text': cleaned, 'reason': 'no_template'})
+        if not explicit_ab and normalized(label) in _CURSED_BLAST_NAMES:
+            cb_count = _cursed_blast_count(eff_text, raw_name, row)
+            if isinstance(ability, dict) and ability.get('op') == 'SELF_KO_PLACE_COUNTERS':
+                ability = {**ability, 'count': cb_count}
+            else:
+                ability = rule('SELF_KO_PLACE_COUNTERS', count=cb_count, target='opponent_any')
         actions.append(ability)
 
     # Per shared-op-contract.md §2, Tool & Stadium passives live in abilities (and passives).

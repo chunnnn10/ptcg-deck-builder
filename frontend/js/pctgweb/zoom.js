@@ -8,8 +8,40 @@ const inspector = $('inspector-content');
 // Every new field is optional so the UI degrades cleanly against older projections.
 const CLAUSE_REASONS = { no_template: '效果文字未編譯', needs_op: '引擎原語未實裝', ambiguous: '效果文字有多種解讀' };
 const CLAUSE_SOURCES = { trainer: '訓練家', ability: '特性', attack: '招式', energy: '能量' };
+export const LIMIT_SCOPE_LABELS = {
+    per_copy: '每隻每回合限1次',
+    player_wide: '全場同名每回合限1次',
+    unlimited: '每回合不限次數',
+    passive: '常駐效果',
+};
+const LIMIT_SCOPE_STYLES = {
+    per_copy: 'background:rgba(15,23,42,.78);color:#e2e8f0;border:1px solid rgba(148,163,184,.55)',
+    player_wide: 'background:rgba(120,53,15,.88);color:#fef3c7;border:1px solid rgba(251,191,36,.6)',
+    unlimited: 'background:rgba(6,78,59,.86);color:#d1fae5;border:1px solid rgba(52,211,153,.6)',
+    passive: 'background:rgba(30,58,138,.84);color:#dbeafe;border:1px solid rgba(147,197,253,.55)',
+};
 const numberValue = value => typeof value === 'number' && Number.isFinite(value) ? value : NaN;
 const lowerText = value => String(value || '').toLowerCase();
+
+export function abilityBlockReason(item, mon, match, card = null) {
+    if (!item || !match?.view) return '';
+    if (item.supported === false || item.limit_scope === 'passive' || item.limit_scope === 'unlimited') return '';
+    const view = match.view;
+    const own = match.viewer_player_id || 'P1';
+    const player = view.players?.[own];
+    if (!player || view.active_player !== own || view.phase !== 'MAIN') return '';
+    const isOwnMon = Boolean(mon && (player.active === mon || (Array.isArray(player.bench) && player.bench.includes(mon))));
+    const isOwnCard = isOwnMon || Boolean(card && ownedByViewer(card, match));
+    if (!isOwnCard) return '';
+    const fam = item.once_family;
+    if (fam && view.once_family_used && view.once_family_used[fam]) {
+        return '本回合已使用過同名特性（全場限1次）';
+    }
+    if (isOwnMon && mon.ability_used_this_turn) {
+        return '此寶可夢本回合已使用過特性';
+    }
+    return '';
+}
 
 export function hpInfo(card, mon) {
     const base = numberValue(card?.hp);
@@ -155,7 +187,7 @@ export function tilt(node, e) {
     node.style.setProperty('--rx', (y - .5) * -23 + 'deg');
     node.style.setProperty('--shine', 20 + x * 44 + '%');
 }
-function skill(item, legal, submit, ability) {
+function skill(item, legal, submit, ability, blockNote = '') {
     const cls = 'skillBtn ' + (ability ? 'power ability-btn' : 'attack-btn');
     const b = button('', () => submit(legal), cls + (legal ? ' ready' : ''));
     b.disabled = !legal;
@@ -170,9 +202,21 @@ function skill(item, legal, submit, ability) {
     }
     header.append(item.name);
     if (item.supported === false) header.append(el('span', 'unsupportedTag', '效果未實裝'));
+    if (ability && item.limit_scope && LIMIT_SCOPE_LABELS[item.limit_scope]) {
+        const tag = el('span', 'abilityScopeTag', LIMIT_SCOPE_LABELS[item.limit_scope]);
+        tag.dataset.limitScope = item.limit_scope;
+        tag.style.cssText = 'align-self:center;flex:none;margin-left:auto;padding:2px 7px;border-radius:999px;font-size:11px;font-weight:800;white-space:nowrap;text-shadow:none;'
+            + (LIMIT_SCOPE_STYLES[item.limit_scope] || '');
+        header.append(tag);
+    }
     if (!ability) header.append(el('b', 'dmgVal', preview?.estimated_damage ?? `${item.damage_base ?? ''}${item.damage_modifier || ''}`));
     b.append(header);
     if (item.effect) b.append(el('p', '', item.effect));
+    if (ability && !legal && blockNote) {
+        const note = el('p', 'ability-limit-note', blockNote);
+        note.style.cssText = 'margin:0 6px 6px;padding:4px 8px;border-radius:7px;font-size:12px;font-weight:800;color:#92400e;background:#fef3c7;border:1px solid rgba(217,119,6,.35)';
+        b.append(note);
+    }
     if (preview) {
         const notes = [`預估 ${preview.estimated_damage}`, preview.modifier_text, preview.will_ko && '可氣絕', !preview.energy_ready && '能量不足',
             Array.isArray(preview.unsupported_effects) && preview.unsupported_effects.length && '效果未實裝（傷害已計）'];
@@ -187,7 +231,11 @@ function panel(card, mon, match, submit, playHand) {
     const mine = match.view.players[match.viewer_player_id];
     const active = mon && mine?.active === mon;
     const skills = mon ? abilities(match, mon) : [];
-    for (const [i, a] of (card.abilities || []).entries()) moves.append(skill(a, skills.find(s => s.ability_index === i), submit, true));
+    for (const [i, a] of (card.abilities || []).entries()) {
+        const legal = skills.find(s => s.ability_index === i);
+        const blockNote = legal ? '' : abilityBlockReason(a, mon, match, card);
+        moves.append(skill(a, legal, submit, true, blockNote));
+    }
     for (const [i, a] of (card.attacks || []).entries()) {
         const legal = active && match.legal_actions.find(s => s.type === 'DECLARE_ATTACK' && s.attack_index === i);
         moves.append(skill(a, legal, submit, false));

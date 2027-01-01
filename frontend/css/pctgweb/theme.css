@@ -262,6 +262,11 @@ dialog::backdrop{background:#030b1b6b}
 .supportNotice .clauseList span{white-space:pre-line;overflow-wrap:anywhere}
 .supportNotice .clauseList em{margin-left:4px;font-style:normal;font-size:11px;padding:0 4px;border-radius:4px;background:rgba(148,163,184,.28);color:#cbd5e1;white-space:nowrap}
 .skillBtn .unsupportedTag{align-self:center;flex:none;margin-left:4px;padding:1px 6px;border-radius:999px;font-size:11px;font-weight:900;color:#fef3c7;background:rgba(120,53,15,.92);border:1px solid rgba(253,224,71,.6);white-space:nowrap}
+.skillBtn .abilityScopeTag{align-self:center;flex:none;margin-left:auto;padding:1px 7px;border-radius:999px;font-size:10.5px;font-weight:800;letter-spacing:.02em;color:#e0f2fe;background:rgba(15,23,42,.82);border:1px solid rgba(56,189,248,.48);white-space:nowrap}
+.skillBtn .abilityScopeTag[data-scope="player_wide"]{color:#fef3c7;background:rgba(120,53,15,.84);border-color:rgba(251,191,36,.58)}
+.skillBtn .abilityScopeTag[data-scope="unlimited"]{color:#dcfce7;background:rgba(20,83,45,.82);border-color:rgba(74,222,128,.55)}
+.skillBtn .abilityScopeTag[data-scope="passive"]{color:#cbd5e1;background:rgba(30,41,59,.78);border-color:rgba(148,163,184,.4)}
+.skillBtn .ability-limit-note{margin:4px 0 0;font-size:11.5px;font-weight:700;color:#fde68a;line-height:1.35}
 .moves .blockReason{border-color:rgba(253,224,71,.5);color:#fef3c7}
 .hpTag3d .hpMax{font-size:18px;font-style:normal;color:#64748b;margin-left:-4px}
 .hpTag3d .hpBonus{font-size:16px;font-style:normal;font-weight:900;color:#15803d}

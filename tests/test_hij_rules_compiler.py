@@ -222,7 +222,7 @@ class HijRulesCompilerTests(unittest.TestCase):
         self.assertEqual(effects, [{'op': 'RETURN_SELF_ALL'}])
         self.assertEqual(unsupported, [])
 
-        # 願增猿【腎上腺腦力】(Munkidori)
+        # 願增猿【腎上腺腦力】(Munkidori — per-copy once/turn, NOT player-wide)
         step, _ = compile_ability_text(
             'pokemon-munkidori', {'enName': 'Munkidori'}, 0, '腎上腺腦力',
             '若這隻寶可夢身上附有【惡】能量卡，則在自己的回合時可使用1次。'
@@ -230,7 +230,7 @@ class HijRulesCompilerTests(unittest.TestCase):
             '改放於對手的1隻場上寶可夢身上。')
         self.assertEqual(step, {
             'op': 'MOVE_COUNTERS', 'limit': 3, 'from_scope': 'own_board',
-            'to_scope': 'opponent_any', 'once': 'adrena_brain',
+            'to_scope': 'opponent_any',
             'when': {'attached_energy': 'Darkness'},
         })
 

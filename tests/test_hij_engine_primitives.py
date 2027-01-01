@@ -110,7 +110,7 @@ def _build_catalog() -> CardCatalog:
         'munkidori': {'name': '願增猿', 'supertype': 'pokemon', 'stage': 'Basic', 'hp': 110, 'retreat_cost': 1, 'types': ['Psychic'],
                       'abilities': [{'name': '腎上腺腦力', 'effect': 'move counters',
                                      'actionRuleFacts': {'op': 'MOVE_COUNTERS', 'limit': 3, 'from_scope': 'own_board',
-                                                         'to_scope': 'opponent_any', 'once': 'adrena_brain',
+                                                         'to_scope': 'opponent_any',
                                                          'when': {'attached_energy': 'Darkness'}}}]},
         'dusknoir': {'name': '黑夜魔靈', 'supertype': 'pokemon', 'stage': 'Stage 2', 'hp': 160, 'retreat_cost': 3, 'types': ['Psychic'],
                      'abilities': [{'name': '咒詛炸彈', 'effect': 'self ko 13 counters',

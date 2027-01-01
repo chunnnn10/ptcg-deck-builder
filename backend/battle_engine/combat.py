@@ -346,13 +346,30 @@ def _turn_boost_matches(state: MatchState, catalog: CardCatalog, boost: Json,
             return False
     tf = boost.get('target_filter')
     if tf:
-        if boost.get('filter') or tf in ('ex', 'mega_ex', 'has_rule_box', 'tera') or boost.get('scope') == 'defender':
+        is_attacker_scope = (boost.get('scope') == 'attacker'
+                             or (boost.get('per_opp_prizes_taken') is not None
+                                 and not boost.get('filter')
+                                 and boost.get('scope') != 'defender'))
+        if not is_attacker_scope and (boost.get('filter') or tf in ('ex', 'mega_ex', 'has_rule_box', 'tera') or boost.get('scope') == 'defender'):
             if not matches(defender_mon.top, tf, catalog, mon=defender_mon, state=state):
                 return False
         else:
             if not matches(attacker_mon.top, tf, catalog, mon=attacker_mon, state=state):
                 return False
     return True
+
+
+def _name_matches_exclude(mon: PokemonInPlay, catalog: CardCatalog, exclude_name: str) -> bool:
+    excl = normalized(exclude_name)
+    key = mon.top.logical_card_key
+    if normalized(catalog.name(key)) == excl:
+        return True
+    row = catalog.get_core(key)
+    for field in ('enName', 'en_name', 'english_name'):
+        val = row.get(field)
+        if isinstance(val, str) and normalized(val) == excl:
+            return True
+    return False
 
 
 def _compute_damage_pipeline(state: MatchState, catalog: CardCatalog,
@@ -380,8 +397,12 @@ def _compute_damage_pipeline(state: MatchState, catalog: CardCatalog,
                 notes.append(f'招式增傷 +{boost["amount"]}')
             for tb in state.turn_flags.get('turn_damage_boosts', []):
                 if _turn_boost_matches(state, catalog, tb, attacker_mon, target):
-                    amount += int(tb['amount'])
-                    notes.append(f'本回合增傷 +{tb["amount"]}')
+                    delta = int(tb.get('amount', 0))
+                    if tb.get('per_opp_prizes_taken'):
+                        delta += int(tb['per_opp_prizes_taken']) * opp.prizes_taken
+                    if delta:
+                        amount += delta
+                        notes.append(f'本回合增傷 +{delta}')
 
         # 2. Permanent DAMAGE_BOOST passives (abilities, tools, board auras, stadium).
         boost_sources: list[tuple[Json, str, str]] = []
@@ -410,6 +431,8 @@ def _compute_damage_pipeline(state: MatchState, catalog: CardCatalog,
 
         seen_non_stackable_boost: set[tuple] = set()
         for st, label, src_name in boost_sources:
+            if st.get('exclude_name') and _name_matches_exclude(attacker_mon, catalog, str(st['exclude_name'])):
+                continue
             if st.get('filter') and not matches(attacker_mon.top, st['filter'], catalog, mon=attacker_mon, state=state):
                 continue
             if st.get('target_filter') and not matches(target.top, st['target_filter'], catalog, mon=target, state=state):
@@ -472,22 +495,43 @@ def _compute_damage_pipeline(state: MatchState, catalog: CardCatalog,
                     resistance_applied = '-30'
                     break
     else:
-        # Bench protections: Tera, Shadowy Darkness Energy, SELF_BENCH_SAFE, PROTECT_BENCH (all vs no_rule).
+        # Bench protections: Tera, Shadowy Darkness Energy, SELF_BENCH_SAFE, PROTECT_BENCH (all vs no_rule vs attached).
         protected = ('tera' in defender.get('rule_boxes', [])
                      or has_bench_safe_energy(target, catalog, state)
                      or passive(target, catalog, 'SELF_BENCH_SAFE'))
         if not protected:
-            pb_sources: list[Json] = [
-                ab for m in opp.board for ab in catalog.rules(m.top.logical_card_key).abilities
+            pb_sources: list[tuple[Json, PokemonInPlay | None]] = [
+                (ab, m) for m in opp.board for ab in catalog.rules(m.top.logical_card_key).abilities
                 if ab.get('op') == 'PROTECT_BENCH'
             ]
+            if not jammed:
+                for tool in target.attached_tools:
+                    pb_sources.extend(
+                        (st, target) for st in _rule_passives(catalog, tool.logical_card_key)
+                        if st.get('op') == 'PROTECT_BENCH'
+                    )
+            for en in target.attached_energy:
+                pb_sources.extend(
+                    (st, target) for st in _rule_passives(catalog, en.logical_card_key)
+                    if st.get('op') == 'PROTECT_BENCH'
+                )
             if state.stadium:
-                pb_sources.extend(st for st in _rule_passives(catalog, state.stadium.logical_card_key)
-                                  if st.get('op') == 'PROTECT_BENCH')
+                pb_sources.extend(
+                    (st, None) for st in _rule_passives(catalog, state.stadium.logical_card_key)
+                    if st.get('op') == 'PROTECT_BENCH'
+                )
             target_rule_box = catalog.rules(target.top.logical_card_key).rule_box
-            for st in pb_sources:
+            for st, src_mon in pb_sources:
                 scope = st.get('scope', 'all')
-                if scope == 'all' or (scope == 'no_rule' and not target_rule_box):
+                if st.get('filter') and not matches(target.top, st['filter'], catalog, mon=target, state=state):
+                    continue
+                if scope == 'all':
+                    protected = True
+                    break
+                if scope == 'no_rule' and not target_rule_box:
+                    protected = True
+                    break
+                if scope == 'attached' and src_mon is target:
                     protected = True
                     break
         if protected:
@@ -523,6 +567,10 @@ def _compute_damage_pipeline(state: MatchState, catalog: CardCatalog,
             if st.get('filter') and not matches(target.top, st['filter'], catalog, mon=target, state=state):
                 continue
             if st.get('from_filter') and not matches(attacker_mon.top, st['from_filter'], catalog, mon=attacker_mon, state=state):
+                continue
+            if st.get('attacker_filter') and not matches(attacker_mon.top, st['attacker_filter'], catalog, mon=attacker_mon, state=state):
+                continue
+            if not check_when_guard(state, catalog, st, mon=target, owner=opp):
                 continue
             amt = int(st.get('amount', 0))
             if not st.get('stackable', True):
@@ -1014,7 +1062,10 @@ def resolve_combat(state: MatchState, catalog: CardCatalog, step: Json) -> None:
             else:
                 if opp.active:
                     targets.append((opp, opp.active))
+            excl = step.get('exclude_filter')
             for owner_pl, tmon in targets:
+                if excl and matches(tmon.top, excl, catalog, mon=tmon, state=state):
+                    continue
                 if owner_pl is opp and is_attack_effect and has_effect_immunity(tmon, state, catalog):
                     continue
                 if _apply_condition(tmon, step['condition'], state, catalog):

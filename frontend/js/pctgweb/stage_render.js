@@ -1,7 +1,7 @@
 import { $, abilities, action, asset, button, chip, clamp, conditions, el, element, face, handActions, handLabels,
     hpBar, options, other, ownSide, ruleBadges, toast } from './adapter.js';
 import { icon } from './icons.js';
-import { tilt, unplayableReason } from './zoom.js';
+import { LIMIT_SCOPE_LABELS, abilityBlockReason, tilt, unplayableReason } from './zoom.js';
 import { browse } from './prompt_bridge.js';
 import { adjustCanvases } from './effects.js';
 
@@ -99,14 +99,20 @@ function lockBarFor(panel) {
     }
     return bar;
 }
-function overlays(mon, ready, lead, x, y, w, board) {
+function overlays(mon, readyAbilities, lead, x, y, w, board) {
     const h = w * 1.29, scale = Math.min(1, Math.max(.72, w / (lead ? 138 : 106)));
     const add = (node, dx, dy, sc = scale) => $('tags').append(place(node, board, x + dx, y + dy, sc));
     if (lead || mon.total_damage) add(hpBarFor(mon), 0, -h * .51);
     if (mon.total_damage) add(el('span', 'dmgCounter' + (lead ? '' : ' benchDmg'), mon.total_damage), w * .4, -h * .32);
-    if (ready) {
+    if (readyAbilities.length) {
         const badge = el('span', 'abReady');
         badge.append(icon('spark'), w < 80 ? '特性' : '特性可用');
+        const list = Array.isArray(mon.card?.abilities) ? mon.card.abilities : [];
+        const infos = readyAbilities.map(a => list[a.ability_index]).filter(Boolean);
+        const scopes = infos.map(a => a.limit_scope).filter(Boolean);
+        if (scopes[0]) badge.dataset.limitScope = scopes[0];
+        const tips = infos.map(a => [a.name, LIMIT_SCOPE_LABELS[a.limit_scope]].filter(Boolean).join(' · ')).filter(Boolean);
+        if (tips.length) badge.title = tips.join(' / ');
         add(badge, lead ? -w * .58 : 0, lead ? -h * .3 : mon.total_damage ? h * .19 : -h * .48);
     }
     if (mon.attached_energy.length) {
@@ -137,12 +143,20 @@ function pokemon(field, mon, lead, side, pos, board, ui) {
         return;
     }
     const { card, instance_id: id } = mon;
-    const ready = abilities(ui.match, mon).length > 0;
+    const readyAbilities = abilities(ui.match, mon);
+    const ready = readyAbilities.length > 0;
     const attack = !side && lead && action(ui.match, 'DECLARE_ATTACK');
     const cls = `piece ${team} ${lead ? 'lead active-slot' : 'bench bench-slot'}`;
     const b = button('', () => ui.clickMon(mon), cls, `${card.name}，${lead ? '戰鬥' : '備戰'}寶可夢，剩餘 ${mon.remaining_hp}/${hpMax(mon)} HP`);
     b.dataset.instanceId = id;
     b.classList.toggle('playable', Boolean(ready || attack));
+    if (!side && !ready && Array.isArray(card.abilities) && card.abilities.length) {
+        const blocked = card.abilities.map(a => abilityBlockReason(a, mon, ui.match, card)).find(Boolean);
+        if (blocked) {
+            b.title = `${card.name} · ${blocked}`;
+            b.dataset.abilityStatus = blocked.includes('全場限1次') ? 'family_used' : 'used';
+        }
+    }
     for (const condition of mon.special_conditions) if (conditions[condition]) b.classList.add('cond-' + conditions[condition][1]);
     mon.evolution_stack.slice(0, -1).forEach((c, i, stack) => {
         const layer = el('span', 'evoLayer');
@@ -159,7 +173,7 @@ function pokemon(field, mon, lead, side, pos, board, ui) {
         b.append(el('span', 'rule-badge', marks.map(v => labels[v] || v).join(' / ')));
     }
     field.append(table(b, board, x, y, w, pitch, lead ? 18 : 0));
-    overlays(mon, ready, lead, x, y, w, board);
+    overlays(mon, readyAbilities, lead, x, y, w, board);
 }
 function piles(field, player, side, board, ui) {
     const { W, compact, portrait, pileX, pileY, pileW } = board;
