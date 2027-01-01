@@ -34,25 +34,30 @@ LEGAL_OPS = frozenset({
     'NEXT_TURN_DAMAGE_REDUCTION', 'PREVENT_DAMAGE_FROM_EX', 'EXTRA_PRIZE_ON_KO',
     'SWITCH_SELF_AFTER_ATTACK', 'DISCARD_STADIUM', 'RECOIL', 'RETREAT_LOCK',
     'ATTACK_LOCK', 'APPLY_CONDITION', 'ENERGY_DISCARD', 'DISCARD_ALL_ENERGY',
-    'BENCH_DAMAGE', 'UNSUPPORTED',
+    'BENCH_DAMAGE', 'DISCARD_SELF_ENERGY', 'BENCH_FROM_OPP_HAND',
+    'KO_OPP_ACTIVE', 'REVEAL_OPP_HAND', 'SELF_TO_TOP_DECK',
+    'PIERCE_EFFECTS', 'BONUS', 'SELF_ENERGY_DISCARD_DAMAGE',
+    'UNSUPPORTED',
     # Passive ops (Pokémon abilities / tools / stadiums / energies)
     'MAX_HP', 'RETREAT_COST', 'DAMAGE_BOOST', 'DAMAGE_REDUCTION',
     'ATTACK_COST_REDUCTION', 'ATTACK_COST_INCREASE', 'SURVIVE_FULL_HP',
-    'PROTECT_BENCH', 'PREVENT_EX_DAMAGE', 'FREE_BASIC_RETREAT',
+    'PROTECT_BENCH', 'SELF_BENCH_SAFE', 'PREVENT_EX_DAMAGE', 'FREE_BASIC_RETREAT',
     'PRIZE_COST_REDUCTION', 'PRIZE_MOD', 'TOOL_JAM', 'BENCH_LIMIT',
     'ITEM_LOCK_PASSIVE', 'SUPPORTER_LOCK_PASSIVE', 'STADIUM_LOCK_PASSIVE',
-    'CONDITION_IMMUNITY', 'POISON_COUNTERS', 'ON_DAMAGED_COUNTERS',
-    'ON_DAMAGED_DRAW', 'ON_KO_SEARCH', 'ON_KO_MOVE_ENERGY',
-    'END_OF_TURN_ATTACH_ENERGY',
+    'CONDITION_IMMUNITY', 'EFFECT_IMMUNITY_AURA', 'POISON_COUNTERS',
+    'ON_DAMAGED_COUNTERS', 'ON_DAMAGED_DRAW', 'ON_KO_SEARCH', 'ON_KO_MOVE_ENERGY',
+    'END_OF_TURN_ATTACH_ENERGY', 'WEAKNESS_OVERRIDE', 'ATTACK_GUARD',
+    'CHECKUP_COUNTERS',
 })
 
 LEGAL_FILTERS = frozenset({
     'any', 'pokemon', 'trainer', 'energy', 'basic', 'stage1', 'stage2',
     'evolution', 'basic70', 'plain_pokemon', 'plain_basic', 'no_rule_box',
-    'has_rule_box', 'ex', 'mega_ex', 'tera', 'item', 'tool', 'stadium',
-    'supporter', 'basic_energy', 'special_energy', 'water_pokemon',
-    'lightning_basic', 'pokemon_or_basic_energy', 'type', 'basic_type',
-    'hp_max', 'hp_min', 'remaining_hp_max', 'name', 'prefix', 'name_contains',
+    'has_rule_box', 'ex', 'mega_ex', 'tera', 'future', 'ancient',
+    'item', 'tool', 'stadium', 'supporter', 'basic_energy', 'special_energy',
+    'water_pokemon', 'lightning_basic', 'pokemon_or_basic_energy', 'type',
+    'basic_type', 'hp_max', 'hp_min', 'remaining_hp_max', 'name', 'prefix',
+    'name_contains',
 })
 
 _TYPE_ZH = {'草': 'Grass', '火': 'Fire', '水': 'Water', '雷': 'Lightning',
@@ -360,6 +365,44 @@ def _extract_energy(text: str) -> str | None:
         return None
 
 
+_PASSIVE_ABILITY_OPS = frozenset({
+    'MAX_HP', 'RETREAT_COST', 'DAMAGE_BOOST', 'DAMAGE_REDUCTION',
+    'ATTACK_COST_REDUCTION', 'ATTACK_COST_INCREASE', 'SURVIVE_FULL_HP',
+    'PROTECT_BENCH', 'SELF_BENCH_SAFE', 'PREVENT_EX_DAMAGE', 'FREE_BASIC_RETREAT',
+    'PRIZE_COST_REDUCTION', 'PRIZE_MOD', 'TOOL_JAM', 'BENCH_LIMIT',
+    'ITEM_LOCK_PASSIVE', 'SUPPORTER_LOCK_PASSIVE', 'STADIUM_LOCK_PASSIVE',
+    'CONDITION_IMMUNITY', 'EFFECT_IMMUNITY_AURA', 'POISON_COUNTERS',
+    'ON_DAMAGED_COUNTERS', 'ON_DAMAGED_DRAW', 'ON_KO_SEARCH', 'ON_KO_MOVE_ENERGY',
+    'END_OF_TURN_ATTACH_ENERGY', 'WEAKNESS_OVERRIDE', 'ATTACK_GUARD',
+    'CHECKUP_COUNTERS', 'PIERCE_EFFECTS',
+})
+
+
+def _strip_prefix_possessive(raw: str) -> str:
+    s = raw.strip()
+    if s.endswith('的'):
+        s = s[:-1]
+    return s
+
+
+def _attach_target_kwargs(self_only: bool, bench_only: bool, pref: str | None,
+                          ttype_zh: str | None, one_mon: bool) -> Json:
+    kw: Json = {}
+    if self_only:
+        kw['self_only'] = True
+    elif bench_only:
+        kw['bench'] = True
+    else:
+        kw['any_board'] = True
+    if pref:
+        kw['target_filter'] = f'prefix:{_strip_prefix_possessive(pref)}'
+    if ttype_zh and ttype_zh in _TYPE_ZH:
+        kw['target_type'] = _TYPE_ZH[ttype_zh]
+    if one_mon:
+        kw['together'] = True
+    return kw
+
+
 def _ability_from_text(key: str, index: int, label: str, text: str) -> tuple[Json | None, list[Json]]:
     norm = _normalize_card_text(text)
     if not norm:
@@ -368,6 +411,9 @@ def _ability_from_text(key: str, index: int, label: str, text: str) -> tuple[Jso
     unsupported: list[Json] = []
     trigger: str | None = None
     optional = False
+    unlimited = False
+    active_only = False
+    stackable = True
     once: str | None = None
     once_family: str | None = None
     when: Json | None = None
@@ -379,26 +425,203 @@ def _ability_from_text(key: str, index: int, label: str, text: str) -> tuple[Jso
                 trigger = 'evolve'
             else:
                 trigger = 'bench'
-        if '可使用1次' in clause or '若希望' in clause:
+        elif re.search(r'從備戰區將這隻寶可夢放置於戰鬥場時', clause):
+            trigger = 'promote'
+        if '可不限次數使用' in clause:
+            unlimited = True
+        elif '可使用1次' in clause or '若希望' in clause:
             optional = True
+        if '不會重複' in clause:
+            stackable = False
+        if re.search(r'若這隻寶可夢在戰鬥場', clause):
+            active_only = True
         if (m := re.search(r'若已經使出了(?:名稱中有?「([^」]+)」的|其他的?「([^」]+)」)', clause)):
             fam = m.group(1) or m.group(2)
             if fam:
                 once_family = _family_canonical(fam)
-        if re.search(r'若這隻寶可夢身上附有【惡】能量卡?', clause):
-            when = {'attached_energy': 'Darkness'}
+        if re.search(r'若這隻寶可夢身上附有【(.)】能量卡?', clause):
+            em = re.search(r'若這隻寶可夢身上附有【(.)】能量卡?', clause)
+            when = {'attached_energy': _TYPE_ZH.get(em.group(1), 'Darkness')}
         elif '在上個對手的回合' in clause or '若自己的寶可夢【昏厥】' in clause:
             when = {'own_ko_last_turn': True}
         elif '在自己的最初回合' in clause:
             when = {'first_turn': True}
+        elif '若自己的場上有「太晶」寶可夢' in clause:
+            when = {'tera_in_play': True}
+        elif re.search(r'若這隻寶可夢在備戰區', clause):
+            when = {'bench_only': True}
 
     for clause in clauses:
         matched = False
         # Exact high-priority effects (order matters; most specific first)
-        if (m := re.search(r'從自己的牌庫選擇1張支援者卡在給對手看過後加入手牌', clause)):
+        if (m := re.search(r'對手的場上的所有【(.)】寶可夢的弱點全部改[為爲]【(.)】屬性', clause)):
+            t1 = _TYPE_ZH.get(m.group(1), m.group(1))
+            t2 = _TYPE_ZH.get(m.group(2), m.group(2))
+            effect_ops.append(_op('WEAKNESS_OVERRIDE', target_type=t1, new_weakness=t2,
+                                  multiplier=2, scope='opponent_board'))
+            matched = True
+        elif (m := re.search(r'只有在自己的場上的「(.+?)寶可夢」數量[為爲](\d+)隻以上時,這隻寶可夢才可使用招式', clause)):
+            pref = _strip_prefix_possessive(m.group(1))
+            effect_ops.append(_op('ATTACK_GUARD', min_board_match=int(m.group(2)),
+                                  filter=f'prefix:{pref}', scope='own_board'))
+            matched = True
+        elif re.search(r'若對手的場上沒有「寶可夢【ex】(?:\.【V】)?」,則這隻寶可夢無法使用招式', clause):
+            effect_ops.append(_op('ATTACK_GUARD', min_board_match=1, filter='ex', scope='opponent_board'))
+            matched = True
+        elif (m := re.search(
+            r'從自己的牌庫選擇(最多)?(\d+)張「?(?:基本【(.)】能量|【(.)】能量|基本能量)」?卡,?'
+            r'(?:以任意方式)?附於(?:(這隻)寶可夢|(?:自己的)?(備戰區的)?(?:(1隻))?'
+            r'(?:「(.+?)寶可夢」|【(.)】寶可夢|寶可夢))身上',
+            clause,
+        )):
+            elem_zh = m.group(3) or m.group(4)
+            elem = _TYPE_ZH.get(elem_zh) if elem_zh else None
+            filt = f'basic_energy:{elem}' if elem else 'basic_energy'
+            kw = _attach_target_kwargs(bool(m.group(5)), bool(m.group(6)), m.group(8), m.group(9), bool(m.group(7)))
+            effect_ops.append(_op('ATTACH_ENERGY_FROM_DECK', zone='deck', filter=filt,
+                                  count=int(m.group(2)), **kw))
+            matched = True
+        elif (m := re.search(
+            r'從自己的手牌選擇(最多)?(\d+)張「?(?:基本【(.)】能量|【(.)】能量|基本能量)」?卡,?'
+            r'(?:以任意方式)?附於(?:(這隻)寶可夢|(?:自己的)?(備戰區的)?(?:(1隻))?'
+            r'(?:「(.+?)寶可夢」|【(.)】寶可夢|寶可夢))身上',
+            clause,
+        )):
+            elem_zh = m.group(3) or m.group(4)
+            elem = _TYPE_ZH.get(elem_zh) if elem_zh else None
+            filt = f'basic_energy:{elem}' if elem else 'basic_energy'
+            kw = _attach_target_kwargs(bool(m.group(5)), bool(m.group(6)), m.group(8), m.group(9), bool(m.group(7)))
+            if unlimited and not m.group(1):
+                kw['required'] = True
+            if hm := re.search(r'恢復「(\d+)」HP', clause):
+                kw['heal_target'] = int(hm.group(1))
+            attach_op = _op('ATTACH_ENERGY_FROM_DECK', zone='hand', filter=filt,
+                            count=int(m.group(2)), **kw)
+            if dm := re.search(r'從自己的牌庫抽出(\d+)張卡', clause):
+                effect_ops.append(_seq(attach_op, _op('DRAW', count=int(dm.group(1)))))
+            else:
+                effect_ops.append(attach_op)
+            matched = True
+        elif (m := re.search(
+            r'從自己的棄牌區選擇(最多)?(\d+)張「?(?:基本【(.)】能量|【(.)】能量|基本能量|能量)」?卡?,?'
+            r'(?:以任意方式)?附於(?:(這隻)寶可夢|(?:自己的)?(備戰區的)?(?:(1隻))?'
+            r'(?:「(.+?)寶可夢」|【(.)】寶可夢|寶可夢))身上',
+            clause,
+        )):
+            elem_zh = m.group(3) or m.group(4)
+            elem = _TYPE_ZH.get(elem_zh) if elem_zh else None
+            filt = f'basic_energy:{elem}' if elem else 'basic_energy'
+            kw = _attach_target_kwargs(bool(m.group(5)), bool(m.group(6)), m.group(8), m.group(9), bool(m.group(7)))
+            if unlimited and not m.group(1):
+                kw['required'] = True
+            if cm := re.search(r'放置(\d+)個傷害指示物', clause):
+                kw['damage_counters_on_target'] = int(cm.group(1))
+                if '昏厥' in clause:
+                    kw['prevent_ko_target'] = True
+            effect_ops.append(_op('ATTACH_ENERGY_FROM_DECK', zone='discard', filter=filt,
+                                  count=int(m.group(2)), **kw))
+            matched = True
+        elif (m := re.search(
+            r'若將(\d+)個這隻寶可夢身上附加的「?(?:基本【(.)】能量|【(.)】能量|基本能量|能量)」?卡?丟棄',
+            clause,
+        )):
+            elem_zh = m.group(2) or m.group(3)
+            elem = _TYPE_ZH.get(elem_zh) if elem_zh else None
+            filt = f'basic_energy:{elem}' if elem else ('basic_energy' if '基本' in m.group(0) else 'energy')
+            then_op: Json | None = None
+            if dm := re.search(r'抽卡直到自己的手牌滿(\d+)張為止', clause):
+                then_op = _op('DRAW_UNTIL', count=int(dm.group(1)))
+            elif dm := re.search(r'從自己的牌庫抽出(\d+)張卡', clause):
+                then_op = _op('DRAW', count=int(dm.group(1)))
+            if then_op is not None:
+                effect_ops.append(_op('DISCARD_SELF_ENERGY', count=int(m.group(1)),
+                                      filter=filt, then=then_op))
+                matched = True
+        elif (m := re.search(
+            r'從自己的手牌將(\d+)張「?(?:基本【(.)】能量|【(.)】能量|基本能量|能量)」?卡丟棄',
+            clause,
+        )) and (cm := re.search(r'在對手的(\d+)隻寶可夢身上(?:各)?放置(\d+)個傷害指示物', clause)):
+            elem_zh = m.group(2) or m.group(3)
+            elem = _TYPE_ZH.get(elem_zh) if elem_zh else None
+            filt = f'basic_energy:{elem}' if elem else 'basic_energy'
+            effect_ops.append(_op('DISCARD_COST_THEN_SEARCH', count=int(m.group(1)), filter=filt,
+                                  then=_op('PLACE_COUNTERS', count=int(cm.group(2)),
+                                           targets=int(cm.group(1)), target='opponent_any')))
+            matched = True
+        elif (m := re.search(
+            r'若將自己的(\d+)張(?:手牌|「?(?:基本【(.)】能量|能量)」?卡)丟棄',
+            clause,
+        )) and (dm := re.search(r'從自己的牌庫抽出(\d+)張卡', clause)):
+            elem_zh = m.group(2)
+            filt = f'basic_energy:{_TYPE_ZH[elem_zh]}' if elem_zh in _TYPE_ZH else (
+                'energy' if '能量' in m.group(0) else 'any')
+            effect_ops.append(_op('DISCARD_DRAW', filter=filt,
+                                  discard_count=int(m.group(1)), count=int(dm.group(1))))
+            matched = True
+        elif re.search(r'查看對手的手牌,從其中選擇任意數量的【基礎】寶可夢卡,放置於對手的備戰區', clause):
+            effect_ops.append(_op('BENCH_FROM_OPP_HAND', filter='basic'))
+            matched = True
+        elif (m := re.search(
+            r'每次寶可夢檢查時,在雙方的擁有特性的所有寶可夢(?:\(「([^」]+)」除外\))?身上各放置(\d+)個傷害指示物',
+            clause,
+        )):
+            kw = {'exclude_name': m.group(1)} if m.group(1) else {}
+            effect_ops.append(_op('CHECKUP_COUNTERS', count=int(m.group(2)),
+                                  scope='both_board', requires_ability=True, **kw))
+            matched = True
+        elif (m := re.search(
+            r'每次寶可夢檢查時,在對手的所有【基礎】寶可夢身上各放置(\d+)個傷害指示物',
+            clause,
+        )):
+            effect_ops.append(_op('CHECKUP_COUNTERS', count=int(m.group(1)),
+                                  scope='opponent_board', filter='basic',
+                                  while_active='戰鬥場上' in clause))
+            matched = True
+        elif (m := re.search(
+            r'只要這隻寶可夢在場上,自己的「(.+?)寶可夢」(?:[^.]{0,20})使用的招式,'
+            r'對對手的戰鬥寶可夢造成的傷害「\+(\d+)」點',
+            clause,
+        )):
+            pref = _strip_prefix_possessive(m.group(1))
+            kw = {'stackable': False} if not stackable else {}
+            effect_ops.append(_op('DAMAGE_BOOST', amount=int(m.group(2)),
+                                  scope='own_board', filter=f'prefix:{pref}', **kw))
+            matched = True
+        elif (m := re.search(
+            r'只要這隻寶可夢在場上,自己的場上所有【基礎】寶可夢的「(.+?)寶可夢」,?'
+            r'不會受到對手的寶可夢使用招式的效果的影響',
+            clause,
+        )):
+            pref = _strip_prefix_possessive(m.group(1))
+            effect_ops.append(_op('EFFECT_IMMUNITY_AURA', scope='own_board',
+                                  filter=f'basic,prefix:{pref}'))
+            matched = True
+        elif re.search(r'只要這隻寶可夢在備戰區,不會受到對手的寶可夢招式的傷害', clause):
+            effect_ops.append(_op('SELF_BENCH_SAFE'))
+            matched = True
+        elif (m := re.search(r'只要這隻寶可夢在戰鬥場上,對手的戰鬥寶可夢使用的招式的傷害「-(\d+)」點', clause)):
+            effect_ops.append(_op('DAMAGE_REDUCTION', amount=int(m.group(1)),
+                                  scope='attached', while_active=True))
+            matched = True
+        elif (m := re.search(r'只要這隻寶可夢在場上,對手的戰鬥寶可夢【撤退】所需的能量增加(\d+)個', clause)):
+            effect_ops.append(_op('RETREAT_COST', delta=int(m.group(1)), scope='opponent_active'))
+            matched = True
+        elif re.search(r'這隻寶可夢使用招式的傷害,不計算對手的戰鬥寶可夢身上的附加效果', clause):
+            effect_ops.append(_op('PIERCE_EFFECTS'))
+            matched = True
+        elif (m := re.search(r'將自己的牌庫下方(\d+)張卡丟棄.*將這隻寶可夢放回牌庫上方', clause)):
+            effect_ops.append(_op('SELF_TO_TOP_DECK', mill_bottom=int(m.group(1))))
+            matched = True
+        elif re.search(r'選擇1隻對手的備戰寶可夢.*與戰鬥寶可夢互換', clause):
+            effect_ops.append(_op('SWITCH_OPPONENT_ACTIVE'))
+            matched = True
+        elif re.search(r'將自己的戰鬥寶可夢與備戰寶可夢互換', clause):
+            effect_ops.append(_op('SWITCH_OWN_ACTIVE'))
+            matched = True
+        elif (m := re.search(r'從自己的牌庫選擇1張支援者卡,?在給對手看過後加入手牌', clause)):
             effect_ops.append(_search('supporter', count=1, reveal=True, shuffle=True))
             matched = True
-        elif (m := re.search(r'選擇最多(\d+)個自己的1隻場上寶可夢身上放置的傷害指示物改放於對手的1隻場上寶可夢身上', clause)):
+        elif (m := re.search(r'選擇最多(\d+)個自己的1隻場上寶可夢身上放置的傷害指示物,?改放於對手的1隻場上寶可夢身上', clause)):
             effect_ops.append(_op('MOVE_COUNTERS', limit=int(m.group(1)) if m else 3,
                                   from_scope='own_board', to_scope='opponent_any'))
             matched = True
@@ -406,6 +629,10 @@ def _ability_from_text(key: str, index: int, label: str, text: str) -> tuple[Jso
                 m := re.search(r'在對手的1隻寶可夢身上放置(\d+)個傷害指示物', clause)):
             effect_ops.append(_op('SELF_KO_PLACE_COUNTERS', count=int(m.group(1)),
                                   target='opponent_any'))
+            matched = True
+        elif (m := re.search(r'在對手的(\d+)隻寶可夢身上(?:各)?放置(\d+)個傷害指示物', clause)):
+            effect_ops.append(_op('PLACE_COUNTERS', count=int(m.group(2)),
+                                  targets=int(m.group(1)), target='opponent_any'))
             matched = True
         elif re.search(r'自己的所有備戰寶可夢（「擁有規則的寶可夢」除外）', clause) or \
                 re.search(r'自己的所有備戰寶可夢\(「擁有規則的寶可夢」除外\)', clause):
@@ -423,16 +650,20 @@ def _ability_from_text(key: str, index: int, label: str, text: str) -> tuple[Jso
         elif re.search(r'【撤退】所需的能量全部消除', clause):
             effect_ops.append(_op('FREE_BASIC_RETREAT'))
             matched = True
-        elif (m := re.search(r'從自己的棄牌區選擇(?:最多)?(\d+)張(?:基本)?能量卡?附於(?:自己的1隻寶可夢|這隻寶可夢)', clause)):
-            effect_ops.append(_op('ATTACH_ENERGY_FROM_DECK', zone='discard',
-                                  filter='basic_energy', count=int(m.group(1))))
+        elif (m := re.search(r'從自己的牌庫選擇(?:最多)?(\d+)張「(.+?)寶可夢」,?在給對手看過後加入手牌', clause)):
+            pref = _strip_prefix_possessive(m.group(2))
+            effect_ops.append(_search(f'pokemon,prefix:{pref}', count=int(m.group(1)),
+                                      reveal=True, shuffle=True))
             matched = True
-        elif (m := re.search(r'從自己的手牌選擇(\d+)張「基本【(?:.?)】能量」卡附於這隻寶可夢身上', clause)):
-            elem = _extract_energy(clause)
-            effect_ops.append(_op('ATTACH_ENERGY_FROM_DECK', zone='hand',
-                                  filter=f'basic_energy:{elem}' if elem else 'basic_energy', count=int(m.group(1))))
+        elif (m := re.search(r'從自己的牌庫選擇(?:最多)?(\d+)張「([^」]+)」,?在給對手看過後加入手牌', clause)):
+            effect_ops.append(_search(f'name_contains:{m.group(2)}', count=int(m.group(1)),
+                                      reveal=True, shuffle=True))
             matched = True
-        elif (m := re.search(r'查看自己的牌庫上方(\d+)張卡(?:從其中)?選擇(?:其中)?(\d+)張(?:卡)?(?:在給對手看過後)?加入手牌', clause)):
+        elif (m := re.search(r'從自己的棄牌區選擇最多(\d+)張「([^」]+)」,?在給對手看過後加入手牌', clause)):
+            effect_ops.append(_op('RECOVER_DISCARD', filter=f'name_contains:{m.group(2)}',
+                                  count=int(m.group(1)), destination='hand', optional=True))
+            matched = True
+        elif (m := re.search(r'查看自己的牌庫上方(\d+)張卡(?:,)?(?:從其中)?選擇(?:其中)?(\d+)張(?:卡)?(?:,?在給對手看過後)?加入手牌', clause)):
             effect_ops.append(_op('LOOK_TOP', count=int(m.group(1)), take=int(m.group(2)),
                                   reveal=True, rest='bottom'))
             matched = True
@@ -444,11 +675,14 @@ def _ability_from_text(key: str, index: int, label: str, text: str) -> tuple[Jso
             kind = 'trainer' if '訓練家' in clause else 'pokemon' if '寶可夢' in clause else 'basic_energy'
             effect_ops.append(_search(kind, int(m.group(1)), optional=True, reveal=True, shuffle=True))
             matched = True
-        elif (m := re.search(r'從自己的牌庫選擇(\d+)張寶可夢卡在給對手看過後加入手牌', clause)):
+        elif (m := re.search(r'從自己的牌庫選擇(\d+)張寶可夢卡,?在給對手看過後加入手牌', clause)):
             effect_ops.append(_search('pokemon', int(m.group(1)), reveal=True, shuffle=True))
             matched = True
         elif (m := re.search(r'從自己的牌庫(?:抽出|選擇)(\d+)張卡', clause)):
             effect_ops.append(_op('DRAW', count=int(m.group(1))))
+            matched = True
+        elif (m := re.search(r'將自己的所有寶可夢各恢復「(\d+)」HP', clause)):
+            effect_ops.append(_op('HEAL', amount=int(m.group(1)), target='own_all'))
             matched = True
         elif (m := re.search(r'將自己的戰鬥寶可夢恢復「(\d+)」HP', clause)):
             effect_ops.append(_op('HEAL_SELF', amount=int(m.group(1))))
@@ -460,11 +694,14 @@ def _ability_from_text(key: str, index: int, label: str, text: str) -> tuple[Jso
             effect_ops.append(_op('DAMAGE_REDUCTION', amount=int(re.search(
                 r'受到招式的傷害「-(\d+)」點', clause).group(1)), scope='attached'))
             matched = True
+        elif (m := re.search(r'最大HP(?:各)?「\+(\d+)」', clause)):
+            kw = {}
+            if dm := re.search(r'造成的傷害「\+(\d+)」點', clause):
+                kw['damage_boost'] = int(dm.group(1))
+            effect_ops.append(_op('MAX_HP', delta=int(m.group(1)), **kw))
+            matched = True
         elif (m := re.search(r'造成的傷害「\+(\d+)」點', clause)):
             effect_ops.append(_op('DAMAGE_BOOST', amount=int(m.group(1))))
-            matched = True
-        elif (m := re.search(r'最大HP(?:各)?「\+(\d+)」', clause)):
-            effect_ops.append(_op('MAX_HP', delta=int(m.group(1))))
             matched = True
         elif re.search(r'對手無法從手牌使出物品卡', clause):
             effect_ops.append(_op('ITEM_LOCK_PASSIVE', while_active=True))
@@ -474,6 +711,9 @@ def _ability_from_text(key: str, index: int, label: str, text: str) -> tuple[Jso
             matched = True
         elif re.search(r'對手無法從手牌使出競技場卡', clause):
             effect_ops.append(_op('STADIUM_LOCK_PASSIVE', while_active=True))
+            matched = True
+        elif (m := re.search(r'不會【(中毒|灼傷|燒傷|睡眠|麻痺|混亂)】', clause)):
+            effect_ops.append(_op('CONDITION_IMMUNITY', condition=_STATUS_ZH[m.group(1)]))
             matched = True
         elif re.search(r'不受特殊狀態|不會陷入特殊狀態', clause):
             effect_ops.append(_op('CONDITION_IMMUNITY'))
@@ -491,13 +731,18 @@ def _ability_from_text(key: str, index: int, label: str, text: str) -> tuple[Jso
                    source='ability', index=index), unsupported
 
     step: Json = effect_ops[0] if len(effect_ops) == 1 else _seq(*effect_ops)
-    if trigger:
+    is_passive = step.get('op') in _PASSIVE_ABILITY_OPS
+    if trigger and not is_passive:
         step['trigger'] = trigger
-    if optional:
+    if unlimited and not is_passive:
+        step['unlimited'] = True
+    elif optional and not is_passive:
         step['optional'] = True
-    if once_family:
+    if active_only and not is_passive:
+        step['active_only'] = True
+    if once_family and not is_passive:
         step['once_family'] = once_family
-    elif once:
+    elif once and not is_passive:
         step['once'] = once
     if when:
         step['when'] = when
@@ -517,42 +762,138 @@ def _attack_from_text(key: str, index: int, name: str, text: str,
 
     for clause in clauses:
         matched = False
-        if (m := re.search(r'將(\d+)個傷害指示物以任意方式放置於對手的備戰寶可夢身上', clause)):
+        if (m := re.search(r'從牌庫附給自己的所有備戰寶可夢各(\d+)張「基本【(.)】能量」卡', clause)):
+            elem = _TYPE_ZH.get(m.group(2), m.group(2))
+            effects.append(_op('ATTACH_ENERGY_FROM_DECK', zone='deck',
+                               filter=f'basic_energy:{elem}', count=int(m.group(1)),
+                               bench=True, each_bench=True))
+            matched = True
+        elif (m := re.search(r'將(\d+)個傷害指示物以任意方式放置於對手的備戰寶可夢身上', clause)):
             effects.append(_op('PLACE_COUNTERS', count=int(m.group(1)), bench=True, distribute=True))
+            matched = True
+        elif (m := re.search(r'將與自己的手牌的張數×(\d+)個的相同數量的傷害指示物,?放置於對手的戰鬥寶可夢身上', clause)):
+            effects.append(_op('PLACE_COUNTERS', target='opponent_active', per_own_hand=int(m.group(1))))
             matched = True
         elif (m := re.search(r'在對手的1隻寶可夢身上放置(\d+)個傷害指示物', clause)):
             effects.append(_op('PLACE_COUNTERS', count=int(m.group(1)), target='opponent_any'))
             matched = True
-        elif (m := re.search(r'對手的(?:1隻|2隻|所有)備戰寶可夢(?:也)?各?受到(\d+)點傷害', clause)):
-            n = int(m.group(1))
-            effects.append(_op('BENCH_DAMAGE', count=1, bench=True, amount=n))
+        elif (m := re.search(r'對手的(備戰區的)?(?:(\d+)隻|所有)「寶可夢【ex】(?:\.【V】)?」(?:也)?(?:各)?受到(\d+)點傷害', clause)):
+            effects.append(_op('BENCH_DAMAGE',
+                               count=int(m.group(2)) if m.group(2) else 60,
+                               bench=bool(m.group(1)),
+                               all=not bool(m.group(2)),
+                               target_filter='ex',
+                               amount=int(m.group(3))))
+            matched = True
+        elif (m := re.search(r'對手的(?:(\d+)隻|所有)備戰寶可夢(?:也)?各?受到(\d+)點傷害', clause)):
+            effects.append(_op('BENCH_DAMAGE',
+                               count=int(m.group(1)) if m.group(1) else 60,
+                               bench=True,
+                               all=not bool(m.group(1)),
+                               amount=int(m.group(2))))
             matched = True
         elif (m := re.search(r'對手的備戰寶可夢也受到(\d+)點傷害', clause)):
             effects.append(_op('BENCH_DAMAGE', count=1, bench=True, amount=int(m.group(1))))
             matched = True
-        elif re.search(r'在下個對手的回合對手無法從手牌使出物品卡', clause):
+        elif re.search(r'這個招式的傷害不計算(?:弱點\.抵抗力與)?對手的戰鬥寶可夢身上的附加效果', clause):
+            mods.append(_op('PIERCE_EFFECTS', pierce_wr='弱點' in clause))
+            matched = True
+        elif (m := re.search(r'若自己的場上的【(.)】能量有(\d+)個以上,?則增加(\d+)點傷害', clause)):
+            mods.append(_op('BONUS', when='board_energy_min',
+                            element=_TYPE_ZH.get(m.group(1), m.group(1)),
+                            min_count=int(m.group(2)), amount=int(m.group(3))))
+            matched = True
+        elif (m := re.search(r'將(\d+)個這隻寶可夢身上附加的【(.)】能量放回手牌,?增加(\d+)點傷害', clause)):
+            mods.append(_op('SELF_ENERGY_DISCARD_DAMAGE', amount=int(m.group(3)),
+                            element=_TYPE_ZH.get(m.group(2), m.group(2)),
+                            zone='active', limit=int(m.group(1)), to_hand=True))
+            matched = True
+        elif (rm := re.search(r'這隻寶可夢受到(\d+)點傷害', clause)) and re.search(
+                r'擲1次硬幣若為正面,?則將對手的戰鬥寶可夢【昏厥】', clause):
+            effects.append(_op('RECOIL', amount=int(rm.group(1))))
+            effects.append(_op('KO_OPP_ACTIVE', coin=True))
+            matched = True
+        elif re.search(r'在下個對手的回合,?對手無法從手牌使出物品卡', clause):
             effects.append(_op('ITEM_LOCK', expires='opponent_next_turn'))
             matched = True
-        elif re.search(r'在下個對手的回合對手無法從手牌使出支援者卡', clause):
+        elif re.search(r'在下個對手的回合,?對手無法從手牌使出支援者卡', clause):
             effects.append(_op('SUPPORTER_LOCK', expires='opponent_next_turn'))
             matched = True
-        elif re.search(r'在下個對手的回合對手無法從手牌使出競技場卡', clause):
+        elif re.search(r'在下個對手的回合,?對手無法從手牌使出競技場卡', clause):
             effects.append(_op('STADIUM_LOCK', expires='opponent_next_turn'))
             matched = True
-        elif (m := re.search(r'將這隻寶可夢與附加的卡(?:，)?全部放回(?:手牌|自己的牌庫)', clause)):
+        elif (m := re.search(r'將這隻寶可夢與附加的卡(?:,)?全部放回(?:手牌|自己的牌庫)', clause)):
             effects.append(_op('RETURN_SELF_ALL', optional='若希望' in clause))
             matched = True
-        elif (m := re.search(r'從自己的棄牌區選擇(?:最多)?(\d+)張(?:基本)?能量卡?附於(?:自己的1隻寶可夢|這隻寶可夢)', clause)):
+        elif (m := re.search(r'選擇(\d+)個這隻寶可夢身上附加的能量,?改附於(?:1隻)?備戰寶可夢身上', clause)):
+            effects.append(_op('MOVE_ENERGY', count=int(m.group(1)), filter='energy',
+                               from_zone='own_active', to_zone='own_bench'))
+            matched = True
+        elif (m := re.search(r'選擇(\d+)個對手的戰鬥寶可夢身上附加的(特殊)?能量(?:卡)?,?將其丟棄', clause)):
+            effects.append(_op('DISCARD_OPP_ENERGY', count=int(m.group(1)),
+                               filter='special_energy' if m.group(2) else 'energy',
+                               active_only=True, to='discard'))
+            matched = True
+        elif (m := re.search(r'從自己的牌庫任意選擇(?:最多)?(\d+)張卡加入手牌', clause)):
+            effects.append(_search('any', count=int(m.group(1)), destination='hand',
+                                   optional='若希望' in clause, shuffle=True))
+            matched = True
+        elif (m := re.search(
+            r'從自己的牌庫選擇(任意數量|最多\d+張|\d+張)的?(【基礎】寶可夢的)?「(.+?)寶可夢」'
+            r'(?:,?在給對手看過後)?,?(加入手牌|放置於備戰區)',
+            clause,
+        )):
+            qty_s = m.group(1)
+            cnt = 8 if qty_s == '任意數量' else int(re.search(r'\d+', qty_s).group(0))
+            pref = _strip_prefix_possessive(m.group(3))
+            filt = f'basic,prefix:{pref}' if m.group(2) else f'pokemon,prefix:{pref}'
+            dest = 'bench' if m.group(4) == '放置於備戰區' else 'hand'
+            effects.append(_search(filt, count=cnt, destination=dest, optional=True,
+                                   reveal=True, shuffle=True))
+            matched = True
+        elif (m := re.search(
+            r'從自己的牌庫選擇(?:最多)?(\d+)張寶可夢卡(?:,?在給對手看過後)?(加入手牌|放置於備戰區)',
+            clause,
+        )):
+            dest = 'bench' if m.group(2) == '放置於備戰區' else 'hand'
+            effects.append(_search('pokemon', count=int(m.group(1)), destination=dest,
+                                   optional='最多' in clause, reveal=True, shuffle=True))
+            matched = True
+        elif (m := re.search(
+            r'從自己的牌庫選擇(?:最多)?(\d+)張(?:「?基本【(.)】能量」?|【(.)】能量|基本能量|能量)卡?,?'
+            r'附於(備戰區的)?(?:【(.)】)?(?:自己的1隻)?寶可夢身上',
+            clause,
+        )):
+            elem_zh = m.group(2) or m.group(3)
+            elem = _TYPE_ZH.get(elem_zh) if elem_zh else None
+            filt = f'basic_energy:{elem}' if elem else ('basic_energy' if '基本' in m.group(0) else 'energy')
+            kw: Json = {}
+            if m.group(4):
+                kw['bench'] = True
+            if m.group(5) and m.group(5) in _TYPE_ZH:
+                kw['target_type'] = _TYPE_ZH[m.group(5)]
+            if '自己的1隻' in clause:
+                kw['together'] = True
+            effects.append(_op('ATTACH_ENERGY_FROM_DECK', zone='deck', filter=filt,
+                               count=int(m.group(1)), **kw))
+            matched = True
+        elif (m := re.search(r'從自己的棄牌區選擇(?:最多)?(\d+)張(?:基本)?能量卡?,?附於(?:自己的1隻寶可夢|這隻寶可夢)', clause)):
             effects.append(_op('ATTACH_ENERGY_FROM_DECK', zone='discard',
                                filter='basic_energy', count=int(m.group(1))))
             matched = True
-        elif (m := re.search(r'從自己的牌庫選擇最多(\d+)張基本能量卡附於自己的1隻寶可夢身上', clause)):
+        elif (m := re.search(r'從自己的牌庫選擇最多(\d+)張基本能量卡,?附於自己的1隻寶可夢身上', clause)):
             effects.append(_op('ATTACH_ENERGY_FROM_DECK', zone='deck', filter='basic_energy',
                                count=int(m.group(1)), together=True))
             matched = True
-        elif (m := re.search(r'從自己的棄牌區選擇(\d+)張基本能量卡附於自己的所有備戰寶可夢', clause)):
+        elif (m := re.search(r'從自己的棄牌區選擇(\d+)張基本能量卡,?附於自己的所有備戰寶可夢', clause)):
             effects.append(_op('ATTACH_ENERGY_FROM_DECK', zone='discard', filter='basic_energy',
                                count=int(m.group(1)), bench=True))
+            matched = True
+        elif re.fullmatch(r'查看對手的手牌\.?', clause):
+            effects.append(_op('REVEAL_OPP_HAND'))
+            matched = True
+        elif re.search(r'將這隻寶可夢的特殊狀態全部恢復', clause):
+            effects.append(_op('HEAL_SELF', amount=0, cure=True))
             matched = True
         elif (m := re.search(r'從自己的牌庫抽出(\d+)張卡', clause)):
             effects.append(_op('DRAW', count=int(m.group(1))))
@@ -1283,10 +1624,12 @@ _ab(('風扇呼喚', '粉絲呼喚', 'Fan Call', 'ファンコール'),
 _ab(('集客', '吸引顧客', 'Hospitality', 'ハピネス'),
     _op('LOOK_TOP', count=6, take=1, filter='supporter', rest='shuffle', reveal=True))
 _ab(('精神擁抱', 'Psychic Embrace', 'サイコエンブレイス'),
-    _op('ATTACH_ENERGY_FROM_DECK', zone='discard', filter='basic_energy:Psychic', count=1))
+    _op('ATTACH_ENERGY_FROM_DECK', zone='discard', filter='basic_energy:Psychic',
+        count=1, target_type='Psychic', any_board=True, unlimited=True, required=True,
+        damage_counters_on_target=2, prevent_ko_target=True))
 _ab(('碧綠之舞', 'Teal Dance', 'みどりのまい'),
     _seq(_op('ATTACH_ENERGY_FROM_DECK', zone='hand', filter='basic_energy:Grass',
-              count=1, together=True),
+              count=1, self_only=True),
          _op('DRAW', count=1)))
 _ab(('礎石之勢', 'Cornerstone Stance'),
     _op('PREVENT_EX_DAMAGE', stage='all'))
@@ -1295,7 +1638,7 @@ _ab(('天空徑線', 'Skyliner'), _op('FREE_BASIC_RETREAT'))
 _ab(('勤奮之心', 'Resolute Heart'), _op('SURVIVE_FULL_HP'))
 _ab(('合金建造', 'Metal Maker', 'メタルメーカー'),
     _op('ATTACH_ENERGY_FROM_DECK', zone='discard', filter='basic_energy:Metal',
-        count=2, trigger='evolve', optional=True))
+        count=2, target_type='Metal', any_board=True, trigger='evolve', optional=True))
 _ab(('咒詛炸彈小',), _op('SELF_KO_PLACE_COUNTERS', count=5, target='opponent_any'))
 _ab(('扭轉乾坤', 'Reversal', 'ぎゃくてん'),
     _op('DRAW', count=3, once_family='reversal', when={'own_ko_last_turn': True}))
@@ -1309,21 +1652,22 @@ _ab(('毛象搬運', 'Mammoth Haul'),
 _ab(('幸福切換', 'Blissful Switch'),
     _op('MOVE_ENERGY', count=1, filter='basic_energy', from_zone='own_board', to_zone='own_board'))
 _ab(('老練招式', 'Seasoned Skill'),
-    _op('ATTACK_COST_REDUCTION', amount=1, any_color=True))
+    _op('PRIZE_COST_REDUCTION'))
 _ab(('虹色DNA', 'Rainbow DNA'), _op('UNSUPPORTED', clause='evo leap', reason='needs_op',
       source='ability', index=0))
 _ab(('璀璨鱗片', 'Brilliant Scales'), _op('PREVENT_EX_DAMAGE', stage='all'))
-_ab(('藏青浪濤', 'Navy Wave'), _op('UNSUPPORTED', clause='pierce', reason='needs_op',
-      source='ability', index=0))
-_ab(('懶怠個性', 'Lazy Personality'), _op('UNSUPPORTED', clause='attack gate', reason='needs_op',
-      source='ability', index=0))
+_ab(('藏青浪濤', 'Navy Wave'), _op('PIERCE_EFFECTS'))
+_ab(('懶怠個性', 'Lazy Personality', 'Born to Slack'),
+    _op('ATTACK_GUARD', min_board_match=1, filter='ex', scope='opponent_board'))
 _ab(('侵蝕詛咒', 'Eroding Curse'), _op('UNSUPPORTED', clause='attach event counters',
       reason='needs_op', source='ability', index=0))
 _ab(('融合為雪', 'Snowwish'), _op('UNSUPPORTED', clause='supporter effect immune',
       reason='needs_op', source='ability', index=0))
-_ab(('必殺手裡劍', 'Deadly Shuriken'), _op('PLACE_COUNTERS', count=6, target='opponent_any'))
+_ab(('必殺手裡劍', 'Deadly Shuriken'),
+    _op('DISCARD_COST_THEN_SEARCH', count=1, filter='basic_energy:Water', active_only=True,
+        then=_op('PLACE_COUNTERS', count=6, target='opponent_any')))
 _ab(('經驗法則', 'Fieldwork'), _op('ATTACH_ENERGY_FROM_DECK', zone='hand', filter='basic_energy:Fighting',
-      count=2, trigger='bench', optional=True))
+      count=2, self_only=True, trigger='bench', optional=True))
 _ab(('沉雪', 'Snow Dweller'), _op('DISCARD_STADIUM', trigger='bench', optional=True))
 _ab(('悉心治癒', 'Tender Heal'), _op('HEAL', amount=30, target='own_active', trigger='bench',
       optional=True, cure=True))
@@ -1335,7 +1679,107 @@ _ab(('突然削退', 'Sudden Loss'), _op('MILL', count=1, target='opponent', tri
 _ab(('迅速游標', 'Rapid Vernier'), _op('SWAP_SELF_ACTIVE', trigger='bench', optional=True))
 _ab(('威迫目光', 'Glare'), _op('ITEM_LOCK_PASSIVE', while_active=True))
 _ab(('爆大身軀', 'Big Body'), _op('STADIUM_LOCK_PASSIVE', while_active=True))
-_ab(('花之帷幕',), _op('PROTECT_BENCH', scope='no_rule'))
+
+# Flagship H/I/J Trainer's Pokémon, Mega ex & top-meta abilities.
+_ab(('龐克練肌', 'Punk Up', 'パンクアップ'),
+    _op('ATTACH_ENERGY_FROM_DECK', zone='deck', filter='basic_energy:Darkness', count=5,
+        target_filter='prefix:瑪俐', any_board=True, trigger='evolve', optional=True))
+_ab(('電氣流', 'Electric Streamer', 'エレキストリーマー'),
+    _op('ATTACH_ENERGY_FROM_DECK', zone='hand', filter='basic_energy:Lightning', count=1,
+        target_filter='prefix:奇樹', any_board=True, unlimited=True, required=True))
+_ab(('極寒冷', 'Super Cold', 'きょくていおん'),
+    _op('ATTACH_ENERGY_FROM_DECK', zone='hand', filter='basic_energy:Water', count=1,
+        any_board=True, unlimited=True, required=True))
+_ab(('閃光抽出', 'Flashing Draw', 'フラッシュドロー'),
+    _op('DISCARD_SELF_ENERGY', count=1, filter='basic_energy:Lightning',
+        then=_op('DRAW_UNTIL', count=6)))
+_ab(('妖精領域', 'Fairy Zone', 'フェアリーゾーン'),
+    _op('WEAKNESS_OVERRIDE', target_type='Dragon', new_weakness='Psychic',
+        multiplier=2, scope='opponent_board'))
+_ab(('邀請眨眼', 'Inviting Wink', 'おさそいウインク'),
+    _op('BENCH_FROM_OPP_HAND', filter='basic', trigger='evolve', optional=True))
+_ab(('力量抑制者', 'Power Saver', 'パワーセーバー'),
+    _op('ATTACK_GUARD', min_board_match=4, filter='prefix:火箭隊', scope='own_board'))
+_ab(('亂咬', 'Biting Spree', 'Kamikaze Bite', 'かみつきまわる'),
+    _op('PLACE_COUNTERS', count=2, targets=2, target='opponent_any', trigger='evolve', optional=True))
+_ab(('充電', '蓄能', 'Charge Up', 'チャージアップ'),
+    _op('ATTACH_ENERGY_FROM_DECK', zone='discard', filter='basic_energy:Grass', count=1,
+        self_only=True))
+_ab(('揚沙', 'Sand Stream', 'すなおこし'),
+    _op('CHECKUP_COUNTERS', count=2, scope='opponent_board', filter='basic', while_active=True))
+_ab(('抵抗之幕', 'Resilient Veil', 'レジストヴェール'),
+    _op('EFFECT_IMMUNITY_AURA', scope='own_board', filter='basic,prefix:火箭隊'))
+_ab(('交易', 'Trade', 'とりひき'),
+    _op('DISCARD_DRAW', filter='any', count=2))
+_ab(('大方', '大胃王', 'Extra Helping', 'ふとっぱら'),
+    _op('DAMAGE_BOOST', amount=30, scope='own_board', filter='prefix:赫普', stackable=False))
+_ab(('瞬擊', 'Defiant Horn', 'Instant Charge', 'しゅんげき'),
+    _op('SWITCH_OPPONENT_ACTIVE', trigger='evolve', optional=True))
+_ab(('輝煌聲援', '光榮聲援', 'Glory Cheer', 'グローリーエール'),
+    _op('DAMAGE_BOOST', amount=30, scope='own_board', filter='prefix:竹蘭'))
+_ab(('王者呼聲', "Champion's Call", 'おうじゃのよびごえ'),
+    _search('pokemon,prefix:竹蘭', count=1, destination='hand', reveal=True, shuffle=True))
+_ab(('金色火焰', 'Golden Flame', 'こんじきのほのお'),
+    _op('ATTACH_ENERGY_FROM_DECK', zone='hand', filter='basic_energy:Fire', count=2,
+        target_filter='prefix:阿響', bench=True, together=True, optional=True))
+_ab(('旅途牽絆', 'Bond of Adventure', 'たびのきずな'),
+    _search('name_contains:阿響的冒險', count=1, destination='hand', reveal=True, shuffle=True))
+_ab(('エクスブート', 'X-Boot', 'X啟動', '超極啟動'),
+    _seq(_op('ATTACH_ENERGY_FROM_DECK', zone='deck', filter='basic_energy:Psychic', count=1,
+             target_filter='type:Psychic|type:Metal', any_board=True, optional=True, shuffle=False),
+         _op('ATTACH_ENERGY_FROM_DECK', zone='deck', filter='basic_energy:Metal', count=1,
+             target_filter='type:Psychic|type:Metal', any_board=True, optional=True, shuffle=True)))
+_ab(('貪慾點餐', 'Greedy Order', 'よくばりオーダー'),
+    _op('RECOVER_DISCARD', filter='name_contains:派帕的三明治', count=2, destination='hand',
+        trigger='evolve', optional=True))
+_ab(('麗質清香', 'Lovely Fragrance', 'うるわしのかおり'),
+    _op('HEAL', amount=30, target='own_all'))
+_ab(('冰冷之帳', 'Freezing Shroud', 'いてつくとばり'),
+    _op('CHECKUP_COUNTERS', count=1, scope='both_board', requires_ability=True, exclude_name='雪妖女'))
+_ab(('深度下潛', 'Dive Down', 'ふかくもぐる'),
+    _op('SELF_BENCH_SAFE'))
+_ab(('重步跳躍', 'Patter-Step', 'バタあしジャンプ'),
+    _op('SELF_TO_TOP_DECK', mill_bottom=1, when={'bench_only': True}))
+_ab(('不眠', 'Insomnia', 'ふみん'),
+    _op('CONDITION_IMMUNITY', condition='Asleep'))
+_ab(('寂寞眼神', 'Lonely Eyes'),
+    _op('DAMAGE_REDUCTION', amount=20, scope='attached', while_active=True))
+_ab(('戰慄寒冷', 'Shivery Chill', 'わななくれいき'),
+    _search('basic_energy:Water', count=2, destination='hand', active_only=True,
+            optional=True, reveal=True, shuffle=True))
+_ab(('硬幣獎勵', 'Coin Bonus', 'ボーナスコイン'),
+    _op('DRAW', count=1, active_bonus=1))
+_ab(('腎上腺力量', 'Adrena-Power', 'アドレナパワー'),
+    _op('MAX_HP', delta=100, damage_boost=100, when={'attached_energy': 'Darkness'}))
+_ab(('熟成充能', 'Ripening Charge', 'じゅくせいチャージ'),
+    _op('ATTACH_ENERGY_FROM_DECK', zone='hand', filter='basic_energy:Grass', count=1,
+        any_board=True, heal_target=30))
+_ab(('振翅高飛', 'Buzz Boost', 'はばたく'),
+    _op('ATTACH_ENERGY_FROM_DECK', zone='deck', filter='basic_energy:Grass', count=3,
+        self_only=True, trigger='promote', optional=True))
+_ab(('鈷藍指令', 'Cobalt Command', 'コバルトコマンド'),
+    _op('DAMAGE_BOOST', amount=20, scope='own_board', filter='future'))
+_ab(('跑腿衝刺', 'Run Errand', 'おつかいダッシュ'),
+    _op('DRAW', count=2, active_only=True, once_family='run_errand'))
+_ab(('天空運送', 'Sky Carry', 'スカイキャリー'),
+    _op('SWITCH_OWN_ACTIVE'))
+_ab(('隱影', 'Shadow Hiding', 'かげかくし'),
+    _op('PRIZE_MOD', delta=-1, scope='own_board', filter='type:Darkness',
+        from_ex=True, stackable=False))
+_ab(('日光轉移', 'Solar Transfer', 'ソーラートランス'),
+    _op('MOVE_ENERGY', filter='basic_energy:Grass', count=0, any_amount=True,
+        from_zone='own_board', to_zone='own_board'))
+_ab(('鑽石塗層', 'Diamond Coat', 'ダイヤコート'),
+    _op('DAMAGE_REDUCTION', amount=30, scope='attached'))
+_ab(('咒縛之炎', 'Cursed Flame', 'じゅばくのほのお'),
+    _op('RETREAT_COST', delta=1, scope='opponent_active'))
+_ab(('霸者咆哮', 'Sovereign Roar', 'はしゃのほうこう'),
+    _op('LOOK_TOP', count=4, take=1, filter='basic_energy', rest='bottom',
+        destination='attach_self', trigger='bench', optional=True))
+_ab(('神秘石居', 'Mysterious Rock Inn'),
+    _op('PREVENT_EX_DAMAGE', stage='all'))
+_ab(('密林之軀', 'Thicket Body'),
+    _op('DAMAGE_REDUCTION', amount=30, scope='attached'))
 
 # Exact user-battle attacks.
 _atk(('夾尾巴逃跑', 'しっぽをまく', 'Tail Slap'),
@@ -1384,6 +1828,9 @@ def _walk_steps(node: Any) -> Any:
     elif isinstance(node, (list, tuple)):
         for value in node:
             yield from _walk_steps(value)
+    elif hasattr(node, 'modifiers') and hasattr(node, 'effects'):
+        yield from _walk_steps(node.modifiers)
+        yield from _walk_steps(node.effects)
 
 
 def _supported_in_tree(node: Any) -> bool:

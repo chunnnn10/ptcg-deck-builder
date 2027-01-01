@@ -192,11 +192,12 @@ class BattleEngine:
             elif data['supertype'] == 'trainer':
                 actions.extend(self._trainer_actions(state, card))
         for m in p.board:
-            if not m.ability_used_this_turn:
-                for index, ability in enumerate(self.catalog.rules(m.top.logical_card_key).abilities):
-                    if (not ability.get('trigger') and (not ability.get('active_only') or m is p.active)
-                            and ready(state, self.catalog, ability, mon=m)):
-                        actions.append({'type': 'USE_ABILITY', 'pokemon_id': m.instance_id, 'ability_index': index})
+            for index, ability in enumerate(self.catalog.rules(m.top.logical_card_key).abilities):
+                if m.ability_used_this_turn and not ability.get('unlimited'):
+                    continue
+                if (not ability.get('trigger') and (not ability.get('active_only') or m is p.active)
+                        and ready(state, self.catalog, ability, mon=m)):
+                    actions.append({'type': 'USE_ABILITY', 'pokemon_id': m.instance_id, 'ability_index': index})
         if state.stadium and not state.turn_flags.get('stadium_used'):
             if ready(state, self.catalog, self.catalog.rules(state.stadium.logical_card_key).trainer):
                 actions.append({'type': 'USE_STADIUM'})
@@ -281,7 +282,8 @@ class BattleEngine:
                         target_id=mon.instance_id,
                         ability_index=cmd['ability_index'])
             step = self.catalog.rules(mon.top.logical_card_key).abilities[cmd['ability_index']]
-            mon.ability_used_this_turn = True
+            if not step.get('unlimited'):
+                mon.ability_used_this_turn = True
             if step.get('once'):
                 state.turn_flags[step['once']] = True
             if step.get('once_family'):
