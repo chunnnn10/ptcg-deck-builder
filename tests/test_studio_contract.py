@@ -130,6 +130,20 @@ class EditorAPITests(unittest.TestCase):
         self.assertEqual(self.call('GET', path)['item']['revision'], 3)
         self.call('GET', path, status=404, client=self.bob)
 
+    def test_typed_aggregate_compatibility_is_limited_to_api_envelopes(self):
+        plain = dict(card_id='starter', count=2)
+        grouped = dict(logical_card_key='start', printing_id='tw:starter', count='2')
+        payload = [plain, grouped]
+        norm = docs.contract.normalize_deck_entries({'cards': payload})
+        self.assertFalse(norm['errors'] or norm['ambiguous'])
+        self.assertEqual(norm['total'], 4)
+        # A saved array has no API grouping guarantee. It still needs review.
+        self.assertTrue(docs.contract.normalize_deck_entries(payload)['ambiguous'])
+        self.assertIn('error', browser_codec(payload)[0])
+        for rows in ([plain, dict(printing_id='tw:starter', count=2)], [grouped, grouped],
+                     [plain, dict(grouped, uniqueId='original')]):
+            self.assertTrue(docs.contract.normalize_deck_entries({'cards': rows})['ambiguous'])
+
     def test_legacy_aliases_do_not_multiply_or_replace_unresolved_rows(self):
         aliases = [('starter', 'tw:starter'), ('jp87', 'jp:jp87'), ('prov_X', 'prov:prov_X')]
         unsafe = [[dict(card_id=short, count=4), dict(printing_id=full, count=4)] for short, full in aliases]

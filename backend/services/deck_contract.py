@@ -449,7 +449,14 @@ def normalize_deck_entries(raw_cards: Any, *, source_hint: str | None = None) ->
         explicit = hint == 'lines' or ('printingId' in row and 'qty' in row)
         # Alias detection applies to legacy rows only; joined imports can
         # coexist with explicit qty lines. Exact-ID checks still apply below.
-        if pid and not explicit:
+        # The original API's {cards: [...]} also accepts a typed aggregate
+        # (logical key + printing + count) alongside a legacy line. Unlike a
+        # saved array, its adapter checks the pair against the catalogue.
+        # Do not mistake those *different* row types for old counted copies.
+        # Literal duplicate IDs, instance IDs and raw saved arrays stay strict.
+        aggregate = (isinstance(raw_cards, Mapping) and 'cards' in raw_cards and not instance_id
+                     and row.get('logical_card_key') and row.get('printing_id') and 'count' in row)
+        if pid and not explicit and not aggregate:
             legacy_prints[_print_key(pid)] += 1
         parsed.append((index, card, pid, identity, values[0] if values else 1, instance_id, explicit))
 
