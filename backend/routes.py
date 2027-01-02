@@ -338,7 +338,10 @@ def send_verification_email(user_email, token):
     只回傳發送結果，驗證連結不寫入日誌或 API 回應。
     """
     try:
-        verify_url = url_for('main.verify_email', token=token, _external=True)
+        origin = config.external_base_url()
+        if not origin:
+            return False, None
+        verify_url = origin + url_for('main.verify_email', token=token, _external=False)
         html_content = f"""
         <p>歡迎加入 Chun Deck Builder！</p>
         <p>請點擊以下連結驗證您的帳號：</p>
@@ -1015,7 +1018,10 @@ def forgot_password():
 def send_password_reset_email(user_email, token):
     """發送密碼重設郵件 (與驗證信邏輯相同)"""
     try:
-        reset_url = url_for('main.reset_password_page', token=token, _external=True)
+        origin = config.external_base_url()
+        if not origin:
+            return False, None
+        reset_url = origin + url_for('main.reset_password_page', token=token, _external=False)
         html_content = f"""
         <p>我們收到了您的密碼重設請求。</p>
         <p>請點擊以下連結重設密碼（30 分鐘內有效）：</p>
@@ -1588,16 +1594,27 @@ def get_jp_cards_batch():
     return jsonify(results)
 
 
+def _variant_logical_key(hub, row, language):
+    # A numeric legacy ID is only unique *within* its catalogue. Looking up the
+    # bare value first lets a TW printing shadow an unrelated JP printing.
+    from services.card_identity.keys import make_printing_id
+    cid = row['card_id']
+    source = row.get('source') or 'official_' + language
+    region = 'prov' if language == 'tw' and (source == 'provisional' or cid.startswith('prov_')) else language
+    pid = make_printing_id(region, source, cid)
+    exact = _db.one(hub.conn, 'SELECT logical_card_key FROM card_printings WHERE printing_id=%s', pid)
+    return exact['logical_card_key'] if exact else None
+
+
 def _hub_variant_row(conn, source_row, target):
     code, number = source_row['set_code'], source_row['set_number']
     pivot = make_jp_pivot_key(code, number)
 
     def lookup(hub):
-        variants = hub.get_variants_for_card_id(source_row['card_id'])
-        if not variants:
+        key = _variant_logical_key(hub, source_row, 'jp' if target == 'tw' else 'tw')
+        if not key and pivot:
             key = hub.resolve_to_logical(set_code=code, set_number=number)
-            if key:
-                variants = hub.get_printings_for_logical(key, target)
+        variants = hub.get_printings_for_logical(key, target) if key else []
         # Keep the requested art where possible, then prefer official siblings.
         variants.sort(key=lambda p: p['jp_pivot_key'] != pivot)
         ids = []
@@ -1605,7 +1622,7 @@ def _hub_variant_row(conn, source_row, target):
             # A reviewed/merged-set binding may pin a different art to this JP slot.
             pinned = hub.resolve_to_tw_printing(jp_set_code=code, jp_set_number=number,
                                                  external_source='limitless_jp', external_key=pivot)
-            if pinned:
+            if pinned and (not key or pinned['logical_card_key'] == key):
                 ids.append(pinned['card_id'])
         for printing in variants:
             cid = printing['legacy_card_id']
@@ -1648,9 +1665,7 @@ def _hub_all_variants(conn, source_row, src_lang):
     pivot = make_jp_pivot_key(code, number)
 
     def lookup(hub):
-        key = hub.resolve_to_logical(card_id=source_row['card_id'])
-        if not key and code and number:
-            key = hub.resolve_to_logical(set_code=code, set_number=number)
+        key = _variant_logical_key(hub, source_row, src_lang)
         if not key:
             return None, []
         printings = hub.get_printings_for_logical(key)
@@ -1762,7 +1777,6 @@ def get_card_variants(card_id):
 
         result[src_lang] = _variant_face(source_row, src_lang, include_variants)
         other_row = None if rejected_cross else _hub_variant_row(conn, source_row, other_lang)
-        other_same_rules = bool(other_row and logical_key)
         if not rejected_cross and not other_row and sc and sn:
             other_table = 'cards' if other_lang == 'tw' else 'jp_cards'
             other_row = fetch_variant_by_set(cursor, other_table, sc, sn)
@@ -1797,8 +1811,7 @@ def get_card_variants(card_id):
                 hub_variants.append({
                     **result[other_lang],
                     'printingId': other_row['card_id'],
-                    'logical_card_key': logical_key if other_same_rules else None,
-                    'same_rules': other_same_rules,
+                    'logical_card_key': None, 'same_rules': False,
                 })
             if not any(v['card_id'] == source_row['card_id'] and v['language'] == src_lang for v in hub_variants):
                 hub_variants.insert(0, {
@@ -4167,12 +4180,13 @@ def _live_variant_id(conn, item):
     cid = item['card_id']
 
     def by_identity(hub):
-        key = hub.resolve_to_logical(card_id=cid, set_code=item.get('set_code'), set_number=item.get('set_number'))
+        key = hub.resolve_to_logical(card_id=hub.live_reference(cid), set_code=item.get('set_code'),
+                                     set_number=item.get('set_number'))
         if key:
             alias = _db.one(conn, """SELECT external_key FROM external_card_aliases
                 WHERE source='ptcgtw_variant' AND logical_card_key=%s
                 ORDER BY CASE WHEN printing_id=%s THEN 0 ELSE 1 END, confidence DESC, external_key LIMIT 1""",
-                            key, 'tw:' + cid)
+                            key, hub.live_reference(cid))
             return key, alias
 
     key, alias = try_hub(conn, by_identity) or (None, None)
@@ -4188,9 +4202,8 @@ def _live_variant_id(conn, item):
             row = _db.one(conn, """SELECT m.external_variant_id FROM id_mapping m JOIN card_printings p
                 ON p.legacy_card_id=m.local_card_id WHERE p.logical_card_key=%s AND p.source_system='official_tw'
                 ORDER BY p.printing_id LIMIT 1""", key)
-        elif not row and item['name']:
-            row = _db.one(conn, """SELECT m.external_variant_id FROM id_mapping m JOIN cards c
-                ON m.local_card_id=c.card_id WHERE c.name=%s ORDER BY c.card_id LIMIT 1""", item['name'])
+        # Name-only matches may be different cards. Preserve the unresolved
+        # line for review rather than exporting another printing without proof.
         return row['external_variant_id'] if row else None
 
 
@@ -4597,7 +4610,8 @@ def _document(fn, *path, write=False, saved_alias=False):
             workspace.require(owner is not None and unquote(expected) == str(owner), 'account_changed', 401)
         result = workspace.run(fn, owner, path, validate_deck_for_format, write=write, body=body)
         if fn is publications.publish:
-            result['share_url'] = f"{request.host_url}card/{result['share_id']}"
+            result['share_url'] = (config.external_base_url() or '') + url_for(
+                'main.view_deck', deck_id=result['share_id'], _external=False)
         return jsonify(result)
     except workspace.Problem as exc:
         return jsonify(exc.body), exc.status

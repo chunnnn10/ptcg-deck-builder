@@ -452,6 +452,14 @@ class CardIdentityHub:
                 return self._tw(key)
         return None
 
+    @staticmethod
+    def live_reference(raw: str | None) -> str:
+        """A bare legacy Live ID denotes TW, never an arbitrary matching locale."""
+        cid = text(raw)
+        if not cid or ':' in cid:
+            return cid
+        return ('jp:' if cid.startswith('jp') else 'prov:' if cid.startswith('prov_') else 'tw:') + cid
+
     def resolve_to_ptcgl(self, tw_card_id: str | None = None, logical_card_key: str | None = None,
                          jp_set_code: str | None = None, jp_set_number: str | None = None,
                          tw_name: str | None = None, card_type: str | None = None,
@@ -460,7 +468,8 @@ class CardIdentityHub:
         basic = classify_basic_energy(tw_name, card_type)
         if basic and basic.ptcgl_code:
             return basic_live_code('energy::basic::' + basic.element)
-        printing = self.get_printing_for_card_id(tw_card_id)
+        ref = tw_card_id if allow_name_fallback else self.live_reference(tw_card_id)
+        printing = self.get_printing_for_card_id(ref)
         if not printing and tw_card_id and not jp_set_code and _db.has_table(self.conn, 'cards'):
             legacy = self._one('SELECT * FROM cards WHERE card_id=%s', text(tw_card_id)) or {}
             jp_set_code, jp_set_number = legacy.get('set_code'), legacy.get('set_number')
@@ -471,7 +480,7 @@ class CardIdentityHub:
         origin = printing or self._pivot(pivot) or {}
         key = origin.get('logical_card_key') or logical_card_key
         if not key and tw_card_id:
-            key = self.resolve_to_logical(card_id=tw_card_id)
+            key = self.resolve_to_logical(card_id=ref)
         if allow_name_fallback and not key and tw_name and not pivot:
             key = self.resolve_to_logical(tw_name=tw_name)
         if key:

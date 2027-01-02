@@ -1,4 +1,5 @@
 import os
+from urllib.parse import urlsplit
 from dotenv import load_dotenv
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -85,6 +86,7 @@ DATABASE_URL = os.environ.get('DATABASE_URL')
 #   FLASK_DEBUG=true 或 PTCG_ALLOW_WEAK_SECRETS=1    → 放行短/低熵密鑰（僅本機測試）
 #   FLASK_DEBUG=true 或 PTCG_ALLOW_INSECURE_COOKIES=1 → 放行非 Secure 的 session cookie
 FLASK_DEBUG = _env_bool('FLASK_DEBUG', False)
+ALLOW_FIRST_ADMIN = _env_bool('PTCG_ALLOW_FIRST_ADMIN', False)
 ALLOW_WEAK_SECRETS = bool(FLASK_DEBUG) or _env_bool('PTCG_ALLOW_WEAK_SECRETS', False)
 ALLOW_INSECURE_COOKIES = bool(FLASK_DEBUG) or _env_bool('PTCG_ALLOW_INSECURE_COOKIES', False)
 
@@ -173,14 +175,25 @@ def external_base_url():
     用於產生驗證信 / 重設密碼等對外連結，避免採用 request.host 造成
     Host header injection（攻擊者可控制連結指向的網域）。
     """
-    for raw in (APP_BASE_URL, SERVER_NAME):
-        if not raw:
-            continue
-        candidate = raw.strip().rstrip('/')
-        if '://' in candidate:
-            return candidate
-        return f'{PREFERRED_URL_SCHEME or "https"}://{candidate}'
-    return None
+    raw = APP_BASE_URL or SERVER_NAME
+    if not raw:
+        return None
+    candidate = raw.strip().rstrip('/')
+    if '://' not in candidate:
+        candidate = f'{PREFERRED_URL_SCHEME or "https"}://{candidate}'
+    try:
+        origin = urlsplit(candidate)
+        if (not origin.hostname or origin.username is not None or origin.password is not None
+                or origin.path or origin.query or origin.fragment or origin.port == 0
+                or any(c.isspace() or c in "\\\"'<>?#" for c in candidate)):
+            return None
+        if origin.scheme != 'https' and not (FLASK_DEBUG and origin.scheme == 'http'):
+            return None
+    except ValueError:
+        return None
+    return candidate
+
+
 ENABLE_JP_DECK_AUTO_UPDATE = _env_bool('ENABLE_JP_DECK_AUTO_UPDATE', True)
 JP_DECK_AUTO_UPDATE_WORKERS = min(16, max(1, _env_int('JP_DECK_AUTO_UPDATE_WORKERS', 3)))
 ENABLE_LIMITLESS_AUTO_UPDATE = _env_bool('ENABLE_LIMITLESS_AUTO_UPDATE', True)

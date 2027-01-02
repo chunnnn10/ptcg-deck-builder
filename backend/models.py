@@ -79,15 +79,19 @@ class User(UserMixin):
         conn = User._get_db()
         cursor = User._get_cursor(conn)
 
-        if role is None:
-            cursor.execute("SELECT COUNT(*) FROM users")
-            count = cursor.fetchone()['count']
-            role = 'admin' if count == 0 else 'user'
-
-        new_id = str(uuid.uuid4())
-        hashed_password = generate_password_hash(password)
-
         try:
+            new_id = str(uuid.uuid4())
+            hashed_password = generate_password_hash(password)
+            if role is None:
+                role = 'user'
+                if config.ALLOW_FIRST_ADMIN:
+                    # Private bootstrap only. Serialize the empty-table check
+                    # with concurrent signups, not just with this Python worker.
+                    cursor.execute("LOCK TABLE users IN SHARE ROW EXCLUSIVE MODE")
+                    cursor.execute("SELECT 1 FROM users LIMIT 1")
+                    if cursor.fetchone() is None:
+                        role = 'admin'
+
             # ai_enabled 預設 1：所有新用戶預設可使用 AI（admin 可個別停用設 0）
             cursor.execute(
                 "INSERT INTO users (id, username, email, password_hash, role, is_verified, ai_enabled) VALUES (%s, %s, %s, %s, %s, 0, 1)",
@@ -97,7 +101,7 @@ class User(UserMixin):
             return User(new_id, username, hashed_password, role, email, 0, 1)
         except Exception as e:
             conn.rollback()
-            print(f"Create User Error: {e}")
+            print(f"Create User Error: {type(e).__name__}")
             return None
         finally:
             conn.close()
