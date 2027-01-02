@@ -85,12 +85,20 @@ def _coach_prefix() -> str:
     from flask import current_app, has_request_context, request, session
     if not has_request_context():
         return ''
-    nonce = session.get('_coach_login') or request.cookies.get(current_app.config['SESSION_COOKIE_NAME'])
-    if not nonce:
-        return ''
     import hmac
     key = current_app.secret_key
     key = key.encode() if isinstance(key, str) else key
+    nonce = session.get('_coach_login')
+    if not nonce:
+        old = request.cookies.get(current_app.config['SESSION_COOKIE_NAME'])
+        if not old:
+            return ''
+        nonce = hmac.digest(key, b'coach-legacy:' + old.encode(), 'sha256').hex()
+        # Flask-Login may already have invalidated _fresh (e.g. network change).
+        # Carry the same scope through that cookie rotation, but never trigger a
+        # Set-Cookie on an otherwise unmodified background request.
+        if session.modified and session.get('_user_id'):
+            session['_coach_login'] = nonce
     return hmac.digest(key, b'coach-login:' + nonce.encode(), 'sha256').hex()[:24] + '-'
 
 

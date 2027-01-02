@@ -169,6 +169,18 @@ class ReleaseCoach(unittest.TestCase):
                     self.assertEqual(self.post.call_count, 1)
                     self.assertEqual(self.post.call_args.kwargs['json']['max_tokens'], 1800)
 
+    def test_logout_during_tool_call_with_legacy_session_refresh(self):
+        # This pre-upgrade login lacks _id: Flask-Login re-signs the cookie on
+        # first use. A later logout must still find the running job.
+        job = self.launch(TOOL)
+        self.assertEqual(self.api.post('/api/auth/logout').status_code, 200)
+        self.finish()
+        record, = self.sql('SELECT status, result FROM ai_assistant_jobs WHERE id=%s', (job,))
+        self.assertEqual(record['status'], 'cancelled')
+        self.assertIsNone(record['result'])
+        self.assertEqual(self.post.call_count, 1)
+        self.assertEqual(self.client('other').get(JOBS + '/' + job).status_code, 404)
+
     def test_job_provider_validation_and_ownership(self):
         job = self.launch(TOOL)
         url = JOBS + '/' + job
