@@ -460,6 +460,13 @@ class CardIdentityHub:
             return cid
         return ('jp:' if cid.startswith('jp') else 'prov:' if cid.startswith('prov_') else 'tw:') + cid
 
+    def live_pivot_conflict(self, pivot: str) -> bool:
+        if not pivot:
+            return False
+        rows = _db.rows(self.conn, """SELECT DISTINCT logical_card_key FROM card_printings
+                             WHERE jp_pivot_key=%s AND region IN ('tw','jp') LIMIT 2""", pivot)
+        return len(list(rows)) > 1
+
     def resolve_to_ptcgl(self, tw_card_id: str | None = None, logical_card_key: str | None = None,
                          jp_set_code: str | None = None, jp_set_number: str | None = None,
                          tw_name: str | None = None, card_type: str | None = None,
@@ -477,8 +484,9 @@ class CardIdentityHub:
             if basic and basic.ptcgl_code:
                 return basic_live_code('energy::basic::' + basic.element)
         pivot = (printing or {}).get('jp_pivot_key') or make_jp_pivot_key(jp_set_code, jp_set_number)
-        origin = printing or self._pivot(pivot) or {}
-        key = origin.get('logical_card_key') or logical_card_key
+        if not printing and not logical_card_key and self.live_pivot_conflict(pivot):
+            return None
+        key = (printing or {}).get('logical_card_key') or logical_card_key or (self._pivot(pivot) or {}).get('logical_card_key')
         if not key and tw_card_id:
             key = self.resolve_to_logical(card_id=ref)
         if allow_name_fallback and not key and tw_name and not pivot:
@@ -487,15 +495,14 @@ class CardIdentityHub:
             builtin = basic_live_code(key)
             if builtin:
                 return builtin
-        if key or pivot:
+        if key:
             aliases = _db.rows(self.conn, '''SELECT a.*, p.jp_pivot_key, l.canonical_en_name FROM external_card_aliases a
                 JOIN logical_cards l ON l.logical_card_key=a.logical_card_key
                 LEFT JOIN card_printings p ON p.printing_id=a.printing_id
-                WHERE a.source IN ('ptcgl_code','limitless_en') AND (a.logical_card_key=%s OR
-                       (%s<>'' AND p.jp_pivot_key=%s))
+                WHERE a.source IN ('ptcgl_code','limitless_en') AND a.logical_card_key=%s
                 ORDER BY CASE WHEN a.printing_id=%s THEN 0 WHEN %s<>'' AND p.jp_pivot_key=%s THEN 1 ELSE 2 END,
                     CASE WHEN a.source='ptcgl_code' THEN 0 ELSE 1 END, a.confidence DESC, a.external_key''',
-                               key, pivot, pivot, (printing or {}).get('printing_id'), pivot, pivot)
+                               key, (printing or {}).get('printing_id'), pivot, pivot)
             for alias in aliases:
                 method = 'sibling'
                 if printing and alias['printing_id'] == printing['printing_id']:
@@ -514,6 +521,13 @@ class CardIdentityHub:
         pivots = {pivot} if pivot else set()
         if key:
             pivots.update(p['jp_pivot_key'] for p in self.get_printings_for_logical(key) if p['jp_pivot_key'])
+        if pivots and key:
+            # A slot shared by different rules cannot prove a legacy match.
+            ph = ','.join(['%s'] * len(pivots))
+            conflicts = {row['jp_pivot_key'] for row in _db.rows(self.conn, f"""
+                SELECT DISTINCT jp_pivot_key FROM card_printings WHERE jp_pivot_key IN ({ph})
+                    AND logical_card_key<>%s AND region IN ('tw','jp')""", *sorted(pivots), key)}
+            pivots.difference_update(conflicts)
         if not pivots:
             return None
         sets = sorted({p.split(':', 1)[0] for p in pivots})

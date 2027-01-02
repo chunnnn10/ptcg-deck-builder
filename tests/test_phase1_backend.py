@@ -264,11 +264,13 @@ class BackendTest(unittest.TestCase):
         link = dict(id='ABC123', share_revision=1)
         self.cur.fetchone.side_effect = [dict(id='tester'), None, row, None,
                                          dict(row, content_json=row['content']), link] * 2
-        with patch.object(routes._db, 'rows', side_effect=catalog):
+        with patch.object(routes._db, 'rows', side_effect=catalog), \
+                patch.object(routes, 'url_for', return_value='/card/ABC123') as link_path:
             routes.request.get_data.return_value = json.dumps(dict(body, item_id='abc'))
             self.assertTrue(routes.save_deck()['success'])
             routes.request.get_data.return_value = json.dumps(dict(body, request_id='publish'))
             self.assertTrue(routes.publish_workspace_deck('abc')['success'])
+            link_path.assert_called_with('main.view_deck', deck_id='ABC123', _external=False)
         self.assertEqual(len(self.statements('INSERT INTO deck_releases')), 2)
         writes = self.statements('INSERT INTO decks')
         self.assertEqual(len(writes), 2)

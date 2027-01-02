@@ -4198,8 +4198,9 @@ def _live_variant_id(conn, item):
     cid = item['card_id']
 
     def by_identity(hub):
-        key = hub.resolve_to_logical(card_id=hub.live_reference(cid), set_code=item.get('set_code'),
-                                     set_number=item.get('set_number'))
+        key = hub.resolve_to_logical(card_id=hub.live_reference(cid))
+        if not key and not hub.live_pivot_conflict(make_jp_pivot_key(item.get('set_code'), item.get('set_number'))):
+            key = hub.resolve_to_logical(set_code=item.get('set_code'), set_number=item.get('set_number'))
         if key:
             alias = _db.one(conn, """SELECT external_key FROM external_card_aliases
                 WHERE source='ptcgtw_variant' AND logical_card_key=%s

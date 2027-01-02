@@ -137,3 +137,26 @@ class Wiring(unittest.TestCase):
         self.assertIsNone(job_store.get_job(active)['result'])
         self.assertEqual(job_store.get_job(saved)['result']['answer'], 'existing')
         self.assertEqual(job_store.get_job(plain)['status'], 'pending')
+
+    def test_live_pivot_collision_does_not_change_known_rules_or_borrow_legacy_mapping(self):
+        self.sql("""UPDATE card_printings SET jp_pivot_key='T1:1' WHERE printing_id IN ('tw:rotated','tw:starter');
+                 INSERT INTO external_card_aliases(source,external_key,logical_card_key,printing_id,confidence)
+                    VALUES ('ptcgl_code','Starter TST 1','renewed','tw:starter',1.0);
+                 INSERT INTO limitless_card_mapping(jp_set_code,jp_set_number,en_set_code,en_set_number,en_name,mode)
+                    VALUES ('T1','01','TST','1','Starter','normal')""")
+        with patch.object(base.routes.update_http, 'request', side_effect=AssertionError('HTTP')) as http:
+            for pid,method in [('rotated',None),('starter','printing'),('early','sibling')]:
+                data = self.alice.post('/api/tools/convert-live',json={'deck':{'schemaVersion':2,
+                    'lines':[{'printingId':pid,'qty':2}]}}).get_json()
+                self.assertEqual([r['method'] for r in data['resolved_local']], [method] if method else [])
+                self.assertEqual(data['unresolved_cards'], 0 if method else 2)
+            http.assert_not_called()
+
+    def test_set_only_suggestion_is_not_same_rules_evidence(self):
+        self.sql("""INSERT INTO cards(card_id,name,card_type,source,regulation_mark,set_code,set_number)
+                      VALUES ('lonely','另一張','Pokémon','official','A','T1','01');
+                    UPDATE card_printings SET jp_pivot_key='T1:1' WHERE printing_id='jp:jp01'""")
+        data = self.alice.get('/api/card/variants/lonely?language=tw').get_json()
+        self.assertIsNone(data['logical_card_key'])
+        self.assertEqual(data['jp']['card_id'],'jp01')
+        self.assertFalse(any(v.get('same_rules') for v in data.get('variants', [])))

@@ -171,6 +171,7 @@ createApp({
             {
                 deckSession: deckManager,
                 getSessionId: workspace.getSessionId,
+                getAccountId: () => auth.user.value?.id,
                 hasItem: () => !!workspace.currentItem.value,
                 save: workspace.saveCurrentDeck,
                 close: workspace.closeCurrent,
