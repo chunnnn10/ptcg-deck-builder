@@ -306,7 +306,8 @@ function useAIAssistant(openCardModal, options = {}) {
     const sameSource = source => !!source && source.sessionId === identity() && source.chatGeneration === chatGeneration &&
         (source.visit === visit || (!studio && source.visit == null)) && (!dm || dm.matchesTarget(source.target)) &&
         (source.version === tabVersion(active()) || (!studio && !source.version));
-    const canApplyAI = message => !!active() && !active().locked && !active().readOnly && !message?.error &&
+    // A whole recommendation creates a new local deck without reading the source document.
+    const canApplyAI = (message, listOnly = false) => !!active() && !active().locked && (!active().readOnly || (studio && listOnly)) && !message?.error &&
         sameSource(message) && (!message.references || referencesCurrent(message.references));
     const byId = id => document.getElementById(id);
     const focus = id => nextTick(() => byId(id)?.focus());
@@ -347,11 +348,11 @@ function useAIAssistant(openCardModal, options = {}) {
     };
     // DeckCodec requests cannot be aborted. The ticket is checked after EVERY wait,
     // also when a user returns to the same tab or tries an identical action again.
-    async function runCheck(label, fn, message = null) {
+    async function runCheck(label, fn, message = null, listOnly = false) {
         if (work) return false;
         const token = work = { ...stamp(), message, controller: aborter() };
         const guard = () => {
-            if (token !== work || !sameSource(token) || (message && !canApplyAI(message))) throw Error(staleSuggestion);
+            if (token !== work || !sameSource(token) || (message && !canApplyAI(message, listOnly))) throw Error(staleSuggestion);
         };
         coachError.value = coachNotice.value = '';
         if (showCoachDialog.value) showCoachDialog.value.error = '';
@@ -497,7 +498,7 @@ function useAIAssistant(openCardModal, options = {}) {
     };
     async function buildPreview(spec, guard) {
         const tab = active(), before = counts(tab);
-        let meta = clone(tab.meta), remaining, removals = [], additions;
+        let meta, remaining, removals = [], additions;
         if (spec.list) {
             const list = parseList(spec.list);
             if (list.total !== 60 || !list.additions.length) throw Error('推薦牌表必須有 60 張及已配對印刷。');
@@ -505,6 +506,7 @@ function useAIAssistant(openCardModal, options = {}) {
             remaining = [];
             additions = list.additions;
         } else {
+            meta = clone(tab.meta);
             if (before.pending) throw Error('待核行已計入總數。請先在牌組配對印刷，再重新引用本頁。');
             ({ remaining, removals, additions } = planAIChanges(spec, tab.deck));
             if (studio && [additions, removals].some(items => items.reduce((n, r) => n + r.count, 0) > 2)) {
@@ -552,7 +554,7 @@ function useAIAssistant(openCardModal, options = {}) {
             report, passed, copyOnly, copyAllowed, proof, kind: 'preview', heading: spec.list ? '核對推薦牌表' : '比較改動' };
     }
     const previewCoach = (spec, message) => {
-        if (!canApplyAI(message)) {
+        if (!canApplyAI(message, !!spec.list)) {
             setError(message, staleSuggestion);
             return false;
         }
@@ -570,7 +572,7 @@ function useAIAssistant(openCardModal, options = {}) {
                 showCoachDialog.value = { ...preview, message };
             }
             return true;
-        }, message);
+        }, message, !!spec.list);
     };
     const applyAIMessageActions = message => {
         if (!message || message.applied || message.applying || !Array.isArray(message.deck_actions) || !message.deck_actions.length) return false;
@@ -602,8 +604,9 @@ function useAIAssistant(openCardModal, options = {}) {
         const original = mode === 'original';
         if ((!original && mode !== 'copy') || dialog?.kind !== 'preview' || !sameSource(dialog) || !dialog.copyAllowed ||
             (original && (dialog.copyOnly || !dialog.confirmOriginal || coachWriteIssue.value))) return false;
+        const listOnly = !original && !!dialog.spec.list;
         return runCheck('正在按最新規則複驗', async guard => {
-            if (!sameSource(dialog) || active().locked || active().readOnly) throw Error(staleSuggestion);
+            if (!sameSource(dialog)) throw Error(staleSuggestion);
             const ready = await buildPreview(dialog.spec, guard);
             guard();
             if (ready.proof !== dialog.proof || ready.copyAllowed !== dialog.copyAllowed) {
@@ -611,7 +614,7 @@ function useAIAssistant(openCardModal, options = {}) {
                 focus('coach-dialog-title');
                 return false;
             }
-            if (active().locked || active().readOnly || !sameSource(dialog) || showCoachDialog.value !== dialog) throw Error(staleSuggestion);
+            if (!sameSource(dialog) || showCoachDialog.value !== dialog) throw Error(staleSuggestion);
             if (!original) {
                 const open = options.openImportedDeckTab || dm.openImportedDeckTab;
                 // Always new editor instances; never copy file, sharing or sync identity.
@@ -633,7 +636,7 @@ function useAIAssistant(openCardModal, options = {}) {
             }
             focus('coach-notice');
             return true;
-        }, dialog.message);
+        }, dialog.message, listOnly);
     };
     const canUndoCoach = computed(() => {
         const s = coachUndo.value, t = active();
@@ -689,7 +692,8 @@ function useAIAssistant(openCardModal, options = {}) {
     // The shared search route may forward cross-language queries to TCGDex.
     const crossLanguage = computed(() => {
         const d = showCoachDialog.value;
-        return d?.kind === 'pick' && (d.lang === 'jp' ? /[\u3400-\u4dbf\u4e00-\u9fff]/ : /[\u3040-\u30ff]/).test(d.query);
+        // Mirror studio_search.search_local, including half-width kana and compatibility characters.
+        return d?.kind === 'pick' && (d.lang === 'jp' ? /[\u3400-\u9fff]/ : /[\u3040-\u30ff]/).test(d.query.normalize('NFKC'));
     });
     const searchCoach = (approved = false) => {
         const d = showCoachDialog.value, query = d?.query?.trim();
@@ -936,7 +940,10 @@ function useAIAssistant(openCardModal, options = {}) {
         window.clearTimeout(token.delay);
         window.clearTimeout(token.slow);
         token.resume?.();
-        token.controller?.abort();
+        // An accepted job can be running before its ID reaches us. Keep just the
+        // acknowledgement alive briefly so a stop can still cancel it server-side.
+        if (token.awaitingId && token.cancelled) token.abortTimer = window.setTimeout(() => token.controller?.abort(), 10000);
+        else token.controller?.abort();
         token.reader?.cancel()?.catch(() => {});
         aiLoading.value = false;
         aiPartial.value = aiLoadingMessage.value = '';
@@ -1063,17 +1070,22 @@ function useAIAssistant(openCardModal, options = {}) {
                 if (marks.length) draft.context.standard_marks = marks;
                 if (studio) draft.context.coach = consent;
             } else messages[0].coach = consent;
+            token.awaitingId = studio && draft.agent;
             const res = await fetch(`/api/ai/chat/${draft.agent ? 'jobs' : 'stream'}`, {
                 method: 'POST', signal: token.controller?.signal, cache: 'no-store', redirect: 'error',
                 headers: { 'Content-Type': 'application/json', ...(account == null ? {} : { 'X-Workspace-Account': encodeURIComponent(account) }) },
                 body: JSON.stringify(draft.agent ? { messages, context: draft.context } : { messages })
             });
-            assertRequest(token);
+            if (!token.awaitingId || !res.ok) assertRequest(token);
             checkResponse(res);
             let data;
             if (draft.agent) {
                 const job = await res.json();
-                assertRequest(token);
+                token.awaitingId = false;
+                if (!currentRequest(token)) {
+                    if (job?.success) cancelJob(job.job_id);
+                    return false;
+                }
                 if (job.error === 'invalid_question_or_consent') throw Error(httpMessage(409));
                 if (!job.success || !job.job_id) throw Error(job.error === 'not_configured' ? modelMissing : serviceFailure);
                 token.jobId = job.job_id;
@@ -1096,6 +1108,7 @@ function useAIAssistant(openCardModal, options = {}) {
             if ([httpMessage(409), modelMissing].includes(aiError.value)) aiHealth.value = { error: aiError.value };
             return false;
         } finally {
+            window.clearTimeout(token.abortTimer);
             if (request === token) {
                 stopRequest(token);
                 if (draft.agent || aiError.value) scrollAIMessages();

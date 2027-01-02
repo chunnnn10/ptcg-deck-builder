@@ -61,7 +61,7 @@
                     </details>
                     <details v-for="(list,li) in message.decklists" :key="li"><summary>[[ decklistTitle(list) ]] · [[ decklistTotal(list) ]] 張</summary>
                         <p class="coach-muted">[[ decklistSubtitle(list) ]]</p>
-                        <button class="btn outline" @click="importAIDecklist(list,message)" :disabled="decklistTotal(list)!==60 || !canApplyAI(message) || !!coachBusy">核對並開新分頁</button>
+                        <button class="btn outline" @click="importAIDecklist(list,message)" :disabled="decklistTotal(list)!==60 || !canApplyAI(message,true) || !!coachBusy">核對並開新分頁</button>
                         <section v-for="part in decklistSections(list)" :key="part.key"><b>[[ part.label ]] · [[ part.total ]]</b>
                             <div class="coach-row" v-for="(card,i) in part.cards" :key="decklistCardKey(list,card,i)">
                                 <button class="coach-item" :disabled="card.missing || !coachPid(card)" @click="openAICard(card,message)">[[ cardDisplayName(card) ]] × [[ card.count || card.qty || card.quantity ]]<small>[[ card.missing ? '未配對' : coachPid(card) ]]</small></button>

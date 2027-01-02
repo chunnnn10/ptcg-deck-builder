@@ -333,3 +333,84 @@ class CoachTest(unittest.TestCase):
         self.assertEqual((diff['current_total'], diff['projected_total']), (5, 4))
         self.assertEqual(diff['removals'][0]['available'], 3)
         self.assertIsNone(assistant._normalize_final(raw, {'coach': CONSENT}, [])['deck_diff'])
+
+    def test_provider_error_or_malformed_completion_never_becomes_an_answer(self):
+        self.fetch.return_value.status_code = 200
+        reply = {'content': '{"answer":"半截回覆", "deck_actions":[{}]}'}
+        for body in ({'error': 'excluded', 'choices': [{'message': reply}]},
+                     {'choices': [{'message': {'content': {'answer': 'excluded'}}}]},
+                     {'choices': [{'message': {'content': '{"answer":"excluded"'}}]}):
+            with self.subTest(body=body):
+                self.fetch.return_value.json.return_value = body
+                result = assistant.run_assistant(QUESTION, {'coach': CONSENT})
+                self.assertFalse(result['success'])
+                self.assertNotIn('answer', result)
+                self.assertNotIn('deck_actions', result)
+                self.assertNotIn('excluded', str(result))
+
+    def test_stream_rejects_empty_or_nontext_deltas_even_with_done(self):
+        msg = [{**QUESTION[0], 'coach': CONSENT}]
+        self.post.return_value.status_code = 200
+        for value in ('', '   ', {'answer': 'excluded'}):
+            delta = {'choices': [{'delta': {'content': value}}]}
+            self.post.return_value.iter_lines.return_value = ['data: ' + json.dumps(delta), 'data: [DONE]']
+            with self.subTest(delta=value), self.assertRaises(client.AIClientError):
+                list(client.stream_chat_message(msg))
+
+    def test_studio_limits_billable_steps_even_with_client_overrides(self):
+        call = {'id': 'local', 'type': 'function', 'function': {'name': 'list_skills', 'arguments': '{}'}}
+        self.fetch.return_value.status_code = 200
+        self.fetch.return_value.json.return_value = {'choices': [{'message': {'tool_calls': [call]}}]}
+        ctx = {'coach': CONSENT, 'deep_think': True, 'force_prefetch': True, 'max_agent_steps': 999}
+        with patch.object(assistant, '_prefetch_context') as prefetch, patch.object(assistant, '_run_tool', return_value=[]):
+            result = assistant.run_assistant(QUESTION, ctx)
+        self.assertEqual(result, {'success': False, 'error': 'step_limit'})
+        prefetch.assert_not_called()
+        self.assertEqual(self.fetch.call_count, 6)
+        for request in self.fetch.call_args_list:
+            opts = request.kwargs
+            self.assertEqual((opts['attempts'], opts['timeout'], opts['json']['max_tokens']), (1, 30, 1800))
+
+    def test_studio_preserves_text_and_complete_fences_but_rejects_broken_json(self):
+        self.fetch.return_value.status_code = 200
+        text = '[建議] 可先核對卡文。'
+        body = json.dumps({'answer': text})
+        for content, valid in ((text, True), ('```json\n' + body + '\n```', True),
+                               ('```JSON\n' + body, False), ('```json\n' + body, False),
+                               ([{'type': 'text', 'text': 123}], False)):
+            with self.subTest(content=content):
+                self.fetch.return_value.json.return_value = {'choices': [{'message': {'content': content}}]}
+                result = assistant.run_assistant(QUESTION, {'coach': CONSENT})
+                self.assertEqual(result['success'], valid)
+                self.assertEqual(result.get('answer'), text if valid else None)
+
+    def test_studio_rejects_corrupt_utf8_in_a_completed_stream(self):
+        self.post.return_value.status_code = 200
+        self.post.return_value.iter_lines.return_value = [b'data: {"choices":[{"delta":{"content":"\xff"}}]}', b'data: [DONE]']
+        with self.assertRaises(client.AIClientError):
+            list(client.stream_chat_message([{**QUESTION[0], 'coach': CONSENT}]))
+        self.post.return_value.close.assert_called_once()
+
+    def test_bad_quantity_cannot_disappear_to_make_a_recommendation_look_complete(self):
+        rows = [dict(printingId=f'p{i}', qty=1) for i in range(9)] + [dict(printingId='water', qty=51)]
+        for cards, valid in ((rows, True), (rows + [dict(printingId='bad', qty=-1)], False)):
+            raw = {'answer': '請核對牌表。', 'decklists': [{'name': '整副推薦', 'cards': cards}]}
+            with self.subTest(valid=valid):
+                with patch.object(assistant, 'chat_message', return_value={'content': json.dumps(raw)}):
+                    result = assistant.run_assistant(QUESTION, {'coach': CONSENT})
+                self.assertEqual(bool(result['decklists']), valid)
+                self.assertTrue(result['success'])
+
+    def test_anthropic_studio_text_required_and_provider_error_wins(self):
+        cfg = {**CONFIG, 'provider': 'anthropic'}
+        part = dict(type='text', text='{"answer":"合成回覆。"}')
+        self.fetch.return_value.status_code = 200
+        with patch.object(client, 'get_ai_config', return_value=cfg):
+            for extra, valid in (({'content': [part]}, True), ({'content': [dict(part, text=123)]}, False),
+                                 ({'content': [part], 'error': 'excluded'}, False)):
+                with self.subTest(valid=valid):
+                    self.fetch.return_value.json.return_value = {'stop_reason': 'end_turn', **extra}
+                    result = assistant.run_assistant(QUESTION, {'coach': {**CONSENT, 'provider': 'anthropic'}})
+                    self.assertEqual(result['success'], valid)
+                    self.assertEqual(result.get('answer'), '合成回覆。' if valid else None)
+                    self.assertNotIn('excluded', str(result))

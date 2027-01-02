@@ -1,4 +1,5 @@
 """Per-question boundaries for the Studio assistant. No editor or settings writes."""
+from contextlib import closing
 from contextvars import ContextVar
 import time
 from urllib.parse import unquote, urlsplit
@@ -104,6 +105,26 @@ def check(config=None):
         job = job_store.get_job(job_id, owner)
         if not job or job['status'] != 'running':
             raise RuntimeError('cancelled')
+
+
+def check_access():
+    """Recheck the job and the live access flag, not the login snapshot at enqueue time."""
+    check()
+    state = turn.get()
+    if not state:
+        return
+    owner = state[2]
+    if not owner and http_request():  # synchronous /api/ai/chat
+        from flask_login import current_user
+        owner = current_user.id
+    if owner:
+        conn = job_store._connect()
+        if not conn:
+            raise RuntimeError('access_unavailable')
+        with closing(conn), conn.cursor() as cur:
+            cur.execute("SELECT 1 FROM users WHERE id=%s AND (role='admin' OR ai_enabled=1)", (str(owner),))
+            if not cur.fetchone():
+                raise RuntimeError('access_revoked')
 
 
 def tool_schemas(schemas, deck):

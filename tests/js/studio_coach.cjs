@@ -232,3 +232,89 @@ test('拖放引用不接受自行夾帶的卡片或已切換分頁的畫布代�
     ai.handleAIDrop(event);assert.equal(ai.aiReferencedCards.value.length,0);
     assert.equal(chatPosts(calls).length,0);
 });
+
+test('卡庫會先做 NFKC：半形日文及相容漢字仍須先同意跨語搜尋',async()=>{
+    const {ai,calls}=await setup();
+    for(const [lang,query] of [['tw','ﾃｽﾄ'],['jp','㊤']]){
+        ai.pickCoach();Object.assign(ai.showCoachDialog.value,{lang,query});
+        await ai.searchCoach();
+        assert.equal(calls.some(c=>c.path.includes('/search?')),false);
+        assert.equal(ai.crossLanguage.value,true);ai.closeCoachDialog();
+    }
+    ai.pickCoach();ai.showCoachDialog.value.query='ﾃｽﾄ';
+    assert.equal(await ai.searchCoach(true),true);
+    assert.equal(calls.filter(c=>c.path.includes('/search?')).length,1);
+});
+
+test('深入分析已送出但編號遲到：停止、換頁或換帳均只取消原工作，不取回或落盤',async()=>{
+    for(const stop of ['cancel','tab','account']){
+        const {ai,ctx,tab,dm,calls,swapUser}=await setup();
+        const before=JSON.stringify(tab), base=ctx.fetch;
+        let release,started;const accepted=new Promise(resolve=>{started=resolve;});
+        ctx.fetch=async (url,options)=>{
+            const res=await base(url,options);
+            if(url==='/api/ai/chat/jobs' && !JSON.parse(options.body).context.coach_cancel){
+                await new Promise(resolve=>{release=resolve;started();});
+                options.signal?.throwIfAborted();
+            }
+            return res;
+        };
+        ai.aiInput.value='只送一次';ai.aiDeepThink.value=true;ai.addAITabReference(tab);
+        await ai.sendAIMessage();const task=ai.consentCoach('account-test');await accepted;
+        if(stop==='cancel')ai.cancelAIRequest();
+        if(stop==='tab')dm.openImportedDeckTab({title:'另一頁'});
+        if(stop==='account')swapUser();
+        assert.equal(ai.aiLoading.value,false);release();assert.equal(await task,false);
+        const posts=chatPosts(calls);
+        assert.equal(posts.length,2,stop);
+        assert.deepEqual(posts[1].body,{messages:[{role:'control',content:'cancel'}],context:{coach_cancel:'fixture'}});
+        assert.equal(calls.some(c=>c.path.includes('/jobs/')),false);
+        assert.equal(ai.aiMessages.value.filter(m=>m.role==='assistant'&&!m.isWelcome).length,0);
+        assert.equal(JSON.stringify(tab),before);
+    }
+});
+
+test('唯讀原文不可引用或修改；獨立的完整推薦經驗證後只可開本機副本',async()=>{
+    const {ai,tab,ask,dm,calls}=await setup();
+    tab.readOnly=true;tab.rawContent='不可傳送的原文';const before=JSON.stringify(tab);
+    ai.addAITabReference(tab);assert.equal(ai.aiReferencedTabs.value.length,0);
+    const list={name:'獨立建議',cards:[{printingId:'p',qty:1},{printingId:'a',qty:59}]};
+    const message=await ask({decklists:[list]},false);
+    assert.equal(await ai.applyAIMessageActions(message),false);
+    assert.equal(await ai.addAIDecklistCard(list.cards[0],1,message),false);
+    assert.equal(await ai.importAIDecklist(message.decklists[0],message),true);
+    assert.equal(ai.showCoachDialog.value.copyOnly,true);
+    ai.confirmOriginalCoach();assert.equal(await ai.commitCoach('original'),false);
+    assert.equal(await ai.commitCoach('copy'),true);
+    const copy=dm.activeDeckTab.value;
+    assert.deepEqual([copy.deck.length,copy.workspaceItemId,copy.readOnly],[60,null,false]);
+    assert.equal(JSON.stringify(tab),before);
+    assert.doesNotMatch(JSON.stringify(calls),/不可傳送的原文|秘密目標/);
+});
+
+test('進度 GET 已回傳但答案解碼遲到：換帳、跳頁再返回、原副改版均不能採用',async()=>{
+    for(const change of ['account','return','revision']){
+        const {ai,ctx,tab,dm,calls,swapUser}=await setup();
+        const before=JSON.stringify(tab.deck),base=ctx.fetch;
+        let ready,release;const waiting=new Promise(resolve=>{ready=resolve;});
+        ctx.fetch=async(url,opts)=>{
+            const res=await base(url,opts);
+            if(url!=='/api/ai/chat/jobs/fixture')return res;
+            res.json=async()=>{
+                await new Promise(resolve=>{release=resolve;ready();});
+                return {success:true,status:'finished',job_id:'fixture',result:{success:true,answer:'不應落盤',deck_actions:actions}};
+            };
+            return res;
+        };
+        ai.aiInput.value='測試延遲';ai.aiDeepThink.value=true;ai.addAITabReference(tab);
+        await ai.sendAIMessage();const pending=ai.consentCoach('account-test');await waiting;
+        if(change==='account')swapUser();
+        if(change==='return'){dm.openImportedDeckTab({title:'另一頁'});dm.activateDeckTab(tab.id);}
+        if(change==='revision')tab.baseRevision++;
+        release();assert.equal(await pending,false);
+        assert.equal(ai.aiLoading.value,false);assert.equal(ai.showCoachDialog.value,null);
+        assert.doesNotMatch(JSON.stringify(ai.aiMessages.value),/不應落盤|deck_actions/);
+        assert.deepEqual([JSON.stringify(tab.deck),tab.historyIndex],[before,0]);
+        assert.equal(chatPosts(calls).filter(c=>c.body.context.coach_cancel==='fixture').length,1);
+    }
+});

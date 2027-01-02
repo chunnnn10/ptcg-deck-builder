@@ -146,6 +146,14 @@ def _invalid_response_message(cfg: dict[str, Any]) -> str:
     return f"AI provider '{provider}' (model={model}) response format is invalid"
 
 
+class _CoachTransport:
+    @staticmethod
+    def post(url, **kwargs):
+        # update_http can wait for a shared host permit after chat_message's check.
+        coach.check_access()
+        return requests.post(url, **kwargs)
+
+
 def _post(url: str, headers: dict[str, Any], payload: dict[str, Any], timeout: Any, stream: bool = False):
     try:
         seconds = float(timeout or 45)
@@ -153,7 +161,7 @@ def _post(url: str, headers: dict[str, Any], payload: dict[str, Any], timeout: A
             return requests.post(url, headers=headers, json=payload, timeout=seconds, stream=True, allow_redirects=False)
         return update_http.request(url, method='post', headers=headers, json=payload,
                                    timeout=seconds, budget=seconds, attempts=1,
-                                   **({'allow_redirects': False} if coach.turn.get() else {}))
+                                   **({'allow_redirects': False, 'session': _CoachTransport} if coach.turn.get() else {}))
     except requests.RequestException as exc:
         raise AIClientError(f"AI request failed: {exc}") from exc
 
@@ -250,10 +258,14 @@ def _openai_assistant_message(data: Any, cfg: dict[str, Any]) -> dict[str, Any]:
         message = (choices[0].get("message") or {}) if choices else {}
     except Exception as exc:
         raise AIClientError(_invalid_response_message(cfg)) from exc
-    if coach.turn.get() and choices and choices[0].get('finish_reason') not in (None, 'stop', 'tool_calls'):
-        raise AIClientError('AI 回覆不完整。')
     content = message.get("content")
+    if coach.turn.get() and (data.get('error') or not choices or
+                             choices[0].get('finish_reason') not in (None, 'stop', 'tool_calls') or
+                             (content is not None and not isinstance(content, (str, list)))):
+        raise AIClientError('AI 回覆不完整。')
     if isinstance(content, list):
+        if coach.turn.get() and any(isinstance(p, dict) and 'text' in p and not isinstance(p['text'], str) for p in content):
+            raise AIClientError('AI 回覆不完整。')
         content = "".join(
             str(part.get("text") or "") for part in content if isinstance(part, dict)
         )
@@ -481,6 +493,8 @@ def _anthropic_assistant_message(data: Any, cfg: dict[str, Any]) -> dict[str, An
             continue
         ptype = part.get("type")
         if ptype == "text":
+            if coach.turn.get() and not isinstance(part.get('text'), str):
+                raise AIClientError('AI 回覆不完整。')
             text_parts.append(str(part.get("text") or ""))
         elif ptype == "tool_use":
             tool_calls.append({
@@ -547,7 +561,7 @@ def _chat_anthropic(
         data = resp.json()
     except Exception as exc:
         raise AIClientError(_invalid_response_message(cfg)) from exc
-    if coach.turn.get() and data.get('stop_reason') not in (None, 'end_turn', 'tool_use'):
+    if coach.turn.get() and (data.get('error') or data.get('stop_reason') not in (None, 'end_turn', 'tool_use')):
         raise AIClientError('AI 回覆不完整。')
     return _anthropic_assistant_message(data, cfg)
 
@@ -572,7 +586,8 @@ def stream_chat_message(
     """
     cfg = ensure_chat_configured(role)
     envelope = messages[0].get('coach') if messages and isinstance(messages[0], dict) else None
-    if coach.http_request() or envelope is not None:
+    studio = coach.http_request() or envelope is not None
+    if studio:
         try:
             clean, _ = coach.question(messages, {'coach': envelope}, cfg)
         except (ValueError, KeyError, TypeError, AttributeError):
@@ -603,10 +618,12 @@ def stream_chat_message(
             raise AIClientError('AI 未能完成回覆。')
         # requests may default text/event-stream to Latin-1. SSE is always UTF-8.
         resp.encoding = 'utf-8'
-        finished = False
-        for line in resp.iter_lines(decode_unicode=True):
+        finished = has_text = False
+        for line in resp.iter_lines(decode_unicode=not studio):
             if not line:
                 continue
+            if isinstance(line, bytes):
+                line = line.decode('utf-8')  # requests' Unicode iterator silently replaces corrupt bytes
             text = line.strip()
             if not text.startswith('data:'):
                 continue
@@ -626,9 +643,12 @@ def stream_chat_message(
                     raise AIClientError('AI 回覆不完整。')
                 finished = True
             piece = (choices[0].get('delta') or {}).get('content')
+            if studio and piece is not None and not isinstance(piece, str):
+                raise AIClientError('AI 回覆不完整。')
             if piece:
+                has_text = has_text or bool(str(piece).strip())
                 yield str(piece)
-        if not finished:
+        if not finished or (studio and not has_text):
             raise AIClientError('AI 回覆不完整。')
     except Exception:
         # routes.py passes controlled AIClientError strings to users verbatim.

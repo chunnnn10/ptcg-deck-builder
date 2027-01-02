@@ -85,6 +85,7 @@ async function mount(t,width=1440,status=200) {
             if(url==='/api/ai/chat/jobs/test-job'){
                 if(window.failPoll){window.failPoll=false;return new Response('offline',{status:502});}
                 return ok({job_id:'test-job',status:'finished',result:{success:true,answer:'建議讓起手更容易見到潮汐鯨，代價是少一張寒霧鳥。',deck_actions:actions,
+                    decklists:window.recommendations,
                     cards:[{printingId:'D104',name:'錯名',image_url:'https://never-fetch.invalid/test'}]}});
             }
             if(url==='/api/ai/chat/stream'){
@@ -128,6 +129,27 @@ async function send(p,text){await p.locator('#ai-input').fill(text);await btn(p,
 const approve=p=>btn(p,'同意並傳送這一次').click();
 const waitGate=(p,url)=>p.waitForFunction(url=>!!waits[url]?.release,url);
 const noOverflow=p=>p.evaluate(()=>[...document.querySelectorAll('.coach,.coach-scroll,.coach-compose,.coach-layer,.coach .modal-panel')].every(e=>!e.clientWidth || e.scrollWidth<=e.clientWidth+1));
+
+test('唯讀只開獨立推薦副本；半形日文按 Enter 不能繞過跨語同意',async t=>{
+    const p=await mount(t);
+    await p.evaluate(()=>{
+        window.original=openDeck('唯讀原副');original.readOnly=true;original.rawContent='不可傳送原文';
+        window.recommendations=[{name:'獨立推薦',cards:[{printingId:'D101',qty:1},{printingId:'D119',qty:59}]}];
+    });
+    const before=await state(p);
+    await btn(p,'引用卡牌').click();const input=dialog(p).getByLabel('搜尋卡庫',{exact:true});
+    await input.fill('ﾃｽﾄ');await input.press('Enter');await btn(p,'同意這次跨語搜尋').waitFor();
+    assert.equal(await p.evaluate(()=>calls.some(c=>c.url.includes('/search?'))),false);
+    await btn(p,'取消').click();await p.getByLabel('深入分析').check();await send(p,'推薦整副');await approve(p);
+    await p.locator('.coach-turn summary').filter({hasText:'獨立推薦'}).click();await btn(p,'核對並開新分頁').click();
+    await btn(p,'開副本試').waitFor();assert.deepEqual(await state(p),before);
+    assert.equal(await btn(p,'採用到原副…').count(),0);await btn(p,'開副本試').click();
+    await dialog(p).waitFor({state:'hidden'});
+    assert.deepEqual(await p.evaluate(()=>[v.activeDeckTab.source,v.activeDeckTab.workspaceItemId,v.deck.length,original.readOnly,original.rawContent]),
+        ['ai',null,60,true,'不可傳送原文']);
+    assert.doesNotMatch(await p.evaluate(()=>JSON.stringify(calls)),/不可傳送原文|唯讀原副/);
+    await p.evaluate(()=>{v.activateDeckTab(original.id);});assert.deepEqual(await state(p),before);
+});
 
 test('只接收本頁畫布的一次性拖放引用，不可重播或偽造',async t=>{
     const p=await mount(t);await p.evaluate(()=>{openDeck();});

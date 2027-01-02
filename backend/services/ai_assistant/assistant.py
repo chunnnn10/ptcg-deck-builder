@@ -1885,7 +1885,10 @@ def _normalize_decklist_cards(cards: Any) -> list[dict[str, Any]]:
     # The meta tool returns genuine quantity lines. Present one row per
     # printing so a second analysis of an A/B/A deck cannot discard weights.
     grouped = {}
-    for line in contract.normalize_deck_entries(cards)["entries"]:
+    parsed = contract.normalize_deck_entries(cards)
+    if coach.turn.get() and (parsed['errors'] or parsed['ambiguous']):
+        return []  # Dropping just the invalid rows could manufacture a 60-card recommendation.
+    for line in parsed["entries"]:
         card = line["card"]
         name = _card_name(card) or line["printingId"]
         if not name:
@@ -1963,6 +1966,8 @@ def _normalize_final(
 
     merged_meta = meta_refs or _collect_meta_from_value([item.get("result") for item in tool_results])
     tool_decklists = _collect_decklists_from_value([item.get("result") for item in tool_results])
+    if context.get('coach'):
+        tool_decklists = [item for item in tool_decklists if item['cards']]
     final_decklists = _normalize_output_decklists(decklists)
     merged_decklists = tool_decklists or [decklist for decklist in final_decklists if _usable_decklist(decklist)]
     deck_request = _is_deck_request(_last_user_message(context.get("messages") or []))
@@ -2105,6 +2110,8 @@ def _coach_answer(messages, context):
     try:
         coach.check()
         result = _answer(messages, context)
+        if context.get('job_id') and result.get('success'):
+            coach.check_access()
         result.pop('tool_trace', None)
         result.pop('steps', None)
         return result
@@ -2218,7 +2225,19 @@ def _answer(messages, context):
                 content = str(message.get("content") or "").strip()
                 if context.get('coach') and not content:
                     return {'success': False, 'error': 'empty_answer'}
-                final_data = _json_loads(content, {})
+                # A broken structured response is not a plain-text answer. Never
+                # salvage a nested action from a truncated outer JSON object.
+                if studio and re.match(r'\{|\[\s*\{|```(?:json\b|\s*\{)', content, re.I):
+                    raw = content
+                    if content.startswith('```'):
+                        if not content.endswith('```'):
+                            return {'success': False, 'error': 'assistant_failed'}
+                        raw = re.sub(r'^```(?:json)?', '', content[:-3], flags=re.I)
+                    final_data = json.loads(raw)
+                    if not isinstance(final_data, dict) or not final_data:
+                        return {'success': False, 'error': 'empty_answer'}
+                else:
+                    final_data = _json_loads(content, {})
                 if not isinstance(final_data, dict) or not final_data:
                     final_data = {"answer": content}
                 # One repair pass: a no-tool-call turn that looks unfinished or
