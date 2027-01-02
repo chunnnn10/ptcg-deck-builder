@@ -168,6 +168,7 @@ class EditorJournal {
                 raw = JSON.stringify(record);
             }
             localStorage.setItem(key, raw);
+            if (localStorage.getItem(key) !== raw) throw Error();
             this.seen.set(key, raw);
             tab.localId = record.draftId; // never remember an uncommitted fork when storage is full
             tab.hasBackup = true;
@@ -424,6 +425,7 @@ class EditorSession {
                 s.hooks.applyACK(tab, data);
                 s.journal.persist(tab);
                 s.hooks.remember();
+                if (tab.syncError) return false; // a newer remote revision was already observed
             }
             return s.owns(tab, id) && !tab.dirty && !tab.syncError;
         } catch (e) {

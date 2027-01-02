@@ -129,3 +129,32 @@ class EditorAPITests(unittest.TestCase):
                          ['starter', 'jp:jp87', 'tw:starter', 'rotated'])
         self.assertEqual(self.call('GET', path)['item']['revision'], 3)
         self.call('GET', path, status=404, client=self.bob)
+
+    def test_legacy_aliases_do_not_multiply_or_replace_unresolved_rows(self):
+        aliases = [('starter', 'tw:starter'), ('jp87', 'jp:jp87'), ('prov_X', 'prov:prov_X')]
+        unsafe = [[dict(card_id=short, count=4), dict(printing_id=full, count=4)] for short, full in aliases]
+        unsafe += [[dict(printingId='starter', printing_id='tw:water', count=2)],
+                   [dict(id=9, unresolved=True, name='待查原文', count=2)]]
+        for i, (raw, js) in enumerate(zip(unsafe, browser_codec(*unsafe), strict=True)):
+            with self.subTest(raw=raw):
+                original = json.dumps(raw, ensure_ascii=False)
+                self.sql('INSERT INTO user_workspace(id,user_id,name,item_type,content) VALUES (%s,\'a\',\'舊檔\',\'deck\',%s)',
+                         (str(i), original))
+                path = docs.W + '/' + str(i)
+                item = self.call('GET', path)['item']
+                self.assertTrue(item['read_only'])
+                self.assertEqual(item['raw_content'], original)
+                self.assertIn('error', js)
+                self.call('PUT', path, dict(request_id='deny-'+str(i), base_revision=1, content=[]), 422)
+                self.assertEqual(self.call('GET', path)['item']['raw_content'], original)
+        # Explicit quantity lines retain order/IDs; legacy instance counts are stale, even for ID 0.
+        instances = [dict(card_id=pid, uniqueId=i, count=4) for i, pid in enumerate(['starter','tw:starter'] * 2)]
+        explicit = [dict(printingId=pid, qty=2) for pid in ('starter', 'tw:starter', 'jp:starter')]
+        same = [dict(printingId='starter', printing_id='tw:starter', count=2)]
+        empty_alias = [dict(card_id='starter', printing_id='', count=3)]
+        for raw, expected in [(instances, 4), (explicit, 6), (same, 2), (empty_alias, 3)]:
+            doc = browser_codec(raw)[0]['doc']
+            self.assertEqual(docs.contract.total_cards(doc), expected)
+            self.assertEqual(docs.contract.to_deck_v2(raw)['lines'], doc['lines'])
+            saved = self.call('POST', docs.W, dict(request_id='allow-'+str(expected), name='舊檔', content=raw))
+            self.assertEqual(saved['item']['card_count'], expected)

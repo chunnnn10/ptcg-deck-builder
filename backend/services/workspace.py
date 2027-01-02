@@ -431,8 +431,13 @@ def _snapshot(store, item_id, timeline_id):
 def snapshot_detail(store, item_id, timeline_id):
     store.target(item_id)
     row = _snapshot(store, item_id, timeline_id)
-    return dict(success=True, timeline={**_entry(row), **inspect_content(row['content_json'],
-                legacy=row['revision'] is None or row['card_count'] is None)})
+    legacy = row['revision'] is None or row['card_count'] is None
+    info = inspect_content(row['content_json'], legacy=legacy)
+    # As with the live document, never present a count mismatch as a valid
+    # empty snapshot. readable() rejects this exact revision on restore.
+    if not legacy and not info['read_only'] and row['card_count'] != info['card_count']:
+        info.update(read_only=True, classification='revision_integrity', raw_content=row['content_json'], card_count=None)
+    return dict(success=True, timeline={**_entry(row), **info})
 
 
 def restore(store, item_id, timeline_id, data):

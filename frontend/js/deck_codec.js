@@ -32,6 +32,11 @@
         const dot = file.lastIndexOf('.');
         return (dot < 0 ? file : file.slice(0, dot)).trim();
     }
+    // Match the catalog's region lookup without rewriting the saved ID.
+    function printKey(id) {
+        if (!id || id.includes(':')) return id;
+        return (id.startsWith('jp') ? 'jp:' : id.startsWith('prov_') ? 'prov:' : 'tw:') + id;
+    }
     function clean(row) {
         const stripped = { ...row.card, ...row };
         for (const key of [...weights, ...identities, 'card']) delete stripped[key];
@@ -81,7 +86,12 @@
             check(card[k] == null || typeof card[k] === 'string', '卡片資料格式錯誤', index);
         }
         check(!has(card, 'printingId') || (typeof card.printingId === 'string' && card.printingId.trim()), '印刷編號格式錯誤', index);
-        check(!card.missing || !printingId(card), '未配對的牌表行不可當作印刷', index);
+        if (inner || card.printing_id != null) {
+            const ids = [row.printingId, row.printing_id, inner?.printingId, inner?.printing_id];
+            check(new Set(ids.filter(id => id != null && String(id).trim()).map(id => printKey(String(id).trim()))).size <= 1,
+                '印刷編號互相矛盾', index);
+        }
+        check(!(card.missing || card.unresolved === true) || !printingId(card), '未配對的牌表行不可當作印刷', index);
         return card;
     }
     function metadata(doc) {
@@ -106,7 +116,7 @@
         const rows = v2 ? raw.lines.concat(raw.unresolved || []) : raw;
         const cards = [], unresolved = [], warnings = [];
         let total = 0;
-        const occurrences = new Map();
+        const occurrences = new Map(), legacyPrints = new Map();
         const parsed = rows.map((row, i) => {
             const card = checkedCard(row, v2, i);
             const pid = printingId(card);
@@ -120,12 +130,18 @@
             const identity = pid ? JSON.stringify([pid]) : JSON.stringify([firstName(card, identityNames)?.trim(),
                 card.set_code == null ? null : String(card.set_code), card.set_number == null ? null : String(card.set_number)]);
             occurrences.set(identity, (occurrences.get(identity) || 0) + 1);
+            const explicit = lines || v2 || (has(row, 'printingId') && has(row, 'qty'));
+            // Detect aliases among legacy rows, not between an explicit qty
+            // line and a joined import. Keep the exact-ID check in either case.
+            const legacy = !explicit && pid && printKey(pid);
+            if (legacy) legacyPrints.set(legacy, (legacyPrints.get(legacy) || 0) + 1);
             total += qty;
             check(total <= maxCards, '牌表超過可展開上限', i);
-            return { card, pid, qty, identity, explicit: lines || v2 || (has(row, 'printingId') && has(row, 'qty')) };
+            return { card, pid, qty, identity, explicit, legacy };
         });
-        for (const [i, { card, pid, qty, identity, explicit }] of parsed.entries()) {
-            check(explicit || qty === 1 || occurrences.get(identity) === 1, '舊檔重複數量行，請確認實際張數', i);
+        for (const [i, { card, pid, qty, identity, explicit, legacy }] of parsed.entries()) {
+            check(explicit || qty === 1 || (occurrences.get(identity) === 1 && (!legacy || legacyPrints.get(legacy) === 1)),
+                '舊檔重複數量行，請確認實際張數', i);
             if (!pid) unresolved.push(pendingLine(card, qty, i));
             else for (let j = 0; j < qty; j++) cards.push(instance(card));
         }
@@ -189,6 +205,10 @@
         check(res.ok && data?.success === true && isObject(data.validation) && (!includeFaces || isObject(data.faces)), data?.error || '未能核對卡庫');
         return data;
     }
+    function checkedFace(face, pid) {
+        if (face?.printingId !== pid || face.catalogMissing) return null;
+        return clean(checkedCard(face, true));
+    }
     async function hydrate(cards) {
         // Request IDs only. Never send titles, provenance, local notes or AI history to load images.
         const copies = cards.map(c => ({ ...c }));
@@ -198,8 +218,8 @@
             const content = ids.slice(i, i + 256).map(printingId => ({ printingId, qty: 1 }));
             const result = await lookup(content, true);
             for (const {printingId: pid} of content) {
-                const face = result.faces[pid];
-                if (pid === face?.printingId) faces.set(pid, clean(face));
+                const face = checkedFace(result.faces[pid], pid);
+                if (face) faces.set(pid, face);
             }
         }
         return copies.map(card => {
@@ -209,5 +229,5 @@
         });
     }
     async function validate(content) { return (await lookup(content, false)).validation; }
-    globalThis.DeckCodec = Object.freeze({ printingId, instance, expand, decode, encode, copyKey, isBasicEnergy, hydrate, validate });
+    globalThis.DeckCodec = Object.freeze({ printingId, printKey, instance, expand, decode, encode, copyKey, isBasicEnergy, checkedFace, hydrate, validate });
 })();

@@ -393,7 +393,7 @@ function useDeckManager() {
         if (/energy|能量|エネルギー/.test(text)) return 'Energy';
         return 'pending';
     };
-    const normPrintId = id => String(id || '').trim().replace(/^tw:/, '');
+    const normPrintId = id => codec.printKey(String(id ?? '').trim());
     const printKey = card => normPrintId(codec.printingId(card));
     // One index per edit, shared by search, the inspector and both compact views.
     const prints = computed(() => {
@@ -495,8 +495,8 @@ function useDeckManager() {
         if (!response.ok || data?.success !== true || !record(data.faces) || !record(data.validation)) throw Error('未能核對卡庫');
         const faces = new Map();
         for (const id of counts.keys()) {
-            const face = data.faces[id];
-            if (face?.printingId === id) faces.set(id, codec.instance(face));
+            const face = codec.checkedFace(data.faces[id], id);
+            if (face) faces.set(id, face);
         }
         return { validation: data.validation, cards: cards.map(card => {
             const printingId = codec.printingId(card), face = faces.get(printingId);
@@ -937,9 +937,10 @@ function useDeckManager() {
         if (!id) return;
         edit.busy = true;
         edit.error = '';
+        edit.face = edit.validation = null;
         try {
             const { cards: [card], validation } = await hydrateCanvas([codec.instance({ printingId: id })]);
-            if (pendingEdit.value !== edit || !canvasEditable.value) return;
+            if (pendingEdit.value !== edit || edit.id.trim() !== id || !canvasEditable.value) return;
             if (card?.catalogMissing || card?.missing || !card?.name || codec.printingId(card) !== id) {
                 edit.error = '找不到這個印刷編號，請核對後再試。';
             } else { edit.face = card; edit.validation = validation; }

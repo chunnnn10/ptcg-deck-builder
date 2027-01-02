@@ -41,3 +41,17 @@ class StudioSpaceTests(unittest.TestCase):
         self.assertFalse(self.call('GET', docs.W + '/empty')['item']['read_only'])
         self.call('PUT', docs.W + '/drift', dict(request_id='x', base_revision=1, content=[]), status=409)
         self.assertEqual(self.sql("SELECT content FROM user_workspace WHERE id='drift'")[0]['content'], ' [ ] ')
+
+    def test_snapshot_count_drift_is_not_an_empty_restorable_revision(self):
+        ack = self.call('POST', docs.W, dict(request_id='new', name='甲', content=[dict(card_id='starter')]))
+        path = docs.W + '/' + ack['item']['id']
+        self.sql('''INSERT INTO user_workspace_timeline(id,item_id,user_id,revision,item_type,content_json,card_count)
+                   VALUES ('drift',%s,'a',2,'deck',' [ ] ',12)''', (ack['item']['id'],))
+        snapshot = path + '/timeline/drift'
+        self.call('POST', snapshot + '/restore', dict(request_id='no-drift', base_revision=1), 409)
+        self.assertEqual(self.call('GET', path)['item']['content'], [dict(card_id='starter')])
+        entry = self.call('GET', snapshot)['timeline']
+        self.assertTrue(entry['read_only'])
+        self.assertEqual(entry['raw_content'], ' [ ] ')
+        self.assertEqual(entry['classification'], 'revision_integrity')
+        self.assertIsNone(entry['card_count'])

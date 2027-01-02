@@ -330,6 +330,13 @@ def printing_id_of(card: Mapping) -> str:
     return image.replace('\\', '/').rsplit('/', 1)[-1].rsplit('.', 1)[0].strip() if isinstance(image, str) else ''
 
 
+def _print_key(pid):
+    """Catalog lookup identity only. Keep original IDs in the document."""
+    if not pid or ':' in pid:
+        return pid
+    return ('jp:' if pid.startswith('jp') else 'prov:' if pid.startswith('prov_') else 'tw:') + pid
+
+
 def _unwrap(raw, hint, errors):
     """Return rows, source hint, number of resolved lines and strict V2 flag."""
     if isinstance(raw, Mapping):
@@ -373,6 +380,11 @@ def _valid_reference(card, row):
     for field in ('name', 'card_name', 'logical_card_key', 'image_file'):
         if card.get(field) is not None and not isinstance(card[field], str):
             return False
+    if 'card' in row or card.get('printing_id') is not None:
+        ids = {_print_key(str(part[k]).strip()) for part in (row, row.get('card', {}))
+               for k in ('printingId', 'printing_id') if part.get(k) is not None and str(part[k]).strip()}
+        if len(ids) > 1:
+            return False
     if 'printingId' in card:
         return isinstance(card['printingId'], str) and bool(card['printingId'].strip())
     return True
@@ -408,7 +420,7 @@ def normalize_deck_entries(raw_cards: Any, *, source_hint: str | None = None) ->
         raise ValueError(f'Unknown source_hint: {source_hint}')
     errors, warnings, ambiguous = [], [], []
     rows, hint, resolved, strict = _unwrap(raw_cards, source_hint, errors)
-    parsed, occurrences = [], Counter()
+    parsed, occurrences, legacy_prints = [], Counter(), Counter()
     for index, row in enumerate(rows):
         if not isinstance(row, Mapping) or ('card' in row and not _valid_facts(row, strict)):
             errors.append({'code': 'malformed_entry', 'index': index})
@@ -418,7 +430,7 @@ def normalize_deck_entries(raw_cards: Any, *, source_hint: str | None = None) ->
         names = _names(card, _ALL_NAME_FIELDS + ('logical_card_key',))
         instance_id = any(row.get(f) not in (None, '') for f in INSTANCE_ID_FIELDS)
         if (not _valid_reference(card, row) or (not pid and (not names or (card.get('image_file') or '').strip()))
-                or (pid and card.get('missing'))
+                or (pid and (card.get('missing') or card.get('unresolved') is True))
                 or strict and (any(k in row for k in INSTANCE_ID_FIELDS) or (index < resolved) != bool(pid)
                                or (index < resolved and 'printingId' not in row))):
             errors.append({'code': 'malformed_entry', 'index': index})
@@ -435,19 +447,25 @@ def normalize_deck_entries(raw_cards: Any, *, source_hint: str | None = None) ->
                                                    for v in (card.get('set_code'), card.get('set_number'))))
         occurrences[identity] += 1
         explicit = hint == 'lines' or ('printingId' in row and 'qty' in row)
+        # Alias detection applies to legacy rows only; joined imports can
+        # coexist with explicit qty lines. Exact-ID checks still apply below.
+        if pid and not explicit:
+            legacy_prints[_print_key(pid)] += 1
         parsed.append((index, card, pid, identity, values[0] if values else 1, instance_id, explicit))
 
     entries, lines, pending = [], [], []
     warned, kinds = set(), set()
     for index, card, pid, identity, qty, instance_id, explicit in parsed:
-        repeated = not explicit and occurrences[identity] > 1
+        repeats = max(occurrences[identity], legacy_prints[_print_key(pid)])
+        repeated = not explicit and repeats > 1
         instance = hint == 'instances' or instance_id or repeated
         kinds.add('instances' if instance else 'lines')
         if instance and qty != 1:
-            if repeated and not instance_id and hint is None and identity not in warned:
+            key = _print_key(pid) if pid else identity
+            if repeated and not instance_id and hint is None and key not in warned:
                 ambiguous.append({'code': 'repeated_rows_with_count', 'printingId': pid,
-                                  'rows': occurrences[identity], 'resolved_qty': occurrences[identity]})
-                warned.add(identity)
+                                  'rows': repeats, 'resolved_qty': repeats})
+                warned.add(key)
             warnings.append({'code': 'stale_count_on_instance', 'index': index, 'stale_count': qty})
             qty = 1
         if pid and entries and entries[-1]['card'] == card:

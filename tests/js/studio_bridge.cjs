@@ -165,3 +165,21 @@ test('寫入無效、回讀失敗、接收失敗、無法移除或逾時，都�
         assert.equal(JSON.parse(b.store.get(key) ?? 'null'), null);
     }
 });
+
+test('舊嵌入組牌器：不重複乘算別名或送出帶 ID 的未解行，保留逐張及明確 qty',()=>{
+    const old=fs.readFileSync(path.join(root,'frontend/js/battle_bridge.js'),'utf8');
+    const app={deck:[]};
+    const window={app,localStorage:{removeItem(){}}};
+    const document={querySelector(){},getElementById(){},addEventListener(){}};
+    vm.runInNewContext(old,{window,document});
+    const read=deck=>{app.deck=deck;return window.ptcgBattleBridge.readCurrentDeck();};
+    const rows=[{card_id:'1008',count:4},{printing_id:'tw:1008',count:4}];
+    assert.equal(read(rows).reason,'invalid');
+    assert.equal(read(rows.map((c,i)=>({...c,uniqueId:i}))).cardCount,2);
+    assert.equal(read([{printingId:'1008',qty:4},{printingId:'tw:1008',qty:4}]).cardCount,8);
+    assert.equal(read([{name:'原文'},{name:'原文'}]).cardCount,2);
+    const pending=[{printingId:'1008',unresolved:true,count:4}];
+    for (const result of [read(pending),bridge(pending).readCurrentDeck()]) {
+        assert.deepEqual([result.reason,result.pending,result.cards.length],['unresolved',4,0]);
+    }
+});

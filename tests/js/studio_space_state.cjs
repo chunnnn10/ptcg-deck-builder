@@ -28,7 +28,7 @@ function setup(t){
         if(method!=='GET'){
             writes.push({url,body:JSON.parse(init.body)});
             if (state.write) return reply(state.write(url,writes.at(-1).body));
-            return {ok:false,status:409,json:async()=>({error:'revision_conflict',current_revision:2})};
+            return {ok:false,status:409,json:async()=>({error:'revision_conflict',current_revision:state.conflictRevision ?? 2})};
         }
         if (state.offline && url==='/api/workspace') throw Error('offline');
         const result=structuredClone(url==='/api/workspace'?{workspace:state.tree}:url.endsWith('/timeline')?{timeline:[]}:{item:state.items[id]});
@@ -124,4 +124,69 @@ test('版本衝突：無空間先保留原稿，騰出空間後以獨立可還�
     const backup=ws.localDrafts.value[0];
     assert.match(backup.title,/本機備份/);assert.ok(!backup.item && !backup.pending);
     assert.equal(backup.document.lines[1].printingId,'mine');assert.equal(writes.length,1);
+});
+
+test('409 後才到的舊清單不可降低已知雲端版本，重開草稿也要保留這道界線',async t=>{
+    const {ws,dm,state,writes,hold}=setup(t);await ws.setAccount({id:'a'});
+    const a=await ws.openDeck(item('A'));
+    state.tree=[item('A',2)];state.items.A=item('A',2);state.conflictRevision=3;
+    const delayed=hold('/api/workspace');const reading=ws.loadWorkspace();await delayed.arrived;
+    dm.addToDeck({printingId:'mine'});
+    assert.equal(await ws.saveCurrentDeck(),false);
+    assert.equal(a.syncError.revision,3);
+    delayed.release();assert.equal(await reading,false);
+    await ws.setAccount(null);await ws.setAccount({id:'a'});
+    assert.equal(dm.activeDeckTab.value.syncError.revision,3);
+    assert.equal(await ws.openWsConflict(),false);
+    state.items.A=item('A',3);
+    assert.equal(await ws.reviewConflict(),true);
+    assert.equal(dm.deck.value[1].printingId,'mine');assert.equal(writes.length,1);
+});
+
+test('無聲寫失敗不可當作 409 已備份或放行切戶，原稿必須可重試',async t=>{
+    const {ws,dm,state,localStorage}=setup(t);await ws.setAccount({id:'a'});
+    const a=await ws.openDeck(item('A'));dm.addToDeck({printingId:'mine'});await ws.saveCurrentDeck();
+    state.items.A=item('A',2);
+    const key=localStorage.key(0), before=localStorage.getItem(key), save=localStorage.setItem;
+    localStorage.setItem=()=>{};
+    dm.addToDeck({printingId:'later'});
+    assert.equal(ws.prepareLeave(),false);
+    assert.equal(await ws.openWsConflict(),true);
+    assert.equal(await ws.submitWsModal(),false);
+    assert.equal(localStorage.getItem(key),before);
+    assert.equal(a.dirty,true);assert.equal(a.deck.at(-1).printingId,'later');
+    localStorage.setItem=save;
+    assert.equal(await ws.reviewConflict(),true);assert.equal(await ws.submitWsModal(),true);
+    assert.equal(ws.localDrafts.value[0].document.lines.at(-1).printingId,'later');
+});
+
+test('訪客、兩位會員及再回訪客：匯入副本與原稿獨立，復原後重讀保留待核原文及張數',async t=>{
+    const {ws,dm,writes}=setup(t);await ws.setAccount(null);
+    const pending={name:'待配對',qty:3,note:{original:'原文'}};
+    const guest=dm.openImportedDeckTab({title:'訪客牌表',cards:[{printingId:'A'}],meta:{unresolved:[pending]}});
+    await ws.setAccount({id:'a'});
+    const copy=ws.recoverLocalDraft(ws.guestDrafts.value[0],true);
+    assert.notEqual(copy.localId,guest.localId);assert.equal(copy.workspaceItemId,null);
+    dm.addToDeck({printingId:'B'});dm.finishPending(copy.meta.unresolved[0],true);dm.undo();
+    await ws.setAccount({id:'b'});assert.equal(ws.localDrafts.value.length,0);
+    assert.equal(ws.guestDrafts.value[0].document.lines.length,1);
+    await ws.setAccount({id:'a'});
+    assert.equal(dm.canvasTotal.value,5);assert.equal(dm.activeDeckTab.value.meta.unresolved[0].note.original,'原文');
+    await ws.setAccount(null);
+    assert.equal(dm.canvasTotal.value,4);assert.equal(dm.activeDeckTab.value.localId,guest.localId);
+    assert.equal(writes.length,0);
+});
+
+test('核對見 v4 後重讀或重試不可再用 v3 解決衝突',async t=>{
+    const {ws,dm,state,writes}=setup(t);await ws.setAccount({id:'a'});
+    const a=await ws.openDeck(item('A'));dm.addToDeck({printingId:'mine'});await ws.saveCurrentDeck();
+    state.items.A=item('A',4);assert.equal(await ws.openWsConflict(),true);
+    state.items.A=item('A',3);
+    assert.equal(await ws.reviewConflict(),false);assert.equal(await ws.submitWsModal(),false);
+    assert.equal(a.dirty,true);assert.equal(a.deck.at(-1).printingId,'mine');
+    await ws.setAccount(null);await ws.setAccount({id:'a'});
+    assert.equal(await ws.openWsConflict(),false);
+    state.items.A=item('A',4);assert.equal(await ws.reviewConflict(),true);
+    assert.equal(await ws.submitWsModal(),true);assert.equal(writes.length,1);
+    assert.equal(ws.localDrafts.value[0].document.lines.at(-1).printingId,'mine');
 });

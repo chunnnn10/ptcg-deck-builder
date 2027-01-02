@@ -313,3 +313,136 @@ test('自訂入口、慢核對期間取消，以及編輯後舊確認都不會�
     await clean(p);
     assert.equal(await lobby.locator('#bridge-banner').isVisible(), false);
 });
+
+test('兩次帶入 60 張互不影響；大廳重讀不沿用暫存，手機重讀原稿仍是 60 張', async t => {
+    const p = await editor(t,390);
+    await p.route('**/api/deck/validate', route => route.fulfill({json:{success:true,validation:{},faces:
+        Object.fromEntries(lines.map(({printingId}) => [printingId,{printingId,name:printingId}]))}}));
+    await load(p,'第一副');await launch(p).tap();
+    const first = await open(p);
+    await first.locator('#bridge-banner:not([hidden])').waitFor();
+    const before = await readSpec(first);
+    await load(p,'第二副',[{printingId:'tw:1008',qty:1},{printingId:'demo:energy::basic::fire',qty:59}]);
+    await launch(p).tap();const second = await open(p);
+    await second.locator('#bridge-banner:not([hidden])').waitFor();
+    assert.equal((await readSpec(second)).cards.at(-1).count,59);
+    await clean(p);
+    await second.reload();await waitReady(second);
+    assert.equal(await second.locator('#bridge-banner').isVisible(),false);
+    assert.deepEqual(await readSpec(first),before);
+    await p.reload();
+    await p.waitForFunction(() => {
+        window.v = document.querySelector('#app')?.__vue_app__?._container?._vnode?.component?.proxy;
+        return v?.authGeneration && v.activeDeckTab && !v.activeDeckTab.hydrating;
+    });
+    assert.deepEqual(await p.evaluate(() => [v.currentDeckName,v.canvasTotal,v.deckTabs.filter(t=>t.dirty).map(t=>t.deck.length)]),
+        ['第二副',60,[60,60]]);
+    assert.deepEqual(await readSpec(first),before);
+});
+
+test('帶入後組牌器已關閉：換戶清除已選、預覽及私人雲端牌組', async t => {
+    const p = await editor(t,1440,{user:{id:42,username:'私人帳戶'}});
+    await p.context().route('**/api/battle/workspace-decks',route=>route.fulfill({json:{authenticated:true,username:'私人帳戶',
+        decks:[{name:'私人雲端',source:'workspace',id:'A',cards:[{name:'卡',count:60}],card_count:60}]}}));
+    const other = await p.context().newPage();
+    await load(p,'私人轉交');await launch(p).click();const lobby = await open(p);
+    await lobby.locator('#bridge-banner:not([hidden])').waitFor();
+    await lobby.locator('#source-tabs-2 [data-source="workspace"]').click();
+    assert.equal(await lobby.locator('#seat-summary-2').textContent(),'私人雲端');
+    await lobby.locator('#seat-body-1 .deck-list-btn').click();
+    await p.close();
+    await lobby.evaluate(() => window.addEventListener('storage',e=>{if(e.key==='ptcg.identity.changed')window.received=true;}));
+    // Only the lobby is listening when another tab broadcasts the account change.
+    await other.goto(origin + '/battle');await waitReady(other);
+    await other.evaluate(()=>localStorage.setItem('ptcg.identity.changed','changed'));
+    await lobby.waitForFunction(()=>window.received);
+    assert.equal(await lobby.locator('#bridge-banner').isVisible(),false);
+    assert.doesNotMatch(await lobby.locator('body').innerText(),/私人轉交|私人雲端|私人帳戶/);
+    await assert.rejects(readSpec(lobby), /尚未帶入/);
+});
+
+test('舊分享碼原樣查詢，慢回應、唯讀或未配對牌表都不可覆寫後來輸入', async t => {
+    const p = await editor(t);const ctx = p.context();
+    const gate = Promise.withResolvers(), arrived = Promise.withResolvers();
+    let result = {success:true,id:'abc123',deck:{schemaVersion:2,lines},card_count:60};
+    await ctx.route('**/api/deck/*', async route => {
+        arrived.resolve(new URL(route.request().url()).pathname);await gate.promise;
+        await route.fulfill({json:result});
+    });
+    const lobby = await ctx.newPage();await lobby.goto(origin+'/battle');await waitReady(lobby);
+    await lobby.locator('#source-tabs-1 [data-source="custom"]').click();
+    const body=lobby.locator('#seat-body-1'), area=body.locator('textarea');
+    const loadCode=()=>body.getByRole('button',{name:'載入分享碼'}).click();
+    await body.locator('input').fill('abc123');await loadCode();
+    const path = await arrived.promise;
+    await area.fill('剛輸入的牌表');gate.resolve();
+    await lobby.locator('body:not([aria-busy])').waitFor();
+    assert.equal(await area.inputValue(),'剛輸入的牌表');assert.equal(path,'/api/deck/abc123');
+    for (const extra of [{read_only:true,deck:[]},{id:'DEF456'},{success:false},{card_count:61},
+        {document:{schemaVersion:2,lines:[...lines].reverse()}},
+        {deck:{schemaVersion:2,lines,unresolved:[{name:'待查',qty:2}]}}]) {
+        const original = result;result = {...original,...extra};
+        await loadCode();await lobby.locator('body:not([aria-busy])').waitFor();
+        assert.equal(await area.inputValue(),'剛輸入的牌表');assert.equal(await lobby.locator('#notice').isVisible(),true);
+        result=original;
+    }
+    await area.fill('');await loadCode();await lobby.locator('body:not([aria-busy])').waitFor();
+    assert.deepEqual(JSON.parse(await area.inputValue()),result.deck);
+    const legacy=[{card_id:'1008',count:1},{printing_id:'demo:energy::basic::fire',count:59}];
+    for (const raw of [{cards:legacy,unresolved:[{name:'待查',qty:1}]},{deck:legacy,cards:legacy},
+        {schemaVersion:2,lines,unresolved:[{name:'待查',qty:1}]}]) {
+        await area.fill(JSON.stringify(raw));await assert.rejects(readSpec(lobby),/待核對/);
+    }
+    await area.fill(JSON.stringify({entries:legacy}));assert.deepEqual((await readSpec(lobby)).cards,legacy);
+    lobby.once('dialog',d=>d.dismiss());await loadCode();await lobby.locator('body:not([aria-busy])').waitFor();
+    assert.deepEqual(JSON.parse(await area.inputValue()),{entries:legacy});
+    result={...result,document:result.deck,deck:lines.flatMap(({printingId,qty})=>Array(qty).fill({printingId}))};
+    lobby.once('dialog',d=>d.accept());await loadCode();await lobby.locator('body:not([aria-busy])').waitFor();
+    assert.deepEqual((await readSpec(lobby)).cards,result.document);
+});
+
+test('舊版 v1 僅限組牌器新開大廳接收一次；直接進入及重讀不可撿回私人牌表',async t=>{
+    const p=await editor(t);
+    const store=()=>p.evaluate(k=>localStorage.setItem(k,JSON.stringify({source:'deck-builder',title:'legacy',
+        exportedAt:new Date().toISOString(),cardCount:60,cards:[{card_id:'1008',count:60}]})),key);
+    await store();
+    const direct=await p.context().newPage();await direct.goto(origin+'/battle');await waitReady(direct);
+    assert.equal(await direct.locator('#bridge-banner').isVisible(),false);
+    const [lobby]=await Promise.all([p.context().waitForEvent('page'),
+        p.evaluate(()=>{window.open('/battle?from=builder','_blank','noopener');})]);
+    await waitReady(lobby);assert.equal((await readSpec(lobby)).cards[0].count,60);await clean(lobby);
+    await store();await lobby.reload();await waitReady(lobby);
+    assert.equal(await lobby.locator('#bridge-banner').isVisible(),false);
+});
+
+test('大廳初始化中已換戶，不可再套用舊的雲端清單',async t=>{
+    const p=await editor(t), ctx=p.context(),gate=Promise.withResolvers(),arrived=Promise.withResolvers();
+    await ctx.route('**/api/battle/workspace-decks',async route=>{
+        arrived.resolve();await gate.promise;
+        await route.fulfill({json:{authenticated:true,username:'會員甲',decks:[{source:'workspace',name:'私藏甲',
+            id:'A',cards:[{name:'卡',count:60}],card_count:60}]}});
+    });
+    const lobby=await ctx.newPage();await lobby.goto(origin+'/battle');await arrived.promise;
+    await lobby.evaluate(()=>window.addEventListener('storage',e=>{if(e.key==='ptcg.identity.changed')window.received=true;}));
+    await p.evaluate(()=>localStorage.setItem('ptcg.identity.changed','changed'));await lobby.waitForFunction(()=>window.received);
+    gate.resolve();await waitReady(lobby);await lobby.locator('#source-tabs-1 [data-source="workspace"]').click();
+    await assert.rejects(readSpec(lobby), /選擇一副雲端牌組/);
+    assert.doesNotMatch(await lobby.locator('body').innerText(),/會員甲|私藏甲/);
+});
+
+test('接收後無法移除暫存，不可把失敗的轉交當作已選牌組',async t=>{
+    const p=await editor(t);await load(p);
+    await p.context().addInitScript(k=>{
+        const remove=Storage.prototype.removeItem;
+        Storage.prototype.removeItem=function(name){
+            if(name===k && this.getItem(k)) throw Error('storage unavailable');
+            return remove.call(this,name);
+        };
+    },key);
+    await launch(p).click();const lobby=await open(p);
+    await dialog(p).filter({hasText:'未能清除對戰暫存'}).waitFor();
+    assert.equal(await lobby.locator('#bridge-banner').isVisible(),false);
+    await assert.rejects(readSpec(lobby),/尚未帶入/);
+    assert.equal(await p.evaluate(k=>JSON.parse(localStorage.getItem(k)),key),null);
+    assert.equal(await p.evaluate(()=>v.deck.length),60);
+});

@@ -197,6 +197,10 @@ function useWorkspace(deck, currentDeckName, isAuthenticated, options = {}) {
     }
 
     const saveFailed = (tab, e) => {
+        if (e.reason === 'revision_conflict') {
+            const known = Math.max(findNode(tab.workspaceItemId)?.revision || 0, tab.syncError?.revision || 0);
+            if (known > (e.revision || 0)) e = problem(409, { error: 'revision_conflict', current_revision: known });
+        }
         tab.syncError = { message: e.message, status: e.status, reason: e.reason, revision: e.revision, retryable: !!e.retryable };
         if (e.validation && !tab.pendingSave) tab.validation = e.validation;
     };
@@ -278,8 +282,10 @@ function useWorkspace(deck, currentDeckName, isAuthenticated, options = {}) {
         tab.syncError = null;
         tab.paused = false;
         const latest = findNode(data.item.id)?.revision;
-        if (latest > data.revision && !tab.dirty) {
+        if (latest > data.revision) {
             // A replay is the ACK for our write, not proof of current state.
+            // Keep the local document until the user resolves the conflict.
+            if (tab.ackedSeq) tab.dirty = true;
             saveFailed(tab, problem(409, { error: 'revision_conflict', current_revision: latest }));
         }
         updateSummary(data.item);
@@ -537,7 +543,8 @@ function useWorkspace(deck, currentDeckName, isAuthenticated, options = {}) {
             // A delayed read must not resurrect a deleted subtree or roll
             // back an ACK received while this request was in flight.
             const outdated = nodes => nodes.some(n => s.deleted.has(n.id) || findNode(n.id)?.revision > n.revision ||
-                bound(n.id)?.baseRevision > n.revision || outdated(n.children || []));
+                bound(n.id)?.baseRevision > n.revision || bound(n.id)?.syncError?.revision > n.revision ||
+                outdated(n.children || []));
             if (outdated(data.workspace)) throw Error('清單版本較舊，已保留目前文件。請重新整理。');
             treeIssue.value = '';
             workspaceTree.value = data.workspace;
@@ -722,6 +729,10 @@ function useWorkspace(deck, currentDeckName, isAuthenticated, options = {}) {
         if (!s.owns(tab, form.boundId) || form.token !== wsModal.token) return null;
         const min = Math.max(tab.baseRevision, tab.syncError?.revision || 0, findNode(item.id)?.revision || 0);
         if (item.revision < min) throw Error('雲端版本較舊，請重新核對。');
+        if (tab.syncError?.reason === 'revision_conflict' && item.revision > (tab.syncError.revision || 0)) {
+            saveFailed(tab, problem(409, { error: 'revision_conflict', current_revision: item.revision }));
+            s.journal.persist(tab);
+        }
         const decoded = decodeItem(item);
         if (decoded.issue || tab.syncError?.reason === 'revision_integrity') throw Error('雲端內容未能核實。請保留本機版本或另存副本。');
         return { item, decoded };
@@ -766,6 +777,11 @@ function useWorkspace(deck, currentDeckName, isAuthenticated, options = {}) {
                     { ...fields, base_revision: base }, ack => {
                         checkWrite(ack, id, base, item.type);
                         required(move ? ack.item.parent_id === fields.parent_id : ack.item.name === fields.name);
+                        // A metadata-only write must not silently rebase an open
+                        // document on different cards. Older ACKs omit content.
+                        if (tab?.workspaceItem?.content != null && 'content' in ack.item) {
+                            required(sameDocument(tab.workspaceItem.content, ack.item.content));
+                        }
                     });
                 if (!s.alive) return false;
                 if (move) {
@@ -1138,7 +1154,7 @@ function useWorkspace(deck, currentDeckName, isAuthenticated, options = {}) {
                     tab.pendingSave = Object.freeze({ ...pending, sessionId: ctx.id });
                 } else if (findNode(item.id)?.read_only) {
                     saveFailed(tab, problem(403, { error: 'read_only_content' }));
-                } else if (findNode(item.id)?.revision > item.revision) {
+                } else if (findNode(item.id)?.revision > Math.max(item.revision, record.error?.revision || 0)) {
                     saveFailed(tab, problem(409, { error: 'revision_conflict', current_revision: findNode(item.id).revision }));
                 }
             }

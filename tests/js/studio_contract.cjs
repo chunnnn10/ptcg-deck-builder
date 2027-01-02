@@ -250,3 +250,36 @@ test('逐張編碼同解碼一致拒絕畸形資料，先計入未解行再檢�
     raw.unresolved[0].qty++;
     assert.throws(() => c.decode(raw));
 });
+
+test('改名 ACK 夾帶不同印刷，不得推進版本及讓下一次自動儲存覆蓋雲端', async t => {
+    const api = server((ack, n) => { if (n === 1) ack.item.content.lines[0].printingId = 'unseen'; });
+    const {ws, dm} = studio(t, api.fetch);
+    await ws.setAccount({id:'甲'});
+    const tab = await ws.openDeck(api.original);
+    ws.openRenameModal(ws.workspaceTree.value[0]);ws.wsModal.name = '乙';
+    assert.equal(await ws.submitWsModal(),false);
+    assert.deepEqual([tab.title,tab.baseRevision,tab.deck[0].printingId],['甲',1,'tw:1']);
+    assert.equal(await ws.submitWsModal(),true);
+    assert.deepEqual(api.calls[0],api.calls[1]);
+    assert.deepEqual([dm.currentDeckName.value,tab.baseRevision],['乙',2]);
+});
+
+for (const edited of [false,true]) test(`儲存中已見 v3，舊 v2 ACK 不可清走本機副本或再寫，後續修改=${edited}`, async t=>{
+    const gate=Promise.withResolvers(), sent=Promise.withResolvers();
+    const api=server(async (ack,n)=>{if(n===1){sent.resolve();await gate.promise;}});
+    const {ws,dm,localStorage}=studio(t,api.fetch);
+    await ws.setAccount({id:'甲'});
+    const a=await ws.openDeck(api.original);
+    dm.addToDeck({printingId:'sent'});
+    const saving=ws.saveCurrentDeck();await sent.promise;
+    if(edited) dm.addToDeck({printingId:'later'});
+    api.original.revision=3;assert.equal(await ws.loadWorkspace(),true);
+    gate.resolve();assert.equal(await saving,false);
+    assert.equal(api.calls.length,1);assert.equal(localStorage.length,1);
+    await ws.setAccount(null);await ws.setAccount({id:'甲'});
+    const reopened=dm.activeDeckTab.value;
+    assert.deepEqual([reopened.localId,reopened.dirty,reopened.syncError.revision,reopened.deck.at(-1).printingId],
+        [a.localId,true,3,edited?'later':'sent']);
+    assert.equal(await ws.openWsConflict(),true);assert.equal(await ws.submitWsModal(),true);
+    assert.equal(ws.localDrafts.value[0].document.lines.at(-1).printingId,edited?'later':'sent');
+});

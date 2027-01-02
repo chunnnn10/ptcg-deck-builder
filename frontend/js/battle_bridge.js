@@ -33,6 +33,7 @@
     // original flat rows support a name-only reference; Studio must never guess one.
     function legacyRows(rows) {
         if (!Array.isArray(rows)) throw Error();
+        const seen = new Map();
         return rows.map(row => {
             const weights = ['qty', 'count', 'quantity'].filter(k => Object.hasOwn(row, k)).map(k => {
                 const q = row[k];
@@ -42,8 +43,14 @@
             });
             if (new Set(weights).size > 1) throw Error();
             const instance = [row.uniqueId, row.instanceId, row.instance_id].some(id => id != null && id !== '');
-            return { ...row, printingId: identifier(row.printingId) || identifier(row.printing_id) ||
-                identifier(row.card_id) || identifier(row.id), count: instance ? 1 : weights[0] ?? 1 };
+            const printingId = identifier(row.printingId) || identifier(row.printing_id) || identifier(row.card_id) || identifier(row.id);
+            if (row.printingId && identifier(row.printing_id) && printKey(printingId) !== printKey(identifier(row.printing_id))) throw Error();
+            const count = instance ? 1 : weights[0] ?? 1;
+            const key = printingId ? printKey(printingId) : `legacy:${text(row.logical_card_key) || text(row.name) || text(row.card_name)}`;
+            const weighted = count > 1 && !(row.printingId && row.qty != null);
+            if (seen.has(key) && (weighted || seen.get(key))) throw Error();
+            seen.set(key, weighted);
+            return { ...row, printingId, count };
         });
     }
 
@@ -121,8 +128,9 @@
             // Older flat lists flagged unavailable printings as `missing:true`,
             // even when they carried an ID. Count these via the codec, but never
             // let one of these rows enter an outbound payload.
-            const list = Array.isArray(raw) && raw.some(c => c?.missing) ? raw.map(c =>
-                c?.missing ? {...c, missing:false, catalogMissing:true} : c) : raw;
+            const pending = c => c?.missing || c?.unresolved === true;
+            const list = Array.isArray(raw) && raw.some(pending) ? raw.map(c =>
+                pending(c) ? {...c, missing:false, unresolved:false, catalogMissing:true} : c) : raw;
             const decoded = codec ? codec.decode(list) : { cards: legacyRows(list), meta: {} };
             const extra = tab?.meta?.unresolved ?? [];
             if (!Array.isArray(extra)) return blocked('invalid');
@@ -148,7 +156,7 @@
         unresolved: ['尚有卡牌待核對', '請先核對卡牌及印刷編號。為免漏牌，未有帶入任何卡牌。'],
         stale: ['目前牌組已變更', '已停止轉交。請在目前分頁重新確認牌組。'],
         storage_error: ['未能使用本機儲存', '請允許此網站使用本機儲存，或騰出瀏覽器空間後再試。'],
-        cleanup: ['未能清除對戰暫存', '請在對戰大廳按「清除暫存」。使用共用裝置時，請先關閉對戰分頁。'],
+        cleanup: ['未能清除對戰暫存', '請關閉對戰分頁，核對瀏覽器儲存設定後再試。'],
         popup_blocked: ['未能開啟新分頁', '沒有帶入牌組。請允許此網站開啟彈出式視窗，再試一次。'],
         lobby: ['未能帶入牌組', '對戰大廳未有接收牌表。請檢查連線及對戰分頁後再試。'],
         timeout: ['等候時間過長', '已停止轉交。請檢查連線後再試，組牌器的內容不受影響。'],
@@ -362,6 +370,10 @@
                     if (storage.getItem(STORAGE_KEY) != null) throw Error();
                 } catch {
                     try { storage.setItem(STORAGE_KEY, 'null'); } catch { /* report below */ }
+                    // The receiver already rendered the deck. Revoke just that
+                    // selection too; this writer gets no native storage event.
+                    try { child.dispatchEvent(new child.StorageEvent('storage', { key: STORAGE_KEY, storageArea: storage })); }
+                    catch { /* report below */ }
                     throw 'cleanup';
                 }
             }

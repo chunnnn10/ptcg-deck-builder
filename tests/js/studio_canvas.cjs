@@ -142,3 +142,39 @@ test('Save As anchors undo and redo to the new filename without disabling later 
     d.undo(); assert.equal(tab.title, '校樣');
     d.redo(); assert.equal(tab.title, '定稿');
 });
+
+test('未解行重查失敗，舊卡面不能再覆蓋原文；成功重試和復原保留數量',async()=>{
+    const {d,requests}=manager();
+    const tab=d.openImportedDeckTab({meta:{unresolved:[{name:'原文',qty:3,note:'A'}]}});
+    const row=tab.meta.unresolved[0];
+    d.startPending(row);d.pendingEdit.value.id='x';
+    const lookup=async faces=>{const job=d.checkPending();requests.at(-1).reply(faces);await job;};
+    await lookup({x:face('x')});assert.equal(d.pendingEdit.value.face.printingId,'x');
+    await lookup({});assert.ok(d.pendingEdit.value.error);
+    d.finishPending(row);
+    assert.equal(tab.deck.length,0);assert.equal(tab.meta.unresolved[0],row);
+    await lookup({x:face('x')});d.finishPending(row);assert.equal(tab.deck.length,3);
+    d.undo();assert.equal(tab.meta.unresolved[0].note,'A');assert.equal(d.canvasTotal.value,3);
+});
+
+test('按印刷減量只改同地區別名，復原不會換地區',()=>{
+    const {d}=manager();
+    const original=['jp87','jp:jp87','tw:jp87'];
+    d.openImportedDeckTab({cards:original.map(id=>face(id))});
+    const first=d.deck.value[0];assert.equal(d.printCount(first),2);
+    d.removePrint(first);
+    assert.deepEqual(Array.from(d.deck.value,c=>c.printingId),['jp87','tw:jp87']);
+    d.undo();assert.deepEqual(Array.from(d.deck.value,c=>c.printingId),original);
+});
+
+test('核對回應有未配對標記或印刷欄位矛盾時，原文保持可還原',async()=>{
+    const {d,requests}=manager();
+    const tab=d.openImportedDeckTab({meta:{unresolved:[{name:'原文',qty:2}]}});
+    const row=tab.meta.unresolved[0];
+    d.startPending(row);d.pendingEdit.value.id='x';
+    for(const extra of [{unresolved:true},{printing_id:'y'},{catalogMissing:true}]){
+        const lookup=d.checkPending();requests.at(-1).reply({x:{...face('x'),...extra}});await lookup;
+        d.finishPending(row);
+        assert.equal(tab.deck.length,0);assert.equal(tab.meta.unresolved[0],row);
+    }
+});
