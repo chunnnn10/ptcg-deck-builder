@@ -48,7 +48,9 @@ def setUpModule():
                                  render_template=None, send_from_directory=None, url_for=None),
         'flask_login': SimpleNamespace(current_user=user, login_required=lambda f: f, login_user=None, logout_user=None),
         'werkzeug.utils': SimpleNamespace(secure_filename=None), 'security': SimpleNamespace(),
-        'config': SimpleNamespace(ROOT_DIR=str(ROOT), IMAGE_FOLDER='', JP_IMAGE_FOLDER=''), 'database': database,
+        # No local mirrors in this fixture: still exercise the actual image URL fallback.
+        'config': SimpleNamespace(ROOT_DIR=str(ROOT), IMAGE_FOLDER='', JP_IMAGE_FOLDER='',
+                                  local_image_name=lambda filename: ''), 'database': database,
         'models': SimpleNamespace(User=None), 'ai_settings': SimpleNamespace(),
         'services.ai_assistant.assistant': SimpleNamespace(get_assistant_job=None, run_assistant=None,
                                                            start_assistant_job=None),
@@ -437,22 +439,26 @@ class LegacyHooksTests(WiringCase):
     def test_legacy_and_network_matches_bind_exact_printings_through_deck_updater(self):
         self.seed(FIRE, ALT)
         self.sql("INSERT INTO id_mapping(external_variant_id,local_card_id) VALUES (11,'201')")
-        self.session.get.side_effect = None
-        self.session.get.return_value.status_code = 200
-        self.session.get.return_value.json.return_value = {'success': True, 'data': {
+        # Bind the budget stub at the resolver's import site. Other test
+        # modules may have loaded a separate copy of the transport.
+        get = self.enterContext(patch.object(resolver.update_http, 'request'))
+        get.return_value.status_code = 200
+        get.return_value.json.return_value = {'success': True, 'data': {
             'name_tw': ALT['name'], 'set_code': 'sv4a', 'set_no': '349'}}
         with patch.object(deck_updater, 'fetch_deck_from_api', return_value=[
                 {'variant_id': 11, '張數': 1}, {'variant_id': 12, '張数': 3}]):
             self.assertEqual(deck_updater.process_deck_detail('art'), 'new')
-        self.session.get.assert_called_once()
-        self.assertTrue(self.session.get.call_args.args[0].endswith('=12'))
+        self.session.get.assert_not_called()
+        get.assert_called_once_with(resolver.PTCGTW_CARD_API + resolver.PTCGTW_API_PARAMS + '12',
+                                    session=self.session, timeout=10, headers=resolver.DEFAULT_HEADERS)
         self.assertEqual(self.scalar('SELECT count FROM deck_search_index'), 4)
         self.sql('DELETE FROM id_mapping')
         self.assertIsNone(resolver.resolve_variant(self.db.cursor(), 11)['local_card_id'])
         for variant, expected in [(12, '101')]:
             hit = resolver.resolve_variant(self.db.cursor(), variant)
             self.assertEqual((hit['source'], hit['local_card_id']), ('identity_hub', expected))
-        self.session.get.assert_called_once()
+        get.assert_called_once()
+        self.session.get.assert_not_called()
 
     def test_provisional_promotion_relinks_alias_locale_and_logical(self):
         ident = self.hub.upsert_card_record({'card_id': 'prov_x', 'name': '暫名', 'set_code': 'NEW',

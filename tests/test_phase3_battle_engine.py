@@ -476,7 +476,8 @@ class AppWiringTests(unittest.TestCase):
     def test_app_registers_one_battle_blueprint_and_python_compiles(self):
         app = Mock()
         bp, main = object(), object()
-        stubs = {'flask': SimpleNamespace(Flask=lambda *a, **k: app, request=None),
+        stubs = {'flask': SimpleNamespace(Flask=lambda *a, **k: app, request=None,
+                                               Response=Mock(), abort=Mock(), send_file=Mock()),
                  'flask_login': SimpleNamespace(LoginManager=Mock()),
                  'routes': SimpleNamespace(main_bp=main), 'models': SimpleNamespace(User=None),
                  'battle_api': SimpleNamespace(battle_bp=bp), 'database': Mock(), 'config': Mock(FLASK_DEBUG=True)}
