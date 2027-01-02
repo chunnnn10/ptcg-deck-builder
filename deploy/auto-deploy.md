@@ -94,3 +94,20 @@ curl -sS http://127.0.0.1:5577/api/battle/demo-decks | python3 -c "import json,s
   in production.
 - The old GitHub Actions workflow that rsynced over SSH to the (now deleted)
   Singapore VPS was removed with this change.
+
+## Studio cut-over checks
+
+- Verify `APP_BASE_URL` is the public **HTTPS origin** for this host (no path,
+  user info, query or fragment), or set `SERVER_NAME=host[:port]` with HTTPS.
+  Verification/reset mail does not use the incoming Host or forwarded headers;
+  without a valid configured origin, **account mail will not be sent**. Share
+  links then use a relative path. Test with an operator-controlled mailbox.
+- Existing accounts and roles are not re-created. New signups are ordinary
+  users by default. For an **empty, access-restricted** installation only, set
+  `PTCG_ALLOW_FIRST_ADMIN=true` temporarily, start the web service without
+  public ingress, register and verify the operator, disable the flag and
+  recreate the web service with the same keys before opening public access.
+  If any account already exists the flag does not promote anyone.
+- Follow the [backup and restore guide](../docs/BACKUP_RESTORE.md). Verify an
+  actual restore in isolation, not just the archive read check. Confirm existing
+  catalogues, images and active user data survive before enabling the timer.

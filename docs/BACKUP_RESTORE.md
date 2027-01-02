@@ -1,80 +1,28 @@
-# DB 備份與恢復說明
+# 備份、回退與還原
 
-## 備份範圍（每日）
+**程式回退與資料還原是兩件事。** 先保留原庫、備份及切換後的新寫入。網站改版出錯而資料仍相容時，回退上一版應用映像，沿用現有資料庫。不要把昨日快照灌進仍有寫入的站點，也不要刪除資料表或使用 `CASCADE`。
 
-僅備份**用戶資料**四張表：
+## 三種格式不可混用
 
-- `users` — 帳號
-- `user_workspace` — 工作區（資料夾/牌組樹）
-- `user_workspace_timeline` — 工作區時間軸
-- `decks` — 用戶牌組
+|用途|位置／名稱|範圍與限制|
+|---|---|---|
+|上線前完整備份|主機 `data/backups/pre_deploy_*.dump`|`pg_dump -Fc` 完整**單庫**。自動部署先驗讀，成功後保留最近三份成功切換的快照；`pre_deploy_pending.dump` 是最近驗讀成功、尚未完成切換的快照，下次嘗試可能取代它。驗讀不代表已還原成功。|
+|應用程式每日快照|容器 `/app/data/backups/ptcg_user_data_workspace-010_*.sql.gz`|`backend/services/user_backup.py` v2、具校驗的六表資料（不是可直接送給 psql 的 SQL）。`ENABLE_USER_BACKUP` 啟用時預設 04:17 UTC，即香港 12:17；可設 `USER_BACKUP_HOUR`／`USER_BACKUP_MINUTE`。|
+|主機選用舊式 cron|`scripts/backup_user_data.sh`，預設 `/opt/ptcg/data/backups/ptcg_user_backup_workspace-010_*.sql.gz`|六表的 `pg_dump` SQL，包含表結構，不是應用程式快照。要求已運行的 `ptcg_db`、容器內的 `POSTGRES_USER` 和 `POSTGRES_DB`，任何一表缺失即失敗。原有四表舊檔不會變成六表。|
 
-**不備份**：`cards` / `jp_cards` / `processed_cards` / `imported_decks` /
-`deck_cards` / `deck_search_index` / `id_mapping` / `limitless_*` /
-`expansion_sets` — 全部可由爬蟲與對照表重建。
+六表是帳戶 `users`、工作區 `user_workspace`、歷史 `user_workspace_timeline`、分享 `decks`、發布版本 `deck_releases` 和重試紀錄 `workspace_requests`。六表快照不包含卡庫、來源任務、對戰或其他業務表，不能代替完整備份。生產 Compose 將主機部署目錄 `./data` 掛載至 `/app/data`。應用會清理超過七天的 `ptcg_user_data_*.sql.gz` 及 `ptcg_user_backup_*.sql.gz`；須在清理前把需要保留的檔案移至加密異機保管。另行安全保存本地圖片、其他持久檔、PostgreSQL 角色及原有密鑰設定；不可上傳至 Git 或公開目錄。
 
-## 自動排程（主要機制）
+### 手動建立應用快照
 
-`ptcg_web` 容器內的背景執行緒（`backend/services/user_backup.py`，
-由 `app.py` 啟動，受 `ENABLE_USER_BACKUP` 控制，預設開啟）：
-
-- 每日 **UTC 04:17**（= 台灣/新加坡 12:17）執行一次
-- 格式：`COPY public.<table> TO STDOUT` 純文字資料
-  （schema 由 `database.py init_db` 啟動時重建，故備份不含 CREATE TABLE）
-- 檔案：`/opt/ptcg/data/backups/ptcg_user_data_<UTC時間>.sql.gz`
-- 保留：最近 7 天（共用清理規則）
-
-容器日誌會出現：`>>> [User Backup] enabled, first run in XhYm ...` 與
-`>>> [User Backup] <UTC時間> UTC 備份完成：...`
-
-## 手動備份
+在已確認的目標站由有權限的運維執行；標準輸出只顯示結果。相同分鐘內再次執行可能替換同名檔，先保存已有快照。
 
 ```bash
-# 方式一：容器內（COPY 格式，與自動排程相同）
-docker exec ptcg_web python3 -c "import sys; sys.path.insert(0,'/app/backend'); from services.user_backup import run_backup; print(run_backup())"
-
-# 方式二：主機（pg_dump 完整格式，含 CREATE TABLE，需 root 權限）
-bash /opt/ptcg/scripts/backup_user_data.sh   # → ptcg_user_backup_<UTC時間>.sql.gz
+docker exec ptcg_web python -c "import sys; sys.path.insert(0,'/app/backend'); from services.user_backup import run_backup; ok,msg=run_backup(); print(msg if ok else 'Backup failed'); sys.exit(0 if ok else 1)"
 ```
 
-## 恢復
+### 還原演練：只用隔離空庫
 
-### COPY 格式（`ptcg_user_data_*.sql.gz`，自動排程產出）
-
-schema 由 init_db 自動重建，故只恢復資料：
-
-```bash
-# 1) 找出要恢復的備份檔
-ls -lt /opt/ptcg/data/backups/ptcg_user_data_*.sql.gz
-
-# 2) 在容器內執行恢復（會 TRUNCATE 四張表再匯入）
-docker exec ptcg_web python3 -c "
-import sys; sys.path.insert(0,'/app/backend')
-from services.user_backup import restore_backup
-print(restore_backup('/opt/ptcg/data/backups/ptcg_user_data_XXXXXXXXTXXXXZ.sql.gz'))"
-```
-
-### pg_dump 格式（`ptcg_user_backup_*.sql.gz`，主機手動產出）
-
-```bash
-# 1) 先刪除既有四張表（備份檔內含完整 CREATE TABLE，直接恢復會衝突）
-docker exec ptcg_db psql -U ptcg -d ptcg_db -c \
-  "DROP TABLE IF EXISTS users, user_workspace, user_workspace_timeline, decks CASCADE"
-
-# 2) 恢復（重啟 ptcg-web 讓 init_db 重建其他相依 schema）
-gunzip -c /opt/ptcg/data/backups/ptcg_user_backup_XXXXXXXXTXXXXZ.sql.gz \
-  | docker exec -i ptcg_db psql -U ptcg -d ptcg_db --set ON_ERROR_STOP=1
-docker restart ptcg_web
-```
-
-### 恢復後驗證
-
-```bash
-docker exec ptcg_db psql -U ptcg -d ptcg_db \
-  -c "SELECT count(*) FROM users" -c "SELECT count(*) FROM decks"
-```
-
-## 時區
-
-所有時間戳（備份檔名、`auto_update_runs`、log）統一為 **UTC**；
-排程時間 UTC 04:17 = 主機本地（Asia/Singapore, UTC+8）12:17。
+1. 暫停自動切換，在與正式站隔離的環境準備**獨立、空白** PostgreSQL 16 測試庫，備齊相同擴充、相符應用版本及 SQL 遷移。停用外部工作、發信和模型。核對主機、庫名和權限，另存原始備份及核對摘要。
+2. 完整 `.dump`：先用 `pg_restore --exit-on-error --file=/dev/null` 驗讀；再由運維對全新空庫用 `pg_restore --exit-on-error --single-transaction --no-owner --no-privileges` 還原。切勿指向線上連線，勿加 `--clean`。主機六表 SQL 只可在匹配的隔離環境檢查及匯入，依賴及其餘資料須另行核對。
+3. 應用快照：在已完成相符遷移、明確指向隔離空庫的測試容器內使用 `services.user_backup.restore_backup(path)`。函數先驗證格式、校驗和、文件和關聯，然後在交易內**取代目的庫六表**，並非合併工具。舊四表、未知格式或不完整檔必須拒絕；如需搶救，僅在匹配的舊版本副本處理，再經正常遷移驗證，不可自行補空表或略過校驗。
+4. 比對表筆數及內容、遷移摘要、角色、舊牌組版本與張數、分享可見性／撤回、重試不重複寫入，再模擬舊版與新版登入、讀寫及回退。若需正式還原，另排停寫窗口，先做現況完整備份、核對新增寫入及復原時間點，經授權後才切換。見 [自動部署](../deploy/auto-deploy.md)。
