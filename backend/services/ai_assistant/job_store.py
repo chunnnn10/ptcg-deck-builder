@@ -75,9 +75,39 @@ def _row_to_dict(row: Any) -> dict[str, Any] | None:
     }
 
 
+def _coach_prefix() -> str:
+    """Tag only Studio jobs with an opaque login scope, across web workers.
+
+    A login has its own random nonce. For old signed sessions use the presented
+    cookie without refreshing it: an AI POST must not reissue a logged-out cookie.
+    Neither value is persisted in the job or passed to the provider.
+    """
+    from flask import current_app, has_request_context, request, session
+    if not has_request_context():
+        return ''
+    nonce = session.get('_coach_login') or request.cookies.get(current_app.config['SESSION_COOKIE_NAME'])
+    if not nonce:
+        return ''
+    import hmac
+    key = current_app.secret_key
+    key = key.encode() if isinstance(key, str) else key
+    return hmac.digest(key, b'coach-login:' + nonce.encode(), 'sha256').hex()[:24] + '-'
+
+
+def cancel_login_jobs(user_id: str) -> None:
+    """Close this login's in-flight coach jobs, not other devices or saved results."""
+    scope = _coach_prefix()
+    if user_id and scope:
+        _update('', """
+            UPDATE ai_assistant_jobs SET status='cancelled', result=NULL, message='', error='',
+                                         updated_at=CURRENT_TIMESTAMP
+            WHERE user_id=%s AND kind='coach' AND status IN ('pending','running') AND id LIKE %s
+        """, (str(user_id), scope + '%'))
+
+
 def create_job(user_id: str, message: str, context: dict | None = None, kind: str = "chat") -> str:
-    """Create a pending job. Returns the job_id (uuid4 text), or '' on failure."""
-    job_id = str(uuid.uuid4())
+    """Create a pending job. Returns the opaque job_id, or '' on failure."""
+    job_id = (_coach_prefix() if kind == "coach" else "") + str(uuid.uuid4())
     conn = _connect()
     if not conn:
         return ""

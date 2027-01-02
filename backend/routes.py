@@ -924,6 +924,19 @@ def verify_email(token):
     return _account_result('暫時未能驗證帳戶', '請稍後重開電郵中的連結再試。', 500)
 
 
+def _end_coach_login():
+    # Stop before switching identity. A late browser cancellation would target
+    # the new login or return 401; logout itself must never depend on the AI DB.
+    from flask import session
+    try:
+        if current_user.is_authenticated:
+            from services.ai_assistant.job_store import cancel_login_jobs
+            cancel_login_jobs(current_user.id)
+    except Exception as exc:
+        logging.warning('Could not cancel active coach jobs: %s', type(exc).__name__)
+    session.pop('_coach_login', None)
+
+
 @main_bp.route('/api/auth/login', methods=['POST'])
 def login():
     try:
@@ -945,6 +958,10 @@ def login():
             if not user.is_verified:
                 return jsonify({'success': False, 'error': '帳號尚未驗證，請檢查您的 Email。'}), 401
 
+            from flask import session
+            if not current_user.is_authenticated or str(current_user.id) != str(user.id):
+                _end_coach_login()
+                session['_coach_login'] = uuid.uuid4().hex
             login_user(user)
             return jsonify({
                 'success': True,
@@ -966,6 +983,7 @@ def login():
 @main_bp.route('/api/auth/logout', methods=['POST'])
 @login_required
 def logout():
+    _end_coach_login()
     logout_user()
     return jsonify({'success': True})
 

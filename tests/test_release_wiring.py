@@ -103,3 +103,37 @@ class Wiring(unittest.TestCase):
         with patch.object(base.config, 'ALLOW_FIRST_ADMIN', True, create=True), ThreadPoolExecutor(2) as pool:
             self.assertEqual(sorted(pool.map(signup, ['first','second'])), ['admin','user'])
             self.assertEqual(signup('third'), 'user')
+
+    def test_login_switch_and_logout_cancel_only_active_work_of_this_session(self):
+        from services.ai_assistant import job_store
+        from werkzeug.security import generate_password_hash
+        self.sql('UPDATE users SET password_hash=%s', (generate_password_hash('synthetic-only'),))
+        self.sql('TRUNCATE ai_assistant_jobs')
+
+        def login(client, name):
+            response = client.post('/api/auth/login', json={'username':name,'password':'synthetic-only'})
+            self.assertEqual(response.status_code, 200)
+
+        def create(client, kind='coach'):
+            cookie = client.get_cookie('session')
+            with base.app.app.test_request_context('/', headers={'Cookie':'session='+cookie.value}):
+                job = job_store.create_job('a', 'queued', kind=kind)
+                self.assertTrue(job and len(job)<=64)
+                return job
+
+        # Exercise both an existing pre-upgrade cookie and freshly issued ones.
+        login(self.guest, 'alice')
+        old = create(self.alice)
+        active = create(self.guest)
+        job_store.set_running(active)
+        saved = create(self.guest)
+        job_store.set_done(saved, {'answer':'existing'})
+        plain = create(self.guest, 'chat')
+        self.assertEqual(self.alice.post('/api/auth/logout').status_code, 200)
+        self.assertEqual(job_store.get_job(old)['status'], 'cancelled')
+        self.assertEqual(job_store.get_job(active)['status'], 'running')
+        login(self.guest, 'bob')
+        self.assertEqual(job_store.get_job(active)['status'], 'cancelled')
+        self.assertIsNone(job_store.get_job(active)['result'])
+        self.assertEqual(job_store.get_job(saved)['result']['answer'], 'existing')
+        self.assertEqual(job_store.get_job(plain)['status'], 'pending')
