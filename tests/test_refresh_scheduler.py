@@ -185,6 +185,32 @@ class PostgresDispatch(Feeds, unittest.TestCase):
             cur.execute('SELECT * FROM auto_update_runs')
             self.assertEqual(len(cur.fetchall()), 4)
 
+    def test_release_admin_overview_distinguishes_empty_and_verified_batches(self):
+        from services.update_overview import overview
+
+        def scheduled():
+            return {job['pipeline']: job for job in overview()['jobs']}
+
+        initial = scheduled()
+        for pipeline, scope, count in [('limitless', 'decks:limitless', 0), ('card_db', 'cards:all', 1)]:
+            with self.subTest(pipeline=pipeline):
+                result = jobs.run(pipeline, scope, lambda: jobs.result(unchanged=count),
+                                  trigger_source='scheduled', slot_key=initial[pipeline]['due'])
+                job = scheduled()[pipeline]
+                self.assertEqual(job['status'], 'no_change')
+                self.assertEqual(job['run_id'], result['run_id'])
+                self.assertEqual(job['planned_count'], count)
+                self.assertTrue(job['last_success'])  # task timestamp, not a count of verified items
+
+        lease = self.coord.claim('jp_decks.daily', 'decks:shop', trigger_source='scheduled',
+                                 slot_key=initial['jp_decks.daily']['due'])
+        try:
+            job = scheduled()['jp_decks.daily']
+            self.assertEqual(job['run_id'], lease.run_id)
+            self.assertIsNone(job['planned_count'])  # not yet known, not an empty batch
+        finally:
+            self.coord.finish(lease, jobs.result(unchanged=1))
+
     def test_overview_persisted_status_separate_from_event_dates(self):
         from services.update_overview import overview
         self.assertEqual(len(overview()['jobs']), 5)

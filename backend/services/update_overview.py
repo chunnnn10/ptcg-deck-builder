@@ -16,7 +16,7 @@ def _local(value, zone):
 
 
 def _job(conn, pipeline, enabled, slot, zone):
-    last = _db.one(conn, '''SELECT status,slot_key,created_at,started_at,finished_at,attempt,retry_at,
+    last = _db.one(conn, '''SELECT run_id,planned_count,status,slot_key,created_at,started_at,finished_at,attempt,retry_at,
             committed_inserted,committed_updated,verified_unchanged,failed_count,quarantined_count,
             pending_count,error_message,cancel_requested_at FROM update_job_runs
             WHERE pipeline=%s AND trigger_source='scheduled' ORDER BY created_at DESC LIMIT 1''', pipeline)
@@ -29,7 +29,8 @@ def _job(conn, pipeline, enabled, slot, zone):
     active = last['status'] in jobs.ACTIVE
     if enabled and (active or last['slot_key'] == slot):
         job['status'] = 'cancelling' if active and last['cancel_requested_at'] else last['status']
-    job.update(last_status=last['status'], last_attempt=_local(last['started_at'] or last['created_at'], zone),
+    job.update(run_id=last['run_id'], planned_count=None if active else last['planned_count'],
+               last_status=last['status'], last_attempt=_local(last['started_at'] or last['created_at'], zone),
                attempt=last['attempt'], changed=last['committed_inserted'] + last['committed_updated'],
                unchanged=last['verified_unchanged'], failed=last['failed_count'] + last['quarantined_count'],
                pending=last['pending_count'], error=(last['error_message'] or '')[:240],

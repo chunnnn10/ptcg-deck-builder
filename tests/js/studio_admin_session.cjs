@@ -101,3 +101,18 @@ test('空批次不當作已成功同步；缺項、空字串、負數與明確�
     assert.deepEqual(Object.values(job.metrics),[0,'未知','未知','未知']);
     assert.ok(center.sources.every(source=>source.value==='未知'));
 });
+
+test('release_admin：上次空批不能遮蓋今次等候派工或失敗；已核實無變動仍算完成',async t=>{
+    const {center,respond} = setup(t);
+    await respond(summaryPath,{overview:{jobs:[
+        {pipeline:'limitless',status:'waiting',last_status:'no_change',planned_count:0},
+        {pipeline:'jp_decks.daily',status:'failed',planned_count:0,run_id:'retry-shop'},
+        {pipeline:'card_db',status:'no_change',planned_count:1,unchanged:1}
+    ]}});
+    assert.equal(center.displayedJobs.length,2);
+    const [waiting,failed] = center.displayedJobs;
+    assert.match(waiting.details[0],/尚未派工/);
+    assert.match(failed.details[0],/核對錯誤/);
+    assert.equal(failed.id,'retry-shop');
+    assert.equal(center.sources[0].job.tone,'complete');
+});

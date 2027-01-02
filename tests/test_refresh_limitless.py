@@ -198,6 +198,29 @@ class PostgresRefreshTests(unittest.TestCase):
         self.hints.assert_not_called()
         return result
 
+    def test_release_admin_missing_jp_catalogue_only_skips_translation(self):
+        from services.limitless_decks import repository
+        lookup = repository.find_local_tw_card_row_by_name
+        with closing(base.database.get_db_connection()) as conn, conn.cursor() as cur:
+            cur.execute("""SET LOCAL search_path = pg_temp;
+                CREATE TEMP TABLE cards (LIKE public.cards INCLUDING DEFAULTS);
+                CREATE TEMP TABLE limitless_card_mapping (jp_name text, en_name text);
+                INSERT INTO cards(card_id,card_type,name) VALUES ('101','Trainer','合成測試卡')""")
+            self.assertFalse(repository._db.has_table(conn, 'jp_cards'))
+            with patch.object(repository, '_fetch_tw_names', return_value=['合成測試卡']) as hints:
+                self.assertIsNone(lookup(cur, 'unmapped', 'trainer', use_tcgdex=False))
+                self.assertEqual(lookup(cur, '合成測試卡', 'trainer', use_tcgdex=True)['card_id'], '101')
+                hints.assert_not_called()
+                hit = lookup(cur, 'unmapped', 'trainer', use_tcgdex=True)
+                hints.assert_called_once_with('unmapped')
+                self.assertEqual(hit['card_id'], '101')
+
+                cur.execute("""CREATE TEMP TABLE jp_cards (LIKE public.jp_cards INCLUDING DEFAULTS);
+                    INSERT INTO jp_cards(card_id,card_type,name,chinese_name)
+                    VALUES ('jp101','Trainer','翻訳テスト','合成測試卡')""")
+                self.assertEqual(lookup(cur, '翻訳テスト', 'trainer', use_tcgdex=False)['card_id'], '101')
+                hints.assert_called_once_with('unmapped')
+
     def test_daily_after_filter_both_regions_new_before_stale_and_missing_catalogues(self):
         first = self.batch(False)
         self.assertTrue(first['success'], first)

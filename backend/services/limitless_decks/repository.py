@@ -817,22 +817,22 @@ def find_local_tw_card_row_by_name(cursor, card_name: str | None, section: str |
     if row:
         return row
 
-    if not _db.has_table(cursor.connection, 'jp_cards'):
-        return None
-    cursor.execute(
-        """
-        SELECT chinese_name
-        FROM jp_cards
-        WHERE name = ANY(%s)
-          AND COALESCE(chinese_name, '') <> ''
-        ORDER BY
-            CASE WHEN COALESCE(image_file, '') <> '' THEN 0 ELSE 1 END,
-            card_id DESC
-        LIMIT 5
-        """,
-        (names,),
-    )
-    chinese_names = _unique_names(*[r.get("chinese_name") for r in cursor.fetchall()])
+    chinese_names = []
+    if _db.has_table(cursor.connection, 'jp_cards'):
+        cursor.execute(
+            """
+            SELECT chinese_name
+            FROM jp_cards
+            WHERE name = ANY(%s)
+              AND COALESCE(chinese_name, '') <> ''
+            ORDER BY
+                CASE WHEN COALESCE(image_file, '') <> '' THEN 0 ELSE 1 END,
+                card_id DESC
+            LIMIT 5
+            """,
+            (names,),
+        )
+        chinese_names = _unique_names(*[r.get("chinese_name") for r in cursor.fetchall()])
     lookup_names = tw_name_candidates(*chinese_names, mapped_tw)
     if lookup_names:
         params = [lookup_names]

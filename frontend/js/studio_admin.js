@@ -89,12 +89,13 @@ function useAdminCenter(ctx) {
         const issue = blocked || ['partial', 'failed', 'cancelled'].includes(state) || job.error || job.retry_at ||
             count(job.failed) > 0 || count(job.pending) > 0;
         const active = ['queued', 'running', 'cancelling'].includes(state);
-        const done = ['succeeded', 'no_change'].includes(state) && job.planned_count !== 0;
+        const success = ['succeeded', 'no_change'].includes(state);
+        const done = success && job.planned_count !== 0;
         const tone = issue ? 'attention' : active ? 'active' : done ? 'complete' : 'neutral';
         // Don't echo exception text, raw logs, unknown holder ids or upstream URLs.
         let note = '';
         if (blocked) note = job.blocked_by === 'card_db' ? '等候官方卡庫放行' : '派工受阻，原因待查';
-        else if (job.planned_count === 0) note = '本批沒有計劃處理的項目';
+        else if (success && job.planned_count === 0) note = '本批沒有計劃處理的項目';
         else if (count(job.failed) > 0) note = `失敗或隔離 ${job.failed} 項`;
         else if (count(job.pending) > 0) note = `待處理 ${job.pending} 項`;
         else if (job.error || state === 'failed') note = '請到來源工具核對錯誤';
