@@ -49,10 +49,15 @@ function saveSpeed(val) {
     }
 }
 
+let login = new AbortController();
 async function request(url, body) {
+    // initLobby separately handles a login change during its three startup reads.
+    const scoped = url.startsWith(`${API}/matches`) || url.startsWith('/api/deck/') || body !== undefined;
+    const signal = scoped ? login.signal : undefined;
     let response, data;
     try {
-        response = await fetch(url, body === undefined ? { cache: 'no-store' } : {
+        response = await fetch(url, body === undefined ? { cache: 'no-store', signal } : {
+            signal,
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify(body),
@@ -61,6 +66,7 @@ async function request(url, body) {
     } catch {
         throw new Error('未能讀取伺服器回應，請檢查連線並重新整理。');
     }
+    if (signal?.aborted) throw new Error('登入狀態已變更。');
     if (!response.ok) {
         if (url.startsWith('/api/deck/')) {
             throw new Error('未能載入組牌器牌組，請檢查分享碼及存取權限。');
@@ -104,13 +110,14 @@ $('export').onclick = () => {
 
 $('load-replay').onclick = () => $('replay-file').click();
 $('replay-file').onchange = (event) => run(async () => {
+    const scope = login;
     const file = event.target.files[0];
     event.target.value = '';
     $('file-result').textContent = '';
     if (!file) return;
     let data;
     try { data = JSON.parse(await file.text()); } catch { throw new Error('請選擇有效的重播 JSON 檔案。'); }
-    await verifyReplayData(data, $('file-result'));
+    if (scope === login) await verifyReplayData(data, $('file-result'));
 });
 
 let match, ui, lastSetup, botTimer;
@@ -129,6 +136,25 @@ function showLobby() {
     $('stage').hidden = true;
     $('lobby').hidden = false;
     $('resume').hidden = !match;
+}
+function forgetPreviousLogin() {
+    const hadSession = !!(match || lastSetup);
+    login.abort();
+    login = new AbortController();
+    match = ui = lastSetup = null;
+    showLobby();
+    $('redeal-btn').hidden = true;
+    // Hiding the stage alone leaves the previous hand, prompts and callbacks in the DOM.
+    for (const id of ['plane', 'tags', 'profiles', 'opponent-hand', 'hint', 'turn-banner', 'resources',
+        'action-dock', 'ai-bubble', 'announcer', 'toast', 'verification', 'file-result', 'modal-error']) {
+        $(id).replaceChildren();
+    }
+    $('hand').firstElementChild.replaceChildren();
+    $('notice').replaceChildren();
+    if (hadSession) {
+        $('notice').textContent = '登入狀態已變更，請重新選擇牌組。';
+        $('notice').hidden = false;
+    }
 }
 function showExpiredNotice(message) {
     pause();
@@ -152,12 +178,14 @@ function showExpiredNotice(message) {
 }
 async function run(task) {
     if (busy) return;
+    const scope = login;
     busy = true;
     document.body.setAttribute('aria-busy', 'true');
     $('notice').hidden = $('modal-error').hidden = true;
     try {
         await task();
     } catch (error) {
+        if (scope !== login) return;
         if (error.status === 404 && error.code === 'not_found') {
             showExpiredNotice(error.message);
         } else {
@@ -291,6 +319,7 @@ function render(next, { start, command } = {}) {
 }
 function startNewMatch(redeal = false) {
     run(async () => {
+        if (redeal && !lastSetup) throw new Error('請重新選擇牌組。');
         const mode = currentMode();
         const data = redeal ? { ...lastSetup } : {
             mode, deck1: buildDeckSpec(1), deck2: buildDeckSpec(2), first_player: $('first-player').value,
@@ -402,4 +431,4 @@ for (const b of document.querySelectorAll('#speed-control button')) b.onclick = 
 $('motion-check').checked = reduced.matches;
 preferences();
 saveSpeed(aiSpeed);
-run(() => initLobby(request, run));
+run(() => initLobby(request, run, forgetPreviousLogin));

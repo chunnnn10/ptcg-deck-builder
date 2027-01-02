@@ -446,3 +446,50 @@ test('接收後無法移除暫存，不可把失敗的轉交當作已選牌組',
     assert.equal(await p.evaluate(k=>JSON.parse(localStorage.getItem(k)),key),null);
     assert.equal(await p.evaluate(()=>v.deck.length),60);
 });
+
+test('換戶清除舊牌表、手牌及重抽設定；同戶正常重抽的遲到回應不會重開舊局', async t => {
+    const {execFileSync} = require('node:child_process');
+    const cards = [{printing_id: 'tw:1008', count: 4}, {printing_id: 'demo:energy::basic::fire', count: 56}];
+    const sample = JSON.parse(execFileSync('python3', ['-B', '-S', '-c', `
+import json, sys
+from backend.battle_engine import CardCatalog, build_demo_decks
+from backend.battle_api import BattleMatchService, InMemoryMatchStore
+cat = CardCatalog.from_real_cards_json('backend/eval/fixtures/real_cards.json')
+service = BattleMatchService(store=InMemoryMatchStore())
+service._apply_loaded(cat, build_demo_decks(cat), {'source':'fixture'})
+print(json.dumps(service.create_match(dict(mode='solo_practice', deck1=dict(cards=json.load(sys.stdin)), seed=1))))
+`], {cwd: path.dirname(root), input: JSON.stringify(cards), encoding:'utf8'}));
+    const p = await editor(t), ctx = p.context(), calls = [];
+    const held = Promise.withResolvers();
+    await ctx.route('**/api/battle/workspace-decks', r => r.fulfill({json:{authenticated: true, username: '測試戶',
+        decks: [{source: 'workspace', id: 'private', name: '私人牌表', cards, card_count: 60, playable: true}]}}));
+    await ctx.route('**/api/battle/matches', async r => {
+        calls.push(r.request().postDataJSON());
+        if (calls.length === 2) await held.promise;
+        await r.fulfill({json:sample});
+    });
+    await ctx.route('**/images/*', r => r.fulfill({status:204}));
+    const lobby = await ctx.newPage();
+    await lobby.goto(origin + '/battle'); await waitReady(lobby);
+    await lobby.locator('#source-tabs-1 [data-source="workspace"]').click();
+    await lobby.locator('[value=solo_practice]').check({force:true});
+    await lobby.locator('#seed').fill('1');
+    await lobby.locator('#start').click();
+    await lobby.locator('#modal[open]').waitFor(); await lobby.keyboard.press('Escape');
+    await lobby.locator('#modal[open]').waitFor({state:'hidden'});
+    assert.deepEqual(calls[0].deck1, {cards});
+    await Promise.all([lobby.waitForRequest('**/api/battle/matches'), lobby.locator('#redeal-btn').click()]);
+    try {
+        await p.evaluate(() => localStorage.setItem('ptcg.identity.changed', 'another'));
+        await lobby.locator('#lobby:visible').waitFor({timeout:6000});
+    } finally { held.resolve(); }
+    await lobby.locator('body:not([aria-busy])').waitFor();
+    assert.deepEqual(calls[1].deck1, {cards});
+    assert.equal(await lobby.locator('#resume:visible,#stage:visible,#redeal-btn:visible,dialog[open],.hand-tray > *,#choices > *').count(), 0);
+    await assert.rejects(readSpec(lobby), /選擇一副雲端牌組/);
+    assert.doesNotMatch(await lobby.locator('body').textContent(), /私人牌表|測試戶/);
+    await lobby.evaluate(() => document.getElementById('redeal-btn').click());
+    await lobby.locator('body:not([aria-busy])').waitFor();
+    assert.match(await lobby.locator('#notice').textContent(), /重新選擇牌組/);
+    assert.equal(calls.length, 2);
+});

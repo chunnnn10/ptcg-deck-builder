@@ -74,7 +74,7 @@ function renderSeat(n) {
         area.id = `custom${n}`;
         area.placeholder = '貼上 60 張牌的文字牌表或 JSON（至少 1 隻基礎寶可夢）';
         area.value = st.customText;
-        area.oninput = () => { st.customText = area.value; st.fromShare = false; };
+        area.oninput = () => { st.customText = area.value; };
         const code = el('input');
         code.placeholder = '6 位分享碼或連結';
         code.value = st.shareCode;
@@ -123,7 +123,8 @@ function renderSeat(n) {
         const pending = unimplementedCount(d);
         if (pending) info.append(el('span', 'support-note', `含 ${pending} 張未實裝效果卡，仍可開局`));
         choose.append(cover, info);
-        wrap.append(choose, button('查看牌表', () => browse(name, d.cards), 'deck-list-btn'));
+        wrap.append(choose);
+        if (d.cards?.length) wrap.append(button('查看牌表', () => browse(name, d.cards), 'deck-list-btn'));
         list.append(wrap);
     }
     body.append(list);
@@ -145,19 +146,20 @@ function checkedJSON(raw, shared = false) {
     return { spec: lines ? raw : rows, cards };
 }
 
-export async function initLobby(request, run) {
+export async function initLobby(request, run, onAccountChange) {
     let identityChanged = false;
     window.addEventListener('storage', e => {
         if (e.key === 'ptcg.identity.changed' || e.key === null ||
             (e.key === BRIDGE_KEY && e.oldValue == null && e.newValue === 'null')) {
             identityChanged = true;
+            onAccountChange?.();
             if (!demoDecks) return;
             cloudDecks = cloudDecks.filter(d => d.source === 'public_deck');
             $('auth-pill').textContent = '';
             $('auth-pill').hidden = true;
             for (const st of seatState.slice(1)) {
-                if (st.fromShare) st.customText = '';
-                st.shareCode = '';
+                st.customText = st.shareCode = '';
+                st.cloudKey = null;
             }
             if (!$('lobby').hidden) clearPrompt();
             updateBridge();
@@ -208,7 +210,6 @@ export async function initLobby(request, run) {
         }
         if (customText.trim() && !confirm('以分享牌表取代已輸入的內容？')) return;
         area.value = st.customText = JSON.stringify(data.document ?? data.deck, null, 2);
-        st.fromShare = true;
     });
     for (const n of [1, 2]) {
         const seat = seatState[n];
@@ -244,6 +245,7 @@ export function buildDeckSpec(n) {
     if (st.source === 'workspace') {
         const chosen = cloudDecks.find((d) => d.cloudKey === st.cloudKey);
         if (!chosen) throw new Error(`請為 P${n} 選擇一副雲端牌組，或改選示範牌組。`);
+        if (chosen.playable === false) throw new Error(chosen.validation_note || '請先在組牌器核對牌組。');
         return { cards: chosen.cards };
     }
     const text = st.customText.trim();
