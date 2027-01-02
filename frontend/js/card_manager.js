@@ -12,7 +12,8 @@ function useCardManager(deckHandlers) {
     const catalogId = row => {
         if (!row || [row.printingId, row.printing_id, row.card_id, row.id].every(value => value == null || !String(value).trim())) return '';
         const id = pid(row);
-        return row.card_id == null || [id, rawId(row)].includes(String(row.card_id)) ? id : '';
+        return [row.printingId, row.printing_id, row.card_id].every(value => value == null ||
+            ((typeof value === 'string' || Number.isSafeInteger(value)) && [id, rawId(row)].includes(String(value)))) ? id : '';
     };
     // DeckV2 只保留 printingId。日版舊庫偶有不帶 jp 的卡號，不可於重開時變成繁中卡。
     const catalogCard = (row, language) => {

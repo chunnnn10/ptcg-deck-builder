@@ -14,8 +14,8 @@ function useIOManager(deck, addToDeck, currentDeckName, workspaceAPI = null) {
         if (!Array.isArray(rows)) throw new Error("回應的清單格式不正確。請重新載入。");
         return rows;
     };
-    const request = async (url, signal, body) => {
-        const response = await fetch(url, body === undefined ? { signal, cache: "no-store" } : {
+    const request = async (url, signal, body, readOptions) => {
+        const response = await fetch(url, body === undefined ? { signal, cache: "no-store", ...readOptions } : {
             signal, method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body)
         });
         const status = response.status;
@@ -29,7 +29,8 @@ function useIOManager(deck, addToDeck, currentDeckName, workspaceAPI = null) {
         } catch {
             throw new Error(`無法讀取伺服器回應（HTTP ${status}）。請檢查連線或重新登入。`);
         }
-        if (response.ok === false || status >= 400 || data?.success === false || !(Array.isArray(data) || data?.success === true || data?.tournaments || data?.tournament || data?.deck || data?.resolution_stats || data?.users)) {
+        if (response.ok === false || status >= 400 || data?.error || (data?.success !== undefined && data.success !== true) ||
+            !(Array.isArray(data) || data?.success === true || data?.tournaments || data?.tournament || data?.deck || data?.resolution_stats || data?.users)) {
             throw new Error(data?.error || `讀取失敗（HTTP ${status}）。`);
         }
         return data;
@@ -134,6 +135,14 @@ function useIOManager(deck, addToDeck, currentDeckName, workspaceAPI = null) {
     });
 
     const printingId = card => codec ? codec.printingId(card) : String(card.card_id || "");
+    // 即時中文對照不可使用舊檔的檔名推斷，亦不能把賽事資料的行號當作卡號。
+    const validTwPrint = row => {
+        if (!row || row.missing || (row.language && row.language !== 'tw')) return false;
+        const id = printingId(row), raw = id.replace(/^(tw|prov):/, '');
+        const ids = [row.printingId, row.printing_id, row.card_id].filter(v => v != null);
+        return !!raw && !/^(jp|en:)/.test(id) && ids.length > 0 && ids.every(v =>
+            (typeof v === 'string' || Number.isSafeInteger(v)) && [id, raw].includes(String(v)));
+    };
     const cardName = card => card.name || card.card_name || printingId(card);
     const quantity = value => {
         const n = typeof value === "string" && /^\d+$/.test(value) ? Number(value) : value;
@@ -141,16 +150,20 @@ function useIOManager(deck, addToDeck, currentDeckName, workspaceAPI = null) {
         return n;
     };
     const sumQty = rows => rows.reduce((n, row) => n + quantity(row.qty), 0);
+    const rowQty = (row, message) => {
+        const counts = ["qty", "count", "quantity"].filter(key => key in row).map(key => quantity(row[key]));
+        if (new Set(counts).size !== 1) throw new Error(message);
+        return counts[0];
+    };
     const missingLine = row => {
         if (!row || typeof row !== "object" || Array.isArray(row)) throw new Error("未解行格式不正確。");
-        const counts = ["qty", "count", "quantity"].filter(key => key in row).map(key => quantity(row[key]));
-        if (new Set(counts).size !== 1) throw new Error("未解行缺少張數或張數互相矛盾。");
+        const qty = rowQty(row, "未解行缺少張數或張數互相矛盾。");
         const name = row.name_tw || row.jp_name || row.name_jp || row.card_name || row.name || row.variant_id || row.card_id;
         if (!(typeof name === "string" && name.trim()) && !Number.isSafeInteger(name)) throw new Error("未解行缺少卡名或來源編號。");
         const code = row.jp_code || [row.set_name, row.set_no].filter(Boolean).join(" ") || row.variant_id;
         const reason = row.reason || row.match_error;
         return {
-            name: String(name), qty: counts[0],
+            name: String(name), qty,
             ...(code && { code: String(code) }), ...(reason && { reason: String(reason) })
         };
     };
@@ -200,6 +213,17 @@ function useIOManager(deck, addToDeck, currentDeckName, workspaceAPI = null) {
         if (report.structure_ok === false) throw new Error("牌表結構不正確。" + validationMessages(report).join("；"));
         if (report.total_cards != null && report.total_cards !== sumQty(doc.lines) + sumQty(doc.unresolved)) {
             throw new Error("規則核對的張數與原表不符，請檢查來源。");
+        }
+        if (report.lines != null) {
+            const remaining = new Map([["", sumQty(doc.unresolved)]]);
+            for (const {printingId, qty} of doc.lines) remaining.set(printingId, (remaining.get(printingId) || 0) + qty);
+            for (const row of asArray(report.lines)) {
+                if (!remaining.has(row?.printingId) || !Number.isSafeInteger(row.qty) || row.qty <= 0) {
+                    throw new Error("規則核對的印刷或張數與原表不符。");
+                }
+                remaining.set(row.printingId, remaining.get(row.printingId) - row.qty);
+            }
+            if ([...remaining.values()].some(n => n !== 0)) throw new Error("規則核對的印刷或張數與原表不符。");
         }
         warnings.push(...validationMessages(report));
         return report;
@@ -414,6 +438,7 @@ function useIOManager(deck, addToDeck, currentDeckName, workspaceAPI = null) {
                 try { hydrated = await hydrateImport(job, cards); }
                 catch (e) {
                     retryCheck = true;
+                    cards = cards.map(card => ({ ...card, catalogMissing: true }));
                     warnings.push(`未能補齊卡面，保留原印刷 ID 待核：${errorText(e)}`);
                 }
                 if (!stillImporting(job)) return;
@@ -429,6 +454,7 @@ function useIOManager(deck, addToDeck, currentDeckName, workspaceAPI = null) {
                     if (renamed.size) warnings.push(`卡名不同，已按印刷 ID 配對：${[...renamed].join("、")}`);
                     cards = hydrated;
                     const unknown = cards.filter(card => card.catalogMissing);
+                    retryCheck = !!unknown.length;
                     if (unknown.length) warnings.push(`卡庫未能確認 ${unknown.length} 張，保留原印刷 ID 待核：${[...new Set(unknown.map(printingId))].join("、")}`);
                 }
             }
@@ -444,14 +470,14 @@ function useIOManager(deck, addToDeck, currentDeckName, workspaceAPI = null) {
             line.unverified = !!card.catalogMissing;
             offset += line.qty;
         }
-        job.report = report;
+        job.report = retryCheck ? null : report;
         job.payload = { source, title, cards, meta };
-        importError.value = targetIssue(job, job.payload);
+        importError.value = retryCheck && job.mode !== "new" ? "未能完成核對，請重新核對或改用新分頁。" : targetIssue(job, job.payload);
         importMissingNotice.value = {
             title, source, lines, importedCount: cards.length, missing, missingCount, total,
             target: targetLabel(job), previous: importTabCount.value, blocked: !!importError.value,
             needsClear: !!(importTabCount.value && (missingCount || activeTab()?.meta?.unresolved?.length)),
-            origin: importView.value.origin, pendingConfirm: true, warnings, valid: !missingCount && report?.ok === true, retryCheck,
+            origin: importView.value.origin, pendingConfirm: true, warnings, valid: !retryCheck && !missingCount && report?.ok === true, retryCheck,
             visibleLines: 60, visibleMissing: 20, visibleWarnings: 10
         };
         stopWaiting(job);
@@ -556,6 +582,7 @@ function useIOManager(deck, addToDeck, currentDeckName, workspaceAPI = null) {
     // Keep existing search results usable. The new review thumbnails are
     // local only; no third-party fallback is attempted on either screen.
     const importArt = (card, search = false) => {
+        if (card?.catalogMissing) return "";
         const url = card?.image_url;
         if (typeof url !== "string") return "";
         if (search && /^https:\/\//i.test(url)) return url;
@@ -647,7 +674,7 @@ function useIOManager(deck, addToDeck, currentDeckName, workspaceAPI = null) {
                 if (!stillImporting(job)) return;
                 const distinct = new Map();
                 for (const card of asArray(results)) {
-                    if (!printingId(card) || !(card.name || card.card_name) || card.missing) throw new Error(`「${row.name}」的搜尋結果缺少卡名或印刷 ID，請重試。`);
+                    if (!validTwPrint(card) || !(card.name || card.card_name)) throw new Error(`「${row.name}」的搜尋結果缺少卡名或印刷 ID 不符，請重試。`);
                     distinct.set(printingId(card), card);
                 }
                 const matches = [...distinct.values()];
@@ -812,7 +839,7 @@ function useIOManager(deck, addToDeck, currentDeckName, workspaceAPI = null) {
     };
 
     // 日碼和 Limitless 現行 API 回逐張實例；只有明確的數量行才用 lines 模式。
-    const externalDeck = (data, source, ref, title, origin, total) => {
+    const externalDeck = (data, source, ref, title, origin, total, preview) => {
         if (data.read_only || data.raw_content != null) throw new Error("這份牌表只可讀取，不能匯入。");
         if (total != null && data.total_count != null && total !== data.total_count) throw new Error("來源張數不符，請重新載入。");
         total ??= data.total_count;
@@ -823,10 +850,8 @@ function useIOManager(deck, addToDeck, currentDeckName, workspaceAPI = null) {
         const hasQty = row => ["count", "qty", "quantity"].some(key => key in row);
         const lines = rows.length > 0 && rows.every(hasQty);
         if (!lines && rows.some(hasQty)) throw new Error("牌表混合了數量行和逐張記錄，無法確認張數。");
+        if (rows.some(row => !validTwPrint(row))) throw new Error("回應缺少中文印刷 ID 或編號不符，不能以牌表行號代替。");
         if (source === "limitless") {
-            if (rows.some(row => row.missing || !(row.printingId || row.card_id || row.printing_id))) {
-                throw new Error("Limitless 回應缺少印刷 ID，不能以牌表行號代替。");
-            }
             rows = rows.map(row => ({ ...row, id: row.card_id || row.printingId || row.printing_id }));
         }
         let cards;
@@ -839,6 +864,21 @@ function useIOManager(deck, addToDeck, currentDeckName, workspaceAPI = null) {
             cards = rows.map((card, i) => ({ ...card, uniqueId: `${batch}-${i}` }));
         }
         if (data.imported_count != null && data.imported_count !== cards.length) throw new Error("回應的可匯入張數不符，請重新載入。");
+        if (preview?.length) {
+            // 未配對行可在匯入時補回，已預覽的中文印刷則不可減少或被同名異畫取代。
+            const available = new Map();
+            for (const card of cards) {
+                const id = printingId(card).replace(/^tw:/, '');
+                available.set(id, (available.get(id) || 0) + 1);
+            }
+            for (const row of preview) {
+                if (row.missing || !(row.card_id || row.printingId || row.printing_id)) continue;
+                const id = printingId(row).replace(/^tw:/, '');
+                const left = (available.get(id) || 0) - rowQty(row, "預覽張數不符，請重新載入牌表。");
+                if (!validTwPrint(row) || left < 0) throw new Error("中文印刷或張數已變更，請重新載入牌表。");
+                available.set(id, left);
+            }
+        }
         const warnings = [];
         if (data.fallback_count) warnings.push(`${data.fallback_count} 行採用後備對照，請核對中文印刷。`);
         return { source, title, cards, warnings, origin, total, meta: {
@@ -868,6 +908,9 @@ function useIOManager(deck, addToDeck, currentDeckName, workspaceAPI = null) {
         publicDecks.value = [];
         if (showDeckLibrary.value) return searchPublicDecks();
     };
+    // 登入時沿用帳戶配額，並要求伺服器拒絕已切換的 cookie。訪客不借用別頁的登入。
+    const shareOptions = account => account == null ? { credentials: 'omit' } :
+        { headers: { 'X-Workspace-Account': encodeURIComponent(account) } };
     const loadPublicDeck = (code, { form = false, listed = false } = {}) => stageImport("public", async job => {
         const id = String(code ?? "").trim();
         // 六碼交伺服器按原碼優先、不歧義才忽略大小寫。只有列表中確實存在的舊鍵可原樣載入。
@@ -877,13 +920,21 @@ function useIOManager(deck, addToDeck, currentDeckName, workspaceAPI = null) {
         const entry = listed && publicDecks.value.find(row => row.id === id);
         if (listed && !entry) throw new Error("牌組已不在清單內，請重新載入。");
         importView.value.origin = `分享碼 ${id}`;
-        const data = await request(`/api/deck/${encodeURIComponent(id)}`, job.task.signal);
+        const account = workspaceAPI?.getAccountId?.();
+        const data = await request(`/api/deck/${encodeURIComponent(id)}`, job.task.signal, undefined, shareOptions(account));
         if (!stillImporting(job)) return;
+        if (data.is_public !== undefined && ![true, 1].includes(data.is_public)) {
+            if (![false, 0].includes(data.is_public) || listed || account == null || !String(account).trim() ||
+                data.owner_id == null || String(data.owner_id) !== String(account) || account !== workspaceAPI.getAccountId()) {
+                throw new Error("私人分享只限原帳戶讀取，請重新核對登入狀態。");
+            }
+            job.options.sourceCurrent = () => account === workspaceAPI.getAccountId();
+        }
         if (data.read_only || data.raw_content != null) throw new Error(`這份分享只可讀取，不能匯入（${data.classification || "內容待核"}）。`);
         if (data.id && data.id !== id && (!/^[a-z0-9]{6}$/i.test(id) || data.id.toUpperCase() !== id.toUpperCase())) {
             throw new Error("回應的分享碼不符。");
         }
-        if (entry && (data.is_public === false || (entry.release_id && entry.release_id !== data.release_id) ||
+        if (entry && ((data.id && entry.id !== data.id) || (entry.release_id && entry.release_id !== data.release_id) ||
             (entry.count != null && data.card_count != null && data.card_count !== entry.count))) {
             throw new Error("分享版本、張數或公開狀態已變更。請重新載入清單後核對。");
         }
@@ -891,7 +942,7 @@ function useIOManager(deck, addToDeck, currentDeckName, workspaceAPI = null) {
         const sourceRef = { source: "public", deck_id: data.id || id, release_id: data.release_id,
             share_revision: data.share_revision, source_revision: data.source_revision };
         return { ...decoded, source: "public", title: data.name || decoded.title || "公開牌組",
-            origin: `分享碼 ${sourceRef.deck_id}`, total: data.card_count,
+            origin: `分享碼 ${sourceRef.deck_id}`, total: data.card_count ?? entry?.count,
             meta: { ...decoded.meta, deck_id: sourceRef.deck_id, sourceRef } };
     }, { form });
     const loadListedPublicDeck = item => loadPublicDeck(item.id, { listed: true });
@@ -933,7 +984,7 @@ function useIOManager(deck, addToDeck, currentDeckName, workspaceAPI = null) {
     };
     const prevJpPage = () => { if (jpDeckPage.value > 1) searchJpDecks(jpDeckPage.value - 1); };
     const nextJpPage = () => { if (jpDeckPage.value < jpDeckTotalPages.value) searchJpDecks(jpDeckPage.value + 1); };
-    const loadJpDeck = (input, { form = false } = {}) => stageImport("japanese", async job => {
+    const loadJpDeck = (input, { form = false, expectedCount, preview } = {}) => stageImport("japanese", async job => {
         const code = String(input ?? "").trim();
         if (code.length > 128) throw new Error("日本牌組碼過長。請只輸入牌組碼，不要貼上網址。");
         if (!/^[a-zA-Z0-9_-]+$/.test(code)) throw new Error("請輸入日本牌組碼（英文字母、數字、- 或 _），不要貼上網址。");
@@ -945,7 +996,7 @@ function useIOManager(deck, addToDeck, currentDeckName, workspaceAPI = null) {
         const provenance = { code };
         if (['jp','en'].includes(data.source)) provenance.region = data.source;
         if (/^\d{4}-\d{2}-\d{2}$/.test(data.date || '')) provenance.eventDate = data.date;
-        return externalDeck(data, "japanese", provenance, data.name || `奶爸牌組 ${code}`, `奶爸 · ${region} · ${code} → 中文`, data.total_count);
+        return externalDeck(data, "japanese", provenance, data.name || `奶爸牌組 ${code}`, `奶爸 · ${region} · ${code} → 中文`, expectedCount, preview);
     }, { form });
     onChange(showJpDeckLibrary, visible => {
         if (visible) return;
@@ -1245,7 +1296,7 @@ function useIOManager(deck, addToDeck, currentDeckName, workspaceAPI = null) {
             if (mismatch(data) || asArray(data.deck).some(mismatch)) {
                 throw new Error("匯入來源與所選牌組不符，請重新載入。");
             }
-            return externalDeck(data, "limitless", ref, title, origin, total);
+            return externalDeck(data, "limitless", ref, title, origin, total, detail.cards.tw?.[mode]);
         }, { sourceCurrent });
     };
 
@@ -1414,7 +1465,7 @@ function useIOManager(deck, addToDeck, currentDeckName, workspaceAPI = null) {
     const canCopyLive = computed(() => !isConverting.value && !!liveDeckString.value.trim() && liveStats.value?.exported > 0
         && (liveStats.value.missing === 0 || livePartialConfirmed.value));
     const copyLiveString = () => canCopyLive.value && copyText(liveDeckString.value);
-    const liveQty = row => quantity(row.qty ?? row.count ?? row.quantity);
+    const liveQty = row => rowQty(row, "Live 張數不符，不可複製。");
     const liveLine = row => [row.name, row.printingId || row.card_id, row.code, row.reason,
         `×${liveQty(row)}`].filter(Boolean).join(" ");
     const liveMethod = row => ({ printing: "原印刷", jp_pivot: "日版編號", sibling: "同規則替代印刷",
@@ -1460,7 +1511,9 @@ function useIOManager(deck, addToDeck, currentDeckName, workspaceAPI = null) {
         }
         const sourceLine = row => {
             if (typeof row === "string") return row; // 舊版 not_found 沒有結構化 ID。
-            const id = String(row.printingId || row.card_id || "").replace(/^tw:/, "");
+            const ids = [row.printingId, row.printing_id, row.card_id].filter(v => v != null).map(v => String(v).replace(/^tw:/, ''));
+            if (new Set(ids).size !== 1) throw new Error('Live 印刷編號不符，不可複製。');
+            const id = ids[0];
             const source = byId.get(id);
             if (!source || source.qty < liveQty(row)) throw new Error("Live 回應的印刷或張數與原表不符，不可複製。");
             source.qty -= liveQty(row);
@@ -1521,16 +1574,20 @@ function useIOManager(deck, addToDeck, currentDeckName, workspaceAPI = null) {
         }
         return 3;
     };
-    const sheetImageURL = card => {
+    const sheetImageURL = (card, print = false) => {
         if (card.catalogMissing) return "";
         const src = typeof card.image_url === "string" ? card.image_url.trim() : "";
         if (/^data:image\//i.test(src)) return src;
-        // 只讀本機卡面；不跟隨匯入文件中的外站網址，亦不以同名卡補圖。
+        // 九欄牌表只讀本機卡面，逐張列印另保留官方卡圖。不可跟隨匯入文件中的任意外站網址。
         if (src) {
             try {
                 const url = new URL(src, location.href);
+                if (url.username || url.password) return "";
+                if (print && ['https://asia.pokemon-card.com', 'https://www.pokemon-card.com'].includes(url.origin)) return url.href;
                 if (url.origin === location.origin && /^(https?|blob):$/.test(url.protocol)) return url.href;
-            } catch { /* 只有確切的本機檔名才可補圖 */ }
+            } catch {
+                if (/^\/(?![\\/])[^\s\\]+$/.test(src)) return src;
+            }
         }
         if (typeof card.image_file === "string" && /^[\w.-]+\.(?:png|webp|jpe?g)$/i.test(card.image_file)) {
             const jp = card.language === "jp" || card.region === "jp" || printingRegion(printingId(card)) === "JP";
@@ -1582,7 +1639,7 @@ function useIOManager(deck, addToDeck, currentDeckName, workspaceAPI = null) {
         const timer = setTimeout(cancel, 20000);
         signal?.addEventListener("abort", cancel, { once: true });
         img.crossOrigin = "anonymous";
-        img.onload = () => finish(img);
+        img.onload = () => finish(img.naturalWidth > 0 && img.naturalHeight > 0 ? img : null);
         img.onerror = cancel;
         img.src = url;
     });
@@ -1763,7 +1820,7 @@ function useIOManager(deck, addToDeck, currentDeckName, workspaceAPI = null) {
             if (format === "sheet") return await renderDeckSheet(snap);
             const cache = new Map();
             const loaded = await Promise.all(snap.cards.map(card => {
-                const url = card.image_url;
+                const url = sheetImageURL(card, true);
                 if (!cache.has(url)) cache.set(url, loadImage(url, snap.task.signal));
                 return cache.get(url);
             }));
@@ -2048,6 +2105,6 @@ function useIOManager(deck, addToDeck, currentDeckName, workspaceAPI = null) {
     };
     const context = { ioManager: api, deck, currentDeckName, workspaceAPI };
     // Presentation helpers are additive. Core imports/exports work without a DOM.
-    return { ...api, ...globalThis.useStudioLibrary?.(context),
+    return { ...api, ...globalThis.useStudioLibrary?.({ ...context, shareOptions, validTwPrint, missingLine }),
         ...globalThis.useStudioEvents?.(context), ...globalThis.useStudioOutput?.(context) };
 }

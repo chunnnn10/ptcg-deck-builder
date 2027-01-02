@@ -10,14 +10,14 @@ const array = rows => Array.from(rows,c=>c.printingId);
 const reply = (data,status=200)=>({status,ok:status<400,json:async()=>data});
 const face = id => ({printingId:id,card_id:id,name:'同名',card_type:'Pokémon'});
 const snapshot = tab=>JSON.stringify([tab.id,tab.title,tab.deck,tab.meta,tab.historyIndex,tab.editSeq]);
-function rig() {
+function rig(getAccountId) {
     const calls = [],timers = new Map(), edits = [],alerts = [];
     const app = vm.createContext({console, URLSearchParams, AbortController, TextEncoder, TextDecoder,
         setTimeout(fn,ms) { timers.set(fn,ms); return fn; }, clearTimeout(fn) { timers.delete(fn); },
         confirm:()=>true,alert:m=>alerts.push(m),
         async fetch(url,opts={}) {
             const body = opts.body && JSON.parse(opts.body);
-            calls.push({url,body,signal:opts.signal});
+            calls.push({url,body,signal:opts.signal,headers:opts.headers,credentials:opts.credentials});
             const res = await app.respond?.(url,body);
             if (res) return res;
             if (url !== '/api/deck/validate') throw Error(`unexpected: ${url}`);
@@ -31,7 +31,7 @@ function rig() {
     const dm = app.useDeckManager();
     dm.onEdit((tab,action)=>edits.push(action));
     const io = app.useIOManager(dm.deck,dm.addToDeck,dm.currentDeckName,{
-        deckSession:dm,getSessionId:()=>session.value,openImportedDeckTab:dm.openImportedDeckTab});
+        deckSession:dm,getAccountId,getSessionId:()=>session.value,openImportedDeckTab:dm.openImportedDeckTab});
     const submit = (text,format='text',mode='new')=>{
         io.openImportModal(format); io.importText.value=text; io.setImportMode(mode); return io.startImport();
     };
@@ -177,4 +177,87 @@ test('分享 / 日碼：權限與錯誤回應、缺卡張數矛盾、驗證總�
         reply({success:true,validation:{ok:true,total_cards:77}}):undefined;
     await io.retryImport();assert.match(io.importError.value,/張數/);
     assert.equal(dm.deckTabs.value.length,1);assert.equal(edits.length,0);
+});
+
+test('補面中斷、缺印刷或規則讀取失敗不能污染原組；可重核或在新頁保留原編號',async()=>{
+    const {app,io,dm,submit}=rig();
+    dm.addCopies(face('A'),1);
+    const tab=dm.activeDeckTab.value, before=snapshot(tab);
+    for (const mode of ['replace','append']) {
+        for (const fail of ['faces','rules','unknown']) {
+            app.respond=(_,body)=>{
+                if (body.include_faces && fail==='unknown') return reply({success:true,validation:{},faces:{}});
+                if (body.include_faces ? fail==='faces' : fail==='rules') throw Error('offline');
+            };
+            await submit('同名 [TW|B] 1張','text',mode);
+            assert.equal(io.confirmImport(),false,mode+' '+fail);
+            assert.equal(snapshot(tab),before);
+            assert.equal(io.importMissingNotice.value.retryCheck,true);
+        }
+    }
+    io.useNewImportTab();assert.equal(io.confirmImport(),true);
+    assert.equal(snapshot(tab),before);assert.deepEqual(array(dm.deck.value),['B']);
+    assert.equal(dm.deck.value[0].catalogMissing,true);
+    dm.activateDeckTab(tab.id);await submit('同名 [TW|B] 1張','text','replace');
+    app.respond=null;await io.retryImport();assert.equal(io.confirmImport(),true);
+    assert.deepEqual(array(tab.deck),['B']);
+});
+
+test('核對總張數相同但版本分佈不符時停止；同印刷拆行與未解張數仍相容',async()=>{
+    const {app,io,submit}=rig();
+    for (const id of ['B','A']) {
+        app.respond=(_,body)=>!body.include_faces && reply({success:true,validation:{ok:false,total_cards:3,
+            lines:[{printingId:'A',qty:1},{printingId:id,qty:1},{printingId:'',qty:1}]}});
+        await submit('同名 [TW|A] 2張\n未配對 () 1張');
+        assert.equal(io.confirmImport(),id==='A');
+    }
+});
+
+test('文字配對與日碼只認明確繁中印刷，檔名、行號、衝突或錯誤狀態不可代選',async()=>{
+    const {app,io,submit,dm}=rig();
+    for (const row of [{image_file:'A.png'},{id:12},{...face('A'),card_id:'B'},{...face('A'),language:'jp'},face('jp01')]) {
+        app.respond=url=>url.startsWith('/api/search') && reply([{name:'同名',...row}]);
+        await submit('同名 1張');assert.equal(io.confirmImport(),false,JSON.stringify(row));
+        app.respond=url=>url.startsWith('/api/decks/') && reply({success:true,deck:[row]});
+        await io.loadJpDeck('JP');assert.equal(io.confirmImport(),false,JSON.stringify(row));
+    }
+    for(const flag of [{success:'false'},{error:'denied'},{}]) {
+        app.respond=url=>url.startsWith('/api/decks/') && reply({...flag,deck:[{printingId:'tw:A',card_id:'A',count:2}]});
+        await io.loadJpDeck('JP');assert.equal(io.confirmImport(),!Object.keys(flag).length);
+    }
+    assert.deepEqual(array(dm.deck.value),['tw:A','tw:A']);
+});
+
+test('私人碼只供當前戶；訪客及公開牌庫不可借用另一頁登入，舊碼按清單核對張數',async()=>{
+    let owner;
+    const {app,io,dm,calls}=rig(()=>owner);
+    const data={success:true,id:'AbC123',owner_id:'a',is_public:false,deck:[face('A')]};
+    app.respond=url=>url.startsWith('/api/deck/AbC123') && reply(data);
+    await io.loadPublicDeck(data.id);assert.equal(io.confirmImport(),false);
+    assert.equal(calls[0].credentials,'omit');
+    owner='b';await io.loadPublicDeck(data.id);assert.equal(io.confirmImport(),false);
+    assert.equal(calls.at(-1).headers['X-Workspace-Account'],'b');
+    owner='a';await io.loadPublicDeck(data.id);owner='b';assert.equal(io.confirmImport(),false);
+    owner='a';data.is_public='unknown';await io.loadPublicDeck(data.id);assert.equal(io.confirmImport(),false);
+    data.is_public=false;await io.loadPublicDeck(data.id);assert.equal(io.confirmImport(),true);
+    const item={id:data.id,count:2};io.publicDecks.value=[item];
+    await io.loadListedPublicDeck(item);assert.equal(io.confirmImport(),false);
+    data.is_public=true;await io.loadListedPublicDeck(item);assert.equal(io.confirmImport(),false);
+    data.deck.push(face('B'));await io.loadListedPublicDeck(item);assert.equal(io.confirmImport(),true);
+    assert.deepEqual(array(dm.deck.value),['A','B']);
+});
+
+test('Limitless 已知中文印刷不可被相同總數的另一版本取代，未配對行可補回',async()=>{
+    const {app,io,dm}=rig();
+    const available={normal:true};let other='B';
+    app.respond=url=>{
+        if(url.endsWith('/D')) return reply({success:true,deck:{deck_id:'D'},available:{tw:available,jp:available},counts:{jp:{normal:{card_count:3}}}});
+        if(url.endsWith('/combo')) return reply({success:true});
+        if(url.includes('/cards?')) return reply({success:true,cards:[{id:12,card_id:'A',count:2},{id:13,missing:true,count:1}]});
+        if(url.endsWith('/import')) return reply({success:true,deck:[face('A'),face(other),face('C')],imported_count:3});
+    };
+    await io.openLimitlessDeck('D');await io.importLimitlessDeck();assert.equal(io.confirmImport(),false);
+    assert.match(io.importError.value,/印刷/);
+    other='A';await io.retryImport();assert.equal(io.confirmImport(),true);
+    assert.deepEqual(array(dm.deck.value),['A','A','C']);
 });

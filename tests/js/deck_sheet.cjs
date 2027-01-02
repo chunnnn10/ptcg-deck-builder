@@ -201,3 +201,13 @@ test('編碼例外、空檔、非 PNG 及尺寸不符時撤回下載，重試可
     assert.equal(api.outputError.value,'');
     assert.ok(sheet().url);
 });
+
+test('逐張列印不下載待核舊圖或任意外站；零尺寸列缺圖，保留本機檔名及官方卡面',async()=>{
+    const official='https://asia.pokemon-card.com/tw/card-img/first.jpg';
+    const {api,trace}=setup([{...card('unknown'),catalogMissing:true},card('remote','','https://other.test/card.png'),
+        card('zero'),{...card('local','',''),image_file:'local.png'},card('ok','',official)]);
+    await api.openPrintModal();await api.generateDeckImage('A4');
+    assert.deepEqual(trace.loads,['https://sheet.test/zero.png','/images/local.png',official]);
+    assert.equal(api.printAvailable.value,2);
+    assert.deepEqual(Array.from(api.printMissing.value,r=>r.printingId),['unknown','remote','zero']);
+});

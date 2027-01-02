@@ -128,3 +128,33 @@ test('主線可選接線：來源條件必須交回 IO 重新查詢，庫內賽�
     await lib.turn(2);
     assert.deepEqual(calls,[[2,''],[1,'jp'],[2,'jp']]);
 });
+
+test('奶爸預覽與匯入均拒絕互相矛盾的印刷、未解數量及清單張數',async t=>{
+    const {io,lib,answers,dm}=harness(t);
+    answers.set(list(),{success:true,decks:[{code:'DK',card_count:3}]});
+    await io.openJpDeckLibrary();const row=lib.rows[0];
+    for(const data of [{deck:[{card_id:'A',printingId:'B',count:3}]},
+        {deck:[{card_id:'A'}],missing_cards:[{name:'缺',qty:2,count:3}]},
+        {deck:[{card_id:'A',count:2}]}]) {
+        answers.set(shop+'DK',{success:true,...data});
+        await lib.preview(row);assert.ok(lib.detail.error);assert.equal(lib.detail.deck,null);
+        lib.closePreview();await lib.stage(row);
+        assert.equal(io.confirmImport(),false);assert.equal(dm.deckTabs.value.length,1);
+        io.cancelImport();
+    }
+});
+
+test('奶爸再讀仍須保留預覽的各印刷張數，未解可補回',async t=>{
+    const {io,lib,answers,dm}=harness(t);
+    answers.set(list(),{success:true,decks:[{code:'DK'}]});
+    await io.openJpDeckLibrary();const row=lib.rows[0];
+    answers.set(shop+'DK',{success:true,deck:[{card_id:'A',count:2}],missing_cards:[{name:'缺',qty:1}]});
+    await lib.preview(row);assert.equal(lib.detail.deck.total,3);
+    for (const id of ['B','A']) {
+        answers.set(shop+'DK',{success:true,deck:[{card_id:'A'},{card_id:id},{card_id:'C'}]});
+        await lib.stage(row);
+        assert.equal(io.confirmImport(),id==='A');
+        io.cancelImport();
+    }
+    assert.deepEqual(Array.from(dm.deck.value,c=>c.printingId),['A','A','C']);
+});

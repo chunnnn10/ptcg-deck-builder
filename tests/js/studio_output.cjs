@@ -125,3 +125,14 @@ test('分享檔：關閉後丟棄準備中的副本；如 IO 有原 Blob 直接�
     assert.equal(sent.name,io.deckSheet.value.filename);
     assert.equal(await sent.text(),await blob.text());
 });
+
+test('Live 逐行編號與張數欄位須相符，tw: 與同一裸編號可並存',async()=>{
+    const {s,io}=setup(), validate=s.fetch;
+    for (const override of [{card_id:'B'},{count:2},{}]) {
+        const row={printingId:'tw:A',card_id:'A',qty:1,count:1,ptcgl_code:'Card TST 1',method:'printing',...override};
+        s.fetch=async url=>url.endsWith('validate')?validate(url):Response.json({success:true,deck_string:'1 Card TST 1',
+            resolution_stats:{total_cards:1,exported_cards:1},resolved_local:[row],unresolved:[]});
+        await io.openLiveModal();io.livePartialConfirmed.value=true;
+        assert.equal(io.canCopyLive.value,!Object.keys(override).length);
+    }
+});

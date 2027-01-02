@@ -97,3 +97,15 @@ test('檔名不能冒充印刷編號，亦不接受卡號互相矛盾的搜尋�
     assert.equal(dm.deck.value.length,0);
     assert.match(cm.detailError.value,/找不到指定印刷/);
 });
+
+test('搜尋及詳情拒絕兩套互相矛盾的印刷編號',async()=>{
+    const {cm,calls}=start();
+    const conflict={...row('X'),printingId:'tw:X',printing_id:'tw:Y'};
+    cm.searchQuery.value='X';const search=cm.searchCards();
+    calls[0].finish([conflict]);await search;
+    assert.equal(cm.searchResults.value.length,0);assert.match(cm.searchError.value,/編號/);
+    const modal=cm.openModal({...row('X'),printingId:'tw:X'});
+    calls[1].finish([conflict]);await tick();
+    if(calls[2]) calls[2].finish({variants:[]});
+    await modal;assert.equal(cm.applyCardPreview('add'),false);
+});

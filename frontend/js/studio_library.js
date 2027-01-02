@@ -1,5 +1,5 @@
 // 共享 IO 負責清單的請求／取消及匯入。這裏只保留畫面位置，預覽不寫入編輯器。
-function useStudioLibrary({ ioManager: io, workspaceAPI }) {
+function useStudioLibrary({ ioManager: io, workspaceAPI, shareOptions, validTwPrint, missingLine }) {
     const { ref, shallowRef, computed, reactive, watch, nextTick, onScopeDispose } = Vue;
     const session = () => workspaceAPI?.getSessionId?.();
     const tab = () => workspaceAPI?.deckSession?.activeDeckTab?.value;
@@ -248,27 +248,22 @@ function useStudioLibrary({ ioManager: io, workspaceAPI }) {
     // 奶爸的 deck 是逐張實例，missing_cards 則是數量行。標籤與 matched_card_count 均非牌組張數。
     function decodePreview(data, row, isShop) {
         const codec = globalThis.DeckCodec;
-        if (!codec || data?.success !== true) throw Error('未能讀取牌表。');
+        if (!codec || data?.success !== true || data.error) throw Error('未能讀取牌表。');
         const id = isShop ? data.code : data.id;
         if (id != null && id !== row.key) throw Error('牌組編號與清單不符，請重新載入清單。');
-        if (data.read_only || data.raw_content != null || data.is_public === false) throw Error('這副牌組已不再公開或內容待核對。');
+        if (data.read_only || data.raw_content != null || (data.is_public !== undefined && ![true, 1].includes(data.is_public))) throw Error('這副牌組已不再公開或內容待核對。');
         if (!isShop && row.release && row.release !== data.release_id) throw Error('發佈版本已變更，請重新載入清單。');
         let cards, missing, warnings;
         if (isShop) {
             const raw = data.deck;
             const pending = data.missing_cards ?? data.missing ?? [];
-            if (!Array.isArray(raw) || !Array.isArray(pending) || raw.some(c => !c || c.missing || !(c.printingId || c.card_id || c.printing_id))) {
+            if (!Array.isArray(raw) || !Array.isArray(pending) || raw.some(c => !validTwPrint(c))) {
                 throw Error('牌表格式或印刷編號不正確。');
             }
             const weighted = raw.filter(c => ['qty','count','quantity'].some(key => key in c)).length;
             if (weighted && weighted !== raw.length) throw Error('混合了數量行和逐張記錄，無法確認張數。');
             cards = codec.expand(raw, { lines: !!weighted && (data.total_count != null || data.imported_count != null) });
-            missing = pending.map(line => {
-                const name = line?.name_tw || line?.jp_name || line?.name_jp || line?.card_name || line?.name || line?.variant_id || line?.card_id;
-                const qty = line?.qty ?? line?.count ?? line?.quantity;
-                if (!name || !(positive(qty) || (typeof qty === 'string' && /^\d+$/.test(qty) && positive(+qty)))) throw Error('未解行缺少卡名或張數不正確。');
-                return { name: String(name), qty: Number(qty) };
-            });
+            missing = pending.map(missingLine);
             warnings = positive(data.fallback_count) ? `${data.fallback_count} 行使用後備對照，請核對印刷。` : '';
         } else {
             const decoded = codec.decode(data.document ?? data.deck);
@@ -344,7 +339,8 @@ function useStudioLibrary({ ioManager: io, workspaceAPI }) {
         }, 20000);
         try {
             const path = isShop ? '/api/decks/japanese/' : '/api/deck/';
-            const response = await fetch(path + encodeURIComponent(row.key), { signal: task.controller.signal, cache: 'no-store' });
+            const response = await fetch(path + encodeURIComponent(row.key), { signal: task.controller.signal, cache: 'no-store',
+                ...(isShop ? {} : shareOptions(workspaceAPI?.getAccountId?.())) });
             if (!current()) return;
             if (!response.ok) {
                 const message = { 401: '請先登入再試。', 403: '你沒有權限讀取這副牌組。', 404: '找不到牌組、分享已撤回或你沒有讀取權限。',
@@ -373,7 +369,10 @@ function useStudioLibrary({ ioManager: io, workspaceAPI }) {
         if (detail.value && (!detail.value.deck || detail.value.row.key !== row.key)) return;
         remember();
         staged = { shop: shop.value, key: row.key, tab: tab()?.id, session: session(), trigger: document.activeElement };
-        if (shop.value) return io.loadJpDeck(row.key);
+        if (shop.value) return io.loadJpDeck(row.key, {
+            expectedCount: totals.get(row.key) ?? row.count,
+            preview: detail.value?.deck.lines.map(({ pid, qty }) => ({ printingId: pid, qty }))
+        });
         return io.loadListedPublicDeck({ id: row.key });
     }
     watch(io.showImportModal, visible => {
