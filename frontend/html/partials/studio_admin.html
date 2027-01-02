@@ -32,8 +32,10 @@
                         <strong v-else>[[ adminCenter.lastAsOf ? '截至 ' + adminCenter.lastAsOf : '資料時間未知' ]]</strong>
                         <p v-if="adminCenter.failure && !adminCenter.overview.loading" role="alert">未能讀取摘要。[[ adminCenter.lastAsOf ? '上次資料截至 ' + adminCenter.lastAsOf + '。' : '請檢查連線及權限。' ]]</p>
                         <p v-else-if="adminCenter.snapshot">
-                            <span>下次日更 [[ adminCenter.stamp(adminCenter.snapshot.next_daily) ]]</span>
-                            <span>[[ adminCenter.count(adminCenter.snapshot.interval) > 0 ? '每 ' + adminCenter.snapshot.interval + ' 分鐘補漏' : '補漏間隔未知' ]]</span>
+                            <span v-if="adminCenter.schedule.daily !== true">日更[[ adminCenter.schedule.daily === false ? '已停用' : '狀態未知' ]]</span>
+                            <span v-else>下次日更 [[ adminCenter.stamp(adminCenter.snapshot.next_daily) ]]</span>
+                            <span v-if="adminCenter.schedule.history !== true">補漏[[ adminCenter.schedule.history === false ? '已停用' : '狀態未知' ]]</span>
+                            <span v-else>[[ adminCenter.count(adminCenter.snapshot.interval) > 0 ? '每 ' + adminCenter.snapshot.interval + ' 分鐘補漏' : '補漏間隔未知' ]]</span>
                         </p>
                         <p v-else-if="adminCenter.slow">可先使用其他管理工具。</p>
                     </div>

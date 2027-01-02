@@ -54,7 +54,7 @@
                                 <details class="source-detail">
                                     <summary>[[ i ? '補漏紀錄與進度' : '日更紀錄與下次排程' ]]<span class="ms" aria-hidden="true">expand_more</span></summary>
                                     <p v-if="!i">下次日更時段　[[ job.enabled === false ? '已停用' : sourceSchedule.next_daily || '未知' ]]</p>
-                                    <p v-else>補漏間隔　[[ sourceSchedule.interval ? sourceSchedule.interval + ' 分鐘' : '未知' ]]</p>
+                                    <p v-else>補漏間隔　[[ job.enabled === false ? '已停用' : job.enabled === true && sourceSchedule.interval ? sourceSchedule.interval + ' 分鐘' : '未知' ]]</p>
                                     <p>最後嘗試　[[ job.last_attempt || '未有紀錄' ]]<span v-if="job.attempt">（第 [[ job.attempt ]] 次）</span></p>
                                     <p v-if="job.last_attempt">上次結果：[[ pipelineStates[job.last_status] || '未知' ]]。寫入 [[ job.changed ?? '未知' ]]、無變動 [[ job.unchanged ?? '未知' ]]、失敗或隔離 [[ job.failed ?? '未知' ]]、待處理 [[ job.pending ?? '未知' ]]。</p>
                                     <template v-if="i && (!sourceJP || sourceSchedule.paged_shop === true)">

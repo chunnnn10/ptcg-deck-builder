@@ -116,3 +116,20 @@ test('release_admin：上次空批不能遮蓋今次等候派工或失敗；已�
     assert.equal(failed.id,'retry-shop');
     assert.equal(center.sources[0].job.tone,'complete');
 });
+
+test('日更及補漏按實際啟用狀態分開顯示；資料不完整不是全部停用',async t=>{
+    const {center,respond} = setup(t);
+    const jobs = ['card_db','jp_decks.daily','limitless','jp_decks.history','limitless.history']
+        .map(pipeline=>({pipeline,enabled:false,status:'disabled'}));
+    await respond(summaryPath,{overview:{jobs,interval:60}});
+    assert.equal(center.schedule.daily,false);
+    assert.equal(center.schedule.history,false);
+    center.refresh();
+    await respond(summaryPath,{overview:{jobs:[...jobs.slice(0,3),{pipeline:'jp_decks.history'}]}});
+    assert.equal(center.schedule.daily,false);
+    assert.equal(center.schedule.history,null);
+    center.refresh();
+    await respond(summaryPath,{overview:{jobs:[{pipeline:'jp_decks.history',enabled:true}]}});
+    assert.equal(center.schedule.daily,null);
+    assert.equal(center.schedule.history,true);
+});

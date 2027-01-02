@@ -115,6 +115,15 @@ function useAdminCenter(ctx) {
         const rows = snapshot.value?.jobs;
         return Array.isArray(rows) ? rows.filter(row => text(row?.pipeline)).map(describeJob) : [];
     });
+    const schedule = computed(() => {
+        const snapshotJobs = snapshot.value?.jobs || [];
+        function enabled(keys) {
+            const flags = keys.map(key => snapshotJobs.find(j => j.pipeline === key)?.enabled);
+            return flags.includes(true) ? true : flags.every(flag => flag === false) ? false : null;
+        }
+        return { daily: enabled(['card_db', 'jp_decks.daily', 'limitless']),
+            history: enabled(['jp_decks.history', 'limitless.history']) };
+    });
     const displayedJobs = computed(() => home.value ? jobs.value.filter(j => j.needsAttention) : jobs.value);
     const sources = computed(() => {
         const s = snapshot.value, dates = s?.dates;
@@ -371,7 +380,7 @@ function useAdminCenter(ctx) {
         leave();
     });
     const adminCenter = Vue.reactive({ overview, allowed, section, sections, tools: labels, menu, home, withStatus, snapshot, slow,
-        failure, lastAsOf, toolError, sources, displayedJobs, expanded, stamp, count,
+        failure, lastAsOf, toolError, sources, schedule, displayedJobs, expanded, stamp, count,
         navigate, launch, toggleMenu, refresh, back, leave });
     return { openAdminCenter, showAdminCenter, adminCenterDialog, adminCenter };
 }
