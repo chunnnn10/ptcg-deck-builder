@@ -2080,7 +2080,22 @@ def _tw_import_card(cursor, joined_row: dict, use_tcgdex: bool = True) -> dict |
     return _card_payload_from_row(row, "images")
 
 
-def import_deck(deck_id: str, language: str = "tw", mode: str = "normal", *, use_tcgdex: bool = True) -> dict:
+def _import_entry(conn, cursor, deck_id: str, entry_id: str):
+    # The list is shared, but player and placement belong to one live result.
+    active = ' AND COALESCE(is_active, TRUE)' if _has_entry_active_col(conn) else ''
+    cursor.execute(
+        'SELECT tournament_id, player_name, placement FROM limitless_tournament_deck_entries '
+        'WHERE entry_id = %s AND deck_id = %s' + active, (entry_id, deck_id),
+    )
+    entry = cursor.fetchone()
+    return dict(entry) if entry else None
+
+
+def import_deck(deck_id: str, language: str = "tw", mode: str = "normal", *, use_tcgdex: bool = True,
+                entry_id: str | None = None) -> dict:
+    if entry_id is not None and (not isinstance(entry_id, str) or not entry_id.strip() or len(entry_id) > 512 or '\0' in entry_id):
+        return {"success": False, "error": "無效的賽事排名編號。", "code": "invalid_entry"}
+    changed = {"success": False, "error": "賽事排名已更新，請重新選擇選手。", "code": "entry_changed"}
     if language != "tw":
         return {"success": False, "error": "Only Traditional Chinese import is supported"}
     mode = mode if mode in ("normal", "bling") else "normal"
@@ -2090,6 +2105,10 @@ def import_deck(deck_id: str, language: str = "tw", mode: str = "normal", *, use
             return {"success": False, "error": "Database unavailable"}
         try:
             cursor = conn.cursor()
+            if entry_id is not None:
+                entry = _import_entry(conn, cursor, deck_id, entry_id)
+                if not entry:
+                    return changed
             deck = _fetch_deck_row(cursor, deck_id)
             if not deck:
                 return {"success": False, "error": "Deck not found"}
@@ -2181,12 +2200,18 @@ def import_deck(deck_id: str, language: str = "tw", mode: str = "normal", *, use
                         "limitless_image_url": row.get("limitless_image_url") or row.get("image_url") or "",
                     })
 
+            # Resolving missing cards can release the connection for a remote
+            # lookup. Do not acknowledge a retired or reassigned result.
+            if entry_id is not None and _import_entry(conn, cursor, deck_id, entry_id) != entry:
+                conn.rollback()
+                return changed
             conn.commit()
             deck_payload = _localized_deck(cursor, deck)
             total_count = sum(parse_qty(r.get("count")) or 0 for r in joined_rows)
             return {
                 "success": True,
                 "deck_id": deck_id,
+                **({"entry_id": entry_id, "entry": entry} if entry_id is not None else {}),
                 "language": language,
                 "mode": mode,
                 "name": deck_payload.get("archetype_zh") or deck_payload.get("title_zh") or deck_payload.get("archetype") or deck_payload.get("title") or deck_id,
@@ -2197,8 +2222,8 @@ def import_deck(deck_id: str, language: str = "tw", mode: str = "normal", *, use
             }
         finally:
             conn.close()
-    except Exception as exc:
-        return {"success": False, "error": f"讀取牌表失敗：{exc}"}
+    except Exception:
+        return {"success": False, "error": "讀取牌表失敗，請稍後再試。"}
 
 
 def _serialize_deck_row(deck: dict) -> dict:

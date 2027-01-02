@@ -1,0 +1,233 @@
+<!-- 帳戶與設定：清單只在開啟時讀取。 -->
+<div v-if="showAdminPanel" data-layer="管理面板" class="people-layer people-directory" :style="peopleViewport"
+     :inert="showEditUserModal || showRegulationModal">
+    <div class="modal-panel" role="dialog" aria-labelledby="people-heading">
+        <div class="people-head">
+            <h2 id="people-heading"><span class="ms" aria-hidden="true">group</span>用戶管理</h2>
+            <button v-if="peopleAllowed && !peopleList.error" class="btn outline" @click="openRegulationModal">
+                <span class="ms" aria-hidden="true">flag</span>賽季設定
+            </button>
+            <button class="icon-btn" data-dismiss aria-label="關閉" @click="showAdminPanel = false"><span class="ms" aria-hidden="true">close</span></button>
+        </div>
+        <div v-if="peopleAllowed" class="people-tools">
+            <label class="people-search">
+                <span class="ms" aria-hidden="true">search</span>
+                <input id="people-search" v-model="adminUserSearch" @input="filterAdminUsers" type="search" autocomplete="off" spellcheck="false"
+                       aria-label="搜尋用戶名稱、電郵或 ID" placeholder="搜尋用戶名稱、電郵或 ID" enterkeyhint="search" @keyup.enter="$event.target.blur()">
+            </label>
+            <button class="btn outline" :disabled="adminUsersLoading" @click="loadAdminUsers" aria-label="重新整理用戶清單">
+                <span class="ms" aria-hidden="true">refresh</span><span class="people-wide">重新整理</span>
+            </button>
+        </div>
+        <div v-if="peopleAllowed && !peopleList.error" class="people-tabs" role="group" aria-label="篩選用戶">
+            <button v-for="(option, key) in peopleFilters" :key="key" :aria-pressed="peopleList.filter === key"
+                    @click="peopleList.filter = key; filterAdminUsers()">
+                [[ option.label ]] <b>[[ adminUsersLoading ? '—' : peopleCounts[key] ]]</b>
+            </button>
+            <span v-if="adminUserSearch.trim() && !adminUsersLoading" class="people-wide" role="status">找到 [[ filteredAdminUsers.length ]] 位</span>
+        </div>
+        <div v-if="peopleList.notice" class="people-feedback" id="people-feedback" tabindex="-1" role="status">
+            <span class="ms" aria-hidden="true">info</span><span>[[ peopleList.notice ]]</span>
+        </div>
+        <div id="people-results" class="people-scroll" :aria-busy="adminUsersLoading">
+            <div v-if="adminUsersLoading" class="people-empty" role="status">
+                <span class="ms people-spin" aria-hidden="true">progress_activity</span>
+                [[ peopleList.slow ? '仍在等候用戶清單，請稍候…' : '正在載入用戶…' ]]
+            </div>
+            <div v-else-if="peopleList.error" id="people-feedback" class="people-empty" tabindex="-1">
+                <span class="ms" aria-hidden="true">error_outline</span><p role="alert">[[ peopleList.error ]]</p>
+                <button v-if="peopleAllowed" class="btn outline" @click="loadAdminUsers">重新載入清單</button>
+            </div>
+            <div v-else-if="!filteredAdminUsers.length" class="people-empty" role="status">
+                <span class="ms" aria-hidden="true">person_search</span>
+                [[ adminStats.totalUsers ? '找不到符合條件的用戶' : '清單內暫時沒有用戶' ]]
+                <button v-if="adminStats.totalUsers" class="btn outline" @click="clearPeopleFilter">清除搜尋和篩選</button>
+            </div>
+            <template v-else>
+                <div class="people-columns people-labels" aria-hidden="true">
+                    <span>用戶</span><span>角色</span><span>帳戶驗證</span><span>AI 助手</span><span>註冊日期</span>
+                </div>
+                <ul aria-label="用戶清單">
+                    <li v-for="u in peopleRows" :key="u.id">
+                        <button class="people-columns people-row" aria-haspopup="dialog" @click="openEditUserModal(u, $event.currentTarget)">
+                            <span class="people-name">
+                                <span class="people-initial" aria-hidden="true">[[ Array.from(u.username)[0]?.toUpperCase() || '—' ]]</span>
+                                <span class="people-id">
+                                    <span><bdi>[[ u.username || '未命名' ]]</bdi><strong v-if="peopleSelf(u)">本人</strong></span>
+                                    <span>[[ peopleMaskEmail(u.email) ]]</span>
+                                </span>
+                            </span>
+                            <span class="people-role" :class="{ 'people-accent': u.role === 'admin' }">[[ peopleRole(u) ]]</span>
+                            <span class="people-verified" :class="{ 'people-caution': u.is_verified !== true }">
+                                <span class="ms" aria-hidden="true">[[ u.is_verified === true ? 'check_circle' : 'schedule' ]]</span>[[ peopleVerified(u) ]]
+                            </span>
+                            <span class="people-ai" :class="{ 'people-muted': u.role !== 'admin' && u.ai_enabled !== true }">
+                                <span class="people-narrow">AI </span>[[ peopleAI(u) ]]
+                            </span>
+                            <span class="people-date people-muted">[[ peopleDate(u.created_at) ]]</span>
+                            <span class="ms people-more" aria-hidden="true">chevron_right</span><span class="sr-only">查看用戶詳情</span>
+                        </button>
+                    </li>
+                </ul>
+            </template>
+        </div>
+        <div v-if="!adminUsersLoading && !peopleList.error && peoplePages > 1" class="people-foot">
+            <span role="status">[[ filteredAdminUsers.length ]] 位 · 第 [[ peopleList.page ]] / [[ peoplePages ]] 頁</span>
+            <button class="icon-btn" aria-label="上一頁" :disabled="peopleList.page === 1" @click="peoplePage(peopleList.page-1)"><span class="ms" aria-hidden="true">chevron_left</span></button>
+            <button class="icon-btn" aria-label="下一頁" :disabled="peopleList.page === peoplePages" @click="peoplePage(peopleList.page+1)"><span class="ms" aria-hidden="true">chevron_right</span></button>
+        </div>
+    </div>
+</div>
+
+<!-- 同一個帳戶詳情視窗：選動作 → 核對 → 明確提交。 -->
+<div v-if="showEditUserModal && person.target && peopleAllowed" data-layer="編輯用戶" class="people-layer people-person" :style="peopleViewport">
+    <div class="modal-panel" role="dialog" aria-labelledby="person-heading">
+        <div class="people-head">
+            <button v-if="person.step !== 'details'" class="icon-btn" aria-label="返回用戶詳情" :disabled="editUserSaving" @click="personStep('details')">
+                <span class="ms" aria-hidden="true">arrow_back</span>
+            </button>
+            <h2 id="person-heading" tabindex="-1">[[ person.step === 'review' ? '核對變更' : personLabel(person.target, person.step) ]]</h2>
+            <button class="icon-btn" data-dismiss aria-label="關閉" @click="showEditUserModal = false"><span class="ms" aria-hidden="true">close</span></button>
+        </div>
+        <div class="people-scroll people-body" :key="person.step">
+            <div class="people-identity">
+                <h3><bdi>[[ person.target.username || '未命名' ]]</bdi> <span v-if="peopleSelf(person.target)">（本人）</span></h3>
+                <p><bdi>[[ person.target.email || '未提供電郵' ]]</bdi></p>
+                <p class="people-muted">ID：<bdi>[[ person.target.id ]]</bdi></p>
+                <p v-if="person.step === 'details'" class="people-muted">註冊時間：[[ peopleDate(person.target.created_at, true) ]]</p>
+            </div>
+            <template v-if="person.step === 'details'">
+                <p v-if="peopleSelf(person.target)" class="people-muted">這是你的帳戶，只供查閱。</p>
+                <div v-else-if="canChangePerson(person.target, 'profile')" class="people-actions">
+                    <button class="btn primary" @click="personStep('profile')"><span class="ms" aria-hidden="true">edit</span>編輯資料</button>
+                    <button class="btn outline" @click="personStep('password')"><span class="ms" aria-hidden="true">key</span>重設密碼</button>
+                </div>
+                <dl class="people-properties">
+                    <div>
+                        <dt>帳戶驗證</dt><dd :class="{ 'people-caution': person.target.is_verified !== true }">[[ peopleVerified(person.target) ]]</dd>
+                        <dd v-if="canChangePerson(person.target,'verify')"><button class="btn outline" @click="verifyUser(person.target)">手動驗證</button></dd>
+                    </div>
+                    <div>
+                        <dt>AI 助手</dt><dd>[[ peopleAI(person.target) ]]</dd>
+                        <dd v-if="person.target.role !== 'admin' && canChangePerson(person.target, 'ai')">
+                            <button class="btn outline" @click="toggleAiAccess(person.target)">[[ personLabel(person.target, 'ai') ]]</button>
+                        </dd>
+                    </div>
+                    <div v-if="person.target.role === 'admin' && !peopleSelf(person.target)">
+                        <dt>改為一般用戶後的 AI</dt>
+                        <dd>[[ person.target.ai_enabled === true ? '啟用' : person.target.ai_enabled === false ? '停用' : '未知' ]]</dd>
+                        <dd v-if="canChangePerson(person.target, 'ai')"><button class="btn outline" @click="toggleAiAccess(person.target)">[[ person.target.ai_enabled ? '改為停用' : '改為啟用' ]]</button></dd>
+                    </div>
+                    <div>
+                        <dt>角色</dt><dd>[[ peopleRole(person.target) ]]</dd>
+                        <dd v-if="canChangePerson(person.target,'role')"><button class="btn outline" @click="toggleUserRole(person.target)">[[ personLabel(person.target, 'role') ]]</button></dd>
+                    </div>
+                </dl>
+                <p v-if="peopleLastAdmin(person.target)" class="people-caution">必須保留最後一位管理員，不能降級或刪除。</p>
+                <button v-if="canChangePerson(person.target,'delete')" class="btn people-danger" @click="deleteUser(person.target)">
+                    <span class="ms" aria-hidden="true">delete</span>刪除帳戶
+                </button>
+            </template>
+            <template v-else-if="person.step === 'review'">
+                <h3 :class="{ 'people-danger': person.action === 'delete' }">[[ personLabel(person.target, person.action) ]]</h3>
+                <template v-if="person.action === 'profile'">
+                    <p v-if="person.changes.username">新用戶名稱：<bdi>[[ person.changes.username ]]</bdi></p>
+                    <p v-if="person.changes.email">新電郵：<bdi>[[ person.changes.email ]]</bdi></p>
+                    <p v-if="person.changes.email" class="people-caution">更改電郵不會重設驗證狀態。請先核實新地址由該用戶持有。</p>
+                </template>
+                <p v-else-if="person.action === 'password'">新密碼會取代原有密碼。請先核實用戶身分。</p>
+                <p v-else-if="person.action === 'verify'">帳戶將直接標為已驗證，毋須再經電郵驗證。請先核實用戶身分。</p>
+                <template v-else-if="person.action === 'ai'">
+                    <p>一般用戶 AI 權限：[[ person.target.ai_enabled ? '啟用 → 停用' : '停用 → 啟用' ]]</p>
+                    <p v-if="person.target.role === 'admin'" class="people-caution">管理員一直可以使用 AI。此設定只在改為一般用戶後生效。</p>
+                    <p v-else>只改變 AI 助手使用權，不會更改帳戶角色或登入狀態。</p>
+                </template>
+                <template v-else-if="person.action === 'role'">
+                    <p>[[ peopleRole(person.target) ]] → [[ peopleRole(person.changes) ]]</p>
+                    <p v-if="person.changes.role === 'admin'" class="people-caution">此用戶將可管理其他帳戶、修改全站設定及使用 AI 助手。</p>
+                    <p v-else class="people-caution">此用戶將失去管理權限。一般用戶 AI 權限：[[ peopleAI({ role: 'user', ai_enabled: person.target.ai_enabled }) ]]。</p>
+                </template>
+                <template v-else-if="person.action === 'delete'">
+                    <p>此帳戶的工作區、牌組、版本紀錄及分享連結亦會一併刪除。<strong class="people-danger">操作無法復原。</strong></p>
+                    <label class="people-field">輸入「<bdi>[[ person.target.username || person.target.id ]]</bdi>」確認刪除
+                        <input v-model="person.typed" type="text" autocomplete="off" autocapitalize="off" spellcheck="false" :disabled="editUserSaving">
+                    </label>
+                </template>
+                <label v-if="['verify','role','password'].includes(person.action) || person.changes.email" class="people-check">
+                    <input v-model="person.acknowledged" type="checkbox" :disabled="editUserSaving">我已核對帳戶及變更內容
+                </label>
+            </template>
+            <form v-else id="people-edit" @submit.prevent="submitEditUser" autocomplete="off" class="people-form">
+                <template v-if="person.step === 'profile'">
+                    <label class="people-field">用戶名稱<input v-model="editUserData.username" type="text" required autocapitalize="off" spellcheck="false"></label>
+                    <label class="people-field">電郵<input v-model="editUserData.email" type="email" autocapitalize="off" spellcheck="false"></label>
+                    <p class="people-muted">只會更新已修改的欄位，不會更改 AI 權限。</p>
+                </template>
+                <template v-else>
+                    <label class="people-field">新密碼<input v-model="editUserData.password" type="password" autocomplete="new-password" required aria-describedby="person-password-hint"></label>
+                    <p class="people-muted" id="person-password-hint">最少 6 個字元，首尾不可有空格。</p>
+                    <label class="people-field">再次輸入新密碼<input v-model="person.repeat" type="password" autocomplete="new-password" required></label>
+                </template>
+            </form>
+            <p v-if="person.error" id="person-error" tabindex="-1" role="alert" class="people-caution">[[ person.error ]]</p>
+            <p v-if="editUserSaving" role="status">[[ person.slow ? '仍在等候伺服器，請勿重複提交。' : '正在核對及儲存…' ]]</p>
+        </div>
+        <div v-if="person.step !== 'details'" class="people-foot">
+            <button class="btn outline" :disabled="editUserSaving" @click="personStep(person.step === 'review' && ['profile','password'].includes(person.action) ? person.action : 'details')">
+                [[ person.step === 'review' && ['profile','password'].includes(person.action) ? '返回修改' : '取消' ]]
+            </button>
+            <button v-if="person.step === 'review'" class="btn" :class="person.action === 'delete' ? 'people-remove' : 'primary'"
+                    :disabled="!personConfirmed" @click="confirmPerson">
+                [[ editUserSaving ? '處理中…' : person.action === 'delete' ? '永久刪除帳戶' : '確認' + (person.action === 'profile' ? '儲存' : personLabel(person.target, person.action)) ]]
+            </button>
+            <button v-else type="submit" form="people-edit" class="btn primary">核對變更</button>
+        </div>
+    </div>
+</div>
+
+<!-- 賽季設定亦可由管理中心獨立開啟，毋須讀取用戶清單。 -->
+<div v-if="showRegulationModal" data-layer="賽制設定" class="people-layer people-season" :style="peopleViewport">
+    <div class="modal-panel" role="dialog" aria-labelledby="season-heading">
+        <div class="people-head">
+            <h2 id="season-heading" tabindex="-1"><span class="ms" aria-hidden="true">flag</span>[[ seasonView.review ? '確認賽季變更' : '賽季設定' ]]</h2>
+            <button class="icon-btn" data-dismiss aria-label="關閉" @click="showRegulationModal = false"><span class="ms" aria-hidden="true">close</span></button>
+        </div>
+        <div class="people-scroll people-body" :key="String(seasonView.review)">
+            <div v-if="regulationLoading" class="people-empty" role="status"><span class="ms people-spin" aria-hidden="true">progress_activity</span>
+                [[ seasonView.slow ? '仍在等候賽季設定，請稍候…' : '正在載入賽季設定…' ]]
+            </div>
+            <p v-if="seasonView.notice" class="people-accent" role="status">[[ seasonView.notice ]]</p>
+            <p v-if="seasonView.error" id="season-error" role="alert" tabindex="-1" class="people-caution">[[ seasonView.error ]]</p>
+            <button v-if="seasonView.error && !regulationMarks.length && peopleAllowed" class="btn outline" @click="loadRegulationSettings">重新載入設定</button>
+            <template v-if="regulationMarks.length && peopleAllowed">
+                <template v-if="!seasonView.review">
+                    <p>選取標準賽季的字母。未選取的標記只適用於開放賽季。</p>
+                    <div class="people-letters" role="group" aria-label="標準賽季標記">
+                        <button v-for="m in regulationMarks" :key="m.mark" :aria-pressed="m.is_standard" @click="toggleRegulationMark(m.mark)">
+                            [[ m.mark ]]<span v-if="m.is_standard" class="ms" aria-hidden="true">check</span>
+                        </button>
+                    </div>
+                </template>
+                <dl class="people-diff" aria-live="polite">
+                    <dt>現行標準</dt><dd>[[ seasonView.saved.join('、') || '未設定' ]]</dd>
+                    <template v-if="seasonChanged">
+                        <dt>更改後</dt><dd>[[ standardMarks.join('、') || '未選取' ]]</dd>
+                        <dt class="people-accent">加入標準</dt><dd>[[ seasonDiff.added.join('、') || '無' ]]</dd>
+                        <dt class="people-caution">轉為開放</dt><dd>[[ seasonDiff.removed.join('、') || '無' ]]</dd>
+                    </template>
+                </dl>
+                <p v-if="!standardMarks.length" role="alert" class="people-caution">最少要選擇一個標記。</p>
+                <template v-if="seasonView.review">
+                    <p>變更會影響全站卡牌搜尋及標準賽制判定。系統會更新中、日文卡牌標記，並可能清除退環境卡牌的 AI 向量及重設索引進度。</p>
+                    <label class="people-check"><input v-model="seasonView.acknowledged" type="checkbox" :disabled="regulationSaving">我已核對標記及全站影響</label>
+                </template>
+                <p v-if="regulationSaving" role="status">[[ seasonView.slow ? '仍在等候更新，請勿重複提交。' : '正在核對及更新賽季…' ]]</p>
+            </template>
+        </div>
+        <div v-if="regulationMarks.length && peopleAllowed" class="people-foot">
+            <button class="btn outline" :disabled="regulationSaving" @click="seasonView.review ? reviewSeason(false) : showRegulationModal = false">[[ seasonView.review ? '返回修改' : '關閉' ]]</button>
+            <button v-if="seasonView.review" class="btn primary" :disabled="regulationSaving || !seasonView.acknowledged" @click="saveRegulationSettings">[[ regulationSaving ? '更新中…' : '確認更新賽季' ]]</button>
+            <button v-else class="btn primary" :disabled="!seasonChanged || !standardMarks.length" @click="reviewSeason(true)">核對賽季變更</button>
+        </div>
+    </div>
+</div>

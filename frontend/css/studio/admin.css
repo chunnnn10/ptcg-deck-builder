@@ -1,0 +1,136 @@
+/* PTCG Hub — only the management centre. Existing tool dialogs own their layout. */
+.hub dialog.admin-center {
+    position: fixed;
+    inset: 0;
+    z-index: 75;
+    margin: 0;
+    padding: 16px;
+    width: 100%;
+    height: 100dvh;
+    max-width: none;
+    max-height: none;
+    border: 0;
+    color: var(--ink);
+    overflow: hidden;
+    overflow-wrap: anywhere;
+    font-size: .9375rem;
+}
+.hub .admin-center[open] { display: grid; place-items: center; }
+.hub .admin-center::backdrop { background: transparent; }
+.hub .admin-center > .ac-panel {
+    display: grid;
+    grid-template: auto minmax(0, 1fr) / 192px minmax(0, 1fr);
+    width: min(100%, 1040px);
+    height: min(100%, 756px);
+    max-height: 100%;
+    min-width: 0;
+    overflow: hidden;
+    box-shadow: var(--shadow);
+}
+.admin-center :is(.ac-bar, .ac-line, .ac-tool, .ac-action, nav button, .ac-toggle) {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+}
+.admin-center :is(b, strong, h2, h3) { font-weight: 660; }
+.admin-center :is(button, .btn) { min-height: 44px; text-align: start; }
+.hub .admin-center .icon-btn { width: 44px; min-height: 44px; }
+.hub .admin-center .btn { min-height: 44px; white-space: normal; font-size: .875rem; }
+.hub .admin-center .btn:focus-visible { outline: 2px solid var(--mint); }
+.admin-center button[aria-disabled=true] { opacity: .65; cursor: progress; }
+.admin-center .ac-bar {
+    grid-column: 1 / -1;
+    padding: 8px 12px 8px 24px;
+    border-bottom: 1px solid var(--edge);
+}
+.hub .admin-center .ac-brand { font-size: 24px; color: var(--mint); }
+.admin-center h2 { flex: 1; outline: none; }
+.admin-center h2 span + span { margin-left: 16px; border-left: 1px solid var(--edge); padding-left: 16px; color: var(--muted); }
+.hub .admin-center .ac-menu { display: none; }
+.admin-center :is(nav, .ac-scroll) { overflow: auto; overscroll-behavior: contain; scroll-padding: 12px; }
+.admin-center nav { padding: 16px 12px; border-right: 1px solid var(--edge); }
+.admin-center nav button { width: 100%; padding: 8px 12px; color: var(--muted); border-radius: 8px; font-weight: 580; margin-bottom: 4px; }
+.admin-center nav button:last-child { margin-top: 24px; }
+.admin-center :is(nav button, .ac-tool, .ac-source, .ac-toggle):hover { background: var(--raised); color: var(--ink); }
+.admin-center nav button[aria-current] { color: var(--mint); background: var(--wash); }
+.admin-center .ac-scroll { padding: 0 24px 24px; background: var(--well); }
+.admin-center .ac-line { justify-content: space-between; }
+.admin-center .ac-sync { padding: 16px 0; border-bottom: 1px solid var(--edge); }
+.admin-center :is(.ac-sync p, .ac-desc, .ac-empty, .ac-detail, .ac-note, .ac-neutral) { color: var(--muted); font-size: .875rem; }
+.admin-center .ac-sync p, .admin-center .ac-desc { display: block; margin-top: 4px; }
+.admin-center :is(.ac-sync p, .ac-toggle .ac-desc) > span { display: inline-block; margin-right: 12px; }
+.admin-center .ac-attention, .admin-center .ac-notice { color: var(--amber); }
+.admin-center :is(.ac-active, .ac-complete, .ac-action) { color: var(--mint); }
+.admin-center section { padding-top: 12px; }
+.admin-center section + section { padding-top: 24px; }
+.admin-center h3 { font-size: 1.0625rem; }
+.admin-center .ac-action { font-size: .875rem; gap: 4px; font-weight: 600; flex: none; }
+.admin-center .ac-action:hover { text-decoration: underline; text-underline-offset: 4px; }
+.admin-center .ac-tool, .admin-center .ac-source {
+    width: 100%;
+    padding: 16px 8px;
+    border-bottom: 1px solid var(--edge);
+    gap: 16px;
+}
+.hub .admin-center .ac-source-icon { color: var(--muted); font-size: 24px; }
+.admin-center :is(.ac-tool, .ac-source):hover .ms { color: var(--mint); }
+.admin-center .ac-arrow { color: var(--muted); margin-left: auto; }
+.admin-center .ac-source {
+    display: grid;
+    align-items: center;
+    grid-template: 'icon name metric arrow' auto 'icon detail metric arrow' auto / auto 1fr minmax(0, 28%) auto;
+    row-gap: 0;
+}
+.admin-center .ac-source-icon { grid-area: icon; }
+.admin-center .ac-source-name { grid-area: name; }
+.admin-center .ac-source-name b, .admin-center .ac-tool b { font-size: 1rem; }
+.admin-center .ac-source .ac-desc { grid-area: detail; }
+.admin-center .ac-arrow { grid-area: arrow; }
+.admin-center .ac-metric { grid-area: metric; text-align: end; font-size: .875rem; }
+.admin-center .ac-metric b { display: block; font-size: .9375rem; }
+.admin-center .ac-source-name span, .admin-center .ac-toggle strong { display: inline-block; margin-left: 12px; font-size: .875rem; }
+.admin-center .ac-job { border-bottom: 1px solid var(--edge); }
+.admin-center .ac-toggle { flex: 1; padding: 12px 8px; border-radius: 8px; }
+.admin-center .ac-toggle .ms { color: var(--muted); }
+.admin-center .ac-detail { padding: 12px 16px; margin-bottom: 12px; border-radius: 8px; background: var(--surface); }
+.admin-center .ac-detail dl { margin-top: 12px; display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; }
+.admin-center .ac-detail dd { color: var(--ink); font-size: 1rem; font-weight: 620; }
+.admin-center :is(.ac-empty, .ac-notice, .ac-note) { padding-top: 12px; }
+@media (max-width: 900px) {
+    .admin-center .ac-source { grid-template: 'icon name arrow' auto 'icon detail arrow' auto 'icon metric arrow' auto / auto 1fr auto; }
+    .admin-center .ac-metric { text-align: start; margin-top: 4px; }
+    .admin-center .ac-metric b { display: inline; font-size: inherit; }
+}
+@media (max-width: 767px) {
+    .hub dialog.admin-center { padding: 0; }
+    .hub .admin-center > .ac-panel {
+        grid-template-columns: minmax(0, 1fr);
+        height: 100%;
+        border: 0;
+        border-radius: 0;
+        padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left);
+    }
+    .admin-center .ac-bar { gap: 8px; padding: 8px; }
+    .hub .admin-center .ac-brand { margin-left: 8px; }
+    .admin-center h2 span:first-child:not(:last-child) { display: none; }
+    .admin-center h2 span + span { padding: 0; margin: 0; border: 0; font-size: 1.0625rem; color: var(--ink); }
+    .hub .admin-center .ac-menu { display: inline-flex; }
+    .admin-center .ac-choosing .ac-scroll, .admin-center .ac-panel:not(.ac-choosing) nav { display: none; }
+    .admin-center nav button { min-height: 52px; }
+    .admin-center .ac-scroll { padding: 0 16px 24px; }
+    .admin-center .ac-line { gap: 8px; }
+    .admin-center .ac-sync { flex-wrap: wrap; }
+    .admin-center .ac-sync > div { flex: 1 1 160px; }
+    .admin-center :is(.ac-sync p, .ac-toggle .ac-desc) > span { display: block; margin-right: 0; }
+    .admin-center .ac-sync strong { font-size: .875rem; }
+    .admin-center .ac-sync .btn { padding-inline: 8px; }
+    .admin-center .ac-source { grid-template: 'name arrow' auto 'detail arrow' auto 'metric arrow' auto / 1fr auto; padding: 12px 0; column-gap: 4px; }
+    .admin-center .ac-source .ac-source-icon { display: none; }
+    .admin-center .ac-detail dl { grid-template-columns: 1fr 1fr; }
+    .admin-center .ac-toggle { padding-inline: 0; gap: 4px; }
+    .admin-center .ac-job .ac-action { max-width: 34%; }
+    .admin-center section + section { padding-top: 12px; }
+}
+@media (prefers-reduced-motion: reduce) {
+    .hub .admin-center > .ac-panel { animation: none; }
+}

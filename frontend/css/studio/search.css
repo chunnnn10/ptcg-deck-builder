@@ -1,0 +1,184 @@
+/* Card library — scoped to the side panel, its menu and the printing inspector. */
+.hub .library {
+    container: card-library / inline-size;
+    min-height: 0;
+    overflow-wrap: anywhere;
+}
+.hub :is(.library, .print-dialog, .card-options) :is(.btn, .icon-btn, select, .segment button, .filter-chips button, .stepper button) {
+    min-height: 44px;
+}
+.hub :is(.library, .print-dialog, .card-options) :is(button, a, select):focus-visible {
+    outline: 2px solid var(--mint);
+    outline-offset: -2px;
+}
+.hub :is(.library, .print-dialog) .btn.primary:focus-visible { outline-color: var(--well); outline-offset: -4px; }
+.hub .library .panel-title { padding-inline: 16px 8px; gap: 8px; }
+.hub .library .segment { border: 0; padding: 0; gap: 0; }
+.hub .library .segment button { min-width: 56px; font-size: 14px; }
+.hub .library .segment [aria-pressed=true] { font-weight: 700; box-shadow: inset 0 -2px var(--mint); }
+.hub .library .icon-btn { width: 44px; }
+.hub .library .library-tools {
+    padding: 12px;
+    max-height: min(62%, 460px);
+    overscroll-behavior: contain;
+}
+.hub .library .search-box { gap: 4px; padding: 4px 4px 4px 12px; border-color: var(--edge); }
+.hub .library .search-box:focus-within { border-color: var(--mint); box-shadow: 0 0 0 3px var(--wash); }
+.hub .library .search-box input { min-height: 44px; min-width: 0; width: 0; padding-inline: 4px; font-size: 16px; }
+.hub .library .search-box .btn { padding: 0 12px; }
+.hub .library :is(.filter-row, .filter-grid) { margin-top: 8px; }
+.hub .library :is(select, .btn.outline), .hub .print-dialog .btn.outline {
+    background: var(--raised);
+    border-color: var(--edge);
+    color: var(--ink);
+}
+.hub .library select { padding: 8px; text-overflow: ellipsis; }
+.hub .library #card-filter-toggle { gap: 4px; padding: 0 8px; }
+.hub .library #card-filter-toggle[aria-expanded=true] { background: var(--wash); color: var(--mint); }
+.hub .library .filter-grid p { grid-column: 1/-1; color: var(--muted); font-size: 13px; }
+.hub .library .filter-grid :is(.facet-set, .facet-mark) { grid-row: 3; }
+.hub .library .filter-chips { gap: 4px; margin-top: 8px; }
+.hub .library .filter-chips button { max-width: 100%; gap: 4px; font-size: 13px; color: var(--mint); padding: 4px 8px; }
+.hub .library .filter-chips button:last-child { margin-left: auto; color: var(--ink); }
+.hub .library .filter-chips button:focus-visible, .hub .library .filter-chips button:hover { text-decoration: underline; }
+.hub .library .results { min-height: 0; padding: 12px; overscroll-behavior: contain; overflow-anchor: none; }
+.hub .library .results-status { align-items: center; flex-wrap: wrap; gap: 8px; font-size: 13px; }
+.hub .library .results-cap { color: var(--muted); margin-top: 16px; }
+.hub .library .search-back { color: var(--mint); justify-content: flex-start; border-radius: 0; border-bottom: 1px solid var(--edge); }
+.hub .library .empty-search { padding-block: clamp(12px, 7dvh, 80px); }
+.hub .library .empty-search :is(h3, p) { margin: 8px 0; }
+.hub .library .empty-search.search-error > .ms { color: var(--amber); }
+.hub .library .search-types { display: flex; justify-content: center; flex-wrap: wrap; gap: 8px; margin-top: 16px; }
+.hub .library .search-types .btn { padding-inline: 12px; }
+.hub .library .result-grid { gap: 16px 8px; grid-template-columns: repeat(auto-fill, minmax(98px, 1fr)); }
+.hub .library .result-tile .art-frame { background: var(--raised); }
+.hub .library .result-tile .art-frame:focus-visible { outline-offset: 2px; }
+.hub .library .art-frame img:not(.art-failed) + .missing-print,
+.hub :is(.library, .print-dialog) img.art-failed { display: none; }
+.hub .library .missing-print { padding: 8px; color: var(--muted); }
+.hub .library .result-tile strong { font-size: 14px; margin-top: 8px; }
+.hub .library .result-ref { display: block; white-space: nowrap; text-overflow: ellipsis; overflow: hidden; font-size: 13px; color: var(--muted); }
+.hub .library .result-tile .stepper { margin-top: 4px; background: var(--well); border-color: var(--edge); }
+.hub .library .stepper button { width: min(44px, 42%); color: var(--ink); }
+.hub .library .stepper button:last-child:not(:disabled) { color: var(--mint); background: var(--wash); }
+.hub .library .stepper button:not(:disabled):hover { background: var(--raised); }
+.hub .library .stepper b { font-size: 13px; }
+.hub .library .result-tile .alias-count { color: var(--ink); background: var(--well); font-size: 12px; }
+@container card-library (width < 324px) {
+    .hub .library .search-box > .ms, .hub .library kbd { display: none; }
+    .hub .library .search-box { padding-left: 4px; }
+    .hub .library .search-types .btn { padding-inline: 8px; }
+}
+@media (pointer: coarse) {
+    .hub .library kbd { display: none; }
+    .hub .library select { font-size: 16px; }
+}
+@media (max-height: 570px) {
+    .hub .library .panel-title { min-height: 48px; }
+    .hub .library .library-tools { padding-block: 4px; max-height: max(64px, 45%); }
+    .hub .library .empty-search { padding-block: 8px; }
+}
+.hub .card-options {
+    padding: 12px;
+    background: var(--surface);
+    border: 1px solid var(--edge);
+    box-shadow: var(--shadow);
+    border-radius: 12px;
+    width: min(232px, 100vw);
+    max-height: 100dvh;
+    overflow-y: auto;
+}
+.hub .card-options p { color: var(--muted); padding-bottom: 8px; }
+.hub .card-options .btn { width: 100%; justify-content: flex-start; }
+
+/* The footer stays outside the scrolling rules. Short viewports use a single scroll. */
+.hub .print-layer { padding: 16px; }
+.hub .print-layer .print-dialog {
+    display: grid;
+    grid-template-columns: minmax(0, 5fr) minmax(0, 6fr);
+    grid-template-rows: minmax(0, 1fr) auto;
+    width: min(960px, 100%);
+    height: min(740px, 100dvh - 48px);
+    overflow: hidden;
+    color: var(--ink);
+    border-color: var(--edge);
+}
+.hub .print-dialog [data-dismiss] { position: absolute; top: 8px; right: 8px; z-index: 2; width: 44px; background: var(--surface); }
+.hub .print-dialog .print-hero {
+    grid-row: 1 / -1;
+    background: var(--well);
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    align-items: center;
+    justify-content: center;
+    min-height: 0;
+    padding: 24px;
+}
+.hub .print-dialog .print-hero img {
+    display: block;
+    width: 100%;
+    max-height: 100%;
+    object-fit: contain;
+    min-height: 0;
+    filter: none;
+    border-radius: 12px;
+}
+.hub .print-no-art { display: grid; justify-items: center; gap: 8px; color: var(--muted); }
+.hub .print-no-art .ms { font-size: 32px; }
+.hub .print-dialog .print-details { min-height: 0; padding: 24px; overflow-y: auto; overscroll-behavior: contain; }
+.hub .print-dialog .print-details h2 { padding-right: 40px; font-size: 24px; font-weight: 720; }
+.hub .print-dialog .print-line { display: flex; gap: 4px 12px; align-items: center; flex-wrap: wrap; margin-block: 4px; }
+.hub .print-dialog .print-meta { font-size: 14px; color: var(--muted); }
+.hub .print-dialog .print-count { color: var(--mint); margin-block: 8px; font-size: 14px; }
+.hub .print-dialog .print-note { color: var(--amber); overflow-wrap: anywhere; }
+.hub .print-dialog .print-note .btn { margin-left: 4px; }
+.hub .print-dialog h3 { font-weight: 680; font-size: 16px; }
+.hub .print-dialog .print-choice { margin: 12px 0; }
+.hub .print-dialog .print-choice .print-line { justify-content: space-between; min-height: 44px; }
+.hub .print-dialog .print-line .btn { color: var(--mint); white-space: normal; max-width: 100%; }
+.hub .print-dialog .variants { gap: 8px; margin-top: 4px; max-height: 168px; padding: 2px; grid-template-columns: repeat(2,minmax(0,1fr)); }
+.hub .print-dialog .variants button {
+    display: flex;
+    text-align: left;
+    align-items: center;
+    color: var(--ink);
+    font-size: 13px;
+    gap: 8px;
+    padding: 8px;
+    background: var(--raised);
+    border: 1px solid var(--edge);
+    border-radius: 8px;
+}
+.hub .print-dialog .variants img { width: 36px; flex: none; object-fit: contain; }
+.hub .print-dialog .variants b { display: block; }
+.hub .print-dialog .variants .ms { margin-left: auto; font-size: 16px; }
+.hub .print-dialog .variants button[aria-pressed=true] { background: var(--wash); color: var(--mint); border-color: var(--mint); }
+.hub .print-dialog .variants button:hover { border-color: var(--mint); }
+.hub .print-dialog .variants button:focus-visible { outline-offset: 1px; }
+.hub .print-effects section { border-top: 1px solid var(--edge); margin-top: 16px; padding-top: 12px; }
+.hub .print-effects p { margin-top: 8px; white-space: pre-wrap; line-height: 1.7; }
+.hub .print-effects b { margin-left: auto; font-size: 18px; }
+.hub .print-effects strong { color: var(--mint); }
+.hub .print-dialog .print-actions { position: static; padding: 12px 24px; border-top: 1px solid var(--edge); box-shadow: none; }
+.hub .print-dialog .print-actions > :not(.print-buttons) { margin-bottom: 8px; max-height: 15dvh; overflow-y: auto; }
+.hub .print-dialog .print-buttons { display: flex; gap: 8px; }
+.hub .print-dialog .print-buttons .btn { flex: 1; white-space: normal; padding: 4px 8px; font-size: 14px; }
+.hub .print-dialog .print-buttons:last-child { color: var(--muted); margin-top: 4px; }
+@media (max-width: 767px) {
+    .hub .print-layer { padding: 8px; }
+    .hub .print-layer .print-dialog { grid-template-columns: 100%; grid-template-rows: auto minmax(0, 1fr) auto; height: calc(100dvh - 16px); }
+    .hub .print-dialog .print-hero { grid-row: auto; padding: 12px; height: clamp(132px, 29dvh, 280px); }
+    .hub .print-dialog .print-details { padding: 16px; }
+    .hub .print-dialog .print-details h2 { font-size: 20px; padding: 0; }
+    .hub .print-dialog .print-actions { padding: 8px 16px max(8px, env(safe-area-inset-bottom)); }
+    .hub .print-dialog .variants button { gap: 4px; padding: 4px; }
+    .hub .print-dialog .variants img { width: 32px; }
+}
+@media (max-height: 560px) {
+    .hub .print-layer .print-dialog { display: block; overflow-y: auto; }
+    .hub .print-dialog [data-dismiss] { position: sticky; float: right; }
+    .hub .print-dialog .print-hero { height: 184px; padding: 12px; }
+    .hub .print-dialog .print-details { overflow: visible; }
+    .hub .print-dialog .print-actions > :not(.print-buttons) { max-height: none; }
+}

@@ -5,7 +5,11 @@ tailwind.config = {
         extend: {
             colors: {
                 // 中性炭黑階（Android Studio 夜間模式色系）
-                gray: {
+                gray: document.documentElement.hasAttribute('data-hub') ? {
+                    50: '#f6f9ff', 100: '#ecf2fc', 200: '#dce6f6', 300: '#c3cfe0',
+                    400: '#9eafc6', 500: '#8fa3be', 600: '#465670', 700: '#293951',
+                    750: '#202e42', 800: '#192536', 850: '#131e2f', 900: '#101a29', 950: '#090f1a'
+                } : {
                     50: '#F1F3F4', 100: '#E8EAED', 200: '#DDDEE1',
                     300: '#C4C7CC', 400: '#9AA0A6', 500: '#6E7278',
                     600: '#3C4043', 700: '#2B2D30', 750: '#26282C',

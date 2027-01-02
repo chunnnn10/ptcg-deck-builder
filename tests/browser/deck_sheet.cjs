@@ -68,7 +68,7 @@ const button = (p,name) => p.getByRole('dialog').getByRole('button',{name,exact:
 const download = p => p.getByRole('link',{name:'下載牌表 PNG'});
 async function menu(p,text) {
     await p.locator('header button').filter({hasText:'menu'}).click();
-    await p.locator('header a').filter({hasText:text}).click();
+    await p.locator('header [data-command]').filter({hasText:text}).click();
 }
 async function openSheet(p) {
     await menu(p,'牌表 PNG / 列印');
@@ -79,7 +79,7 @@ async function importDeck(p) {
     const lines = [26,10,0,27,...qty.map((_,i)=>i).filter(i=>![26,10,0,27].includes(i))]
         .map(i=>({printingId:faces[i].printingId,qty:qty[i]-(i===26?1:0)}));
     lines.push({printingId:faces[26].printingId,qty:1});
-    await menu(p,'導入文字列表');
+    await menu(p,'匯入牌組');
     const dialog = p.getByRole('dialog');
     await dialog.getByRole('combobox').selectOption('json');
     await dialog.getByLabel('牌表內容').fill(JSON.stringify({schemaVersion:2,title:'星海 / 測試',lines,unresolved:[]}));

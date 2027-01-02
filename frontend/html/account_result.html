@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="zh-HK" data-hub data-palette="amber">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+    <meta name="robots" content="noindex,nofollow">
+    <title>{{ title }} · Chun Deck Builder</title>
+    <script src="/static/js/studio_boot.js"></script>
+    <link rel="stylesheet" href="/static/css/style.css">
+    <link rel="stylesheet" href="/static/css/studio/core.css">
+    <style>
+        body.hub { display:grid; place-items:center; margin:0; min-height:100dvh; height:auto; overflow:auto; background:var(--well); color:var(--ink); }
+        main { box-sizing:border-box; margin:24px; width:min(460px,calc(100vw - 48px)); border:1px solid var(--edge); border-radius:22px; padding:clamp(20px,6vw,40px); background:var(--surface); box-shadow:var(--shadow); }
+        header { display:flex; gap:10px; align-items:center; color:var(--mint); font-size:18px; font-weight:700; }
+        h1 { font-size:clamp(22px,5vw,30px); margin:28px 0 8px; } p { margin:0 0 28px; color:var(--muted); line-height:1.75; }
+        main a { text-decoration:none; min-height:46px; box-sizing:border-box; }
+    </style>
+</head>
+<body class="hub">
+    <main>
+        <header><img src="/favicon.ico" width="32" height="32" alt=""> Chun Deck Builder</header>
+        <h1>{{ title }}</h1><p>{{ message }}</p>
+        <a class="btn primary" href="/" rel="noreferrer">返回工作台 <span class="ms" aria-hidden="true">arrow_forward</span></a>
+    </main>
+</body>
+</html>

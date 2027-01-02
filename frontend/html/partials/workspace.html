@@ -1,101 +1,145 @@
-<section class="h-full flex flex-col bg-gray-850 select-none" @click="closeWsContextMenu">
-    <div class="h-12 px-3 border-b border-gray-700 bg-gray-800 flex items-center justify-between">
-        <div class="font-bold text-sm text-gray-100 flex items-center gap-2">
-            <span class="ms text-blue-300" aria-hidden="true">account_tree</span>Workspace
-        </div>
-        <div class="flex items-center gap-1">
-            <button v-if="isWorkspaceAvailable" @click="createNewFolder(null)" class="w-8 h-8 rounded hover:bg-gray-700" title="新增資料夾" aria-label="新增資料夾">
+<section class="workspace ws-space" aria-label="工作區" @click="closeWsContextMenu">
+    <div class="panel-title">
+        <h2>工作區</h2>
+        <div class="ws-tools">
+            <button v-if="isWorkspaceAvailable" @click="createNewFolder(null)" class="icon-btn" title="新增資料夾" aria-label="新增資料夾">
                 <span class="ms" aria-hidden="true">create_new_folder</span>
             </button>
-            <button @click="createNewDeck(null)" class="w-8 h-8 rounded hover:bg-gray-700" title="新增牌組" aria-label="新增牌組">
+            <button @click="wsView === 'local' ? createLocalDraft() : createNewDeck(null)" class="icon-btn" :disabled="sessionExpired && wsView !== 'local'"
+                :title="wsView === 'local' ? '新增本機草稿' : '新增牌組'" :aria-label="wsView === 'local' ? '新增本機草稿' : '新增牌組'">
                 <span class="ms" aria-hidden="true">note_add</span>
             </button>
-            <button @click="refreshDrafts(); loadWorkspace()" class="w-8 h-8 rounded hover:bg-gray-700" title="重新整理" aria-label="重新整理">
+            <button @click="refreshDrafts(); loadWorkspace()" class="icon-btn" title="重新整理" aria-label="重新整理" :disabled="workspaceLoading">
                 <span class="ms" :class="{'animate-spin': workspaceLoading}" aria-hidden="true">refresh</span>
             </button>
-            <button @click="closeSidePanel" class="md:hidden w-8 h-8 rounded hover:bg-gray-700" title="關閉">
-                <span class="ms" aria-hidden="true">close</span>
-            </button>
+            <button @click="closeSidePanel" class="icon-btn" title="關閉工作區" aria-label="關閉工作區"><span class="ms" aria-hidden="true">close</span></button>
         </div>
     </div>
-    <div class="flex-1 min-h-0 overflow-y-auto custom-scroll p-2" @dragover.prevent="handleWsDragOver({event: $event})" @drop.stop.prevent="handleWsDrop({event: $event})">
-        <div v-if="!isAuthenticated" class="text-xs text-gray-300 leading-relaxed p-3 bg-gray-800 rounded-lg mb-2">
-            <strong>訪客模式</strong> · 編輯只存於此瀏覽器。訪客草稿可由此瀏覽器的其他使用者開啟；清除網站資料會移除草稿。
-            <button class="text-blue-300 underline" @click="openAuthModal('login')">登入以另存至帳戶或分享</button>
+    <div class="ws-views" role="group" aria-label="文件位置">
+        <button :aria-pressed="wsView === 'cloud'" @click="changeWsView('cloud')"><span class="ms" aria-hidden="true">cloud</span>雲端</button>
+        <button :aria-pressed="wsView === 'recent'" @click="changeWsView('recent')"><span class="ms" aria-hidden="true">history</span>最近</button>
+        <button :aria-pressed="wsView === 'local'" @click="changeWsView('local')"><span class="ms" aria-hidden="true">devices</span>本機<span v-if="localDrafts.length + guestDrafts.length" class="ws-local-count">[[ localDrafts.length + guestDrafts.length ]]</span></button>
+    </div>
+    <div v-if="wsView !== 'cloud' || isWorkspaceAvailable" class="ws-search">
+        <span class="ms" aria-hidden="true">search</span>
+        <input type="text" v-model="wsQuery" aria-label="尋找工作區文件" autocomplete="off" enterkeyhint="search"
+            :placeholder="wsView === 'cloud' ? '尋找牌組或資料夾' : wsView === 'recent' ? '尋找最近開啟的牌組' : '尋找本機草稿'"
+            @keydown.esc="if (wsQuery && !$event.isComposing) { $event.preventDefault(); wsQuery = '' }"
+            @keydown.enter="!$event.isComposing && $event.target.blur()">
+        <button v-if="wsQuery" class="icon-btn" aria-label="清除搜尋" @click="wsQuery = ''; $event.currentTarget.previousElementSibling.focus()"><span class="ms" aria-hidden="true">close</span></button>
+        <label v-else-if="wsView === 'cloud'" class="ws-sort" :title="'排列方式：' + ({original:'原有次序', name:'名稱', updated:'最近更新'})[wsSort]">
+            <span class="ms" aria-hidden="true">[[ wsSort === 'name' ? 'sort_by_alpha' : wsSort === 'updated' ? 'schedule' : 'sort' ]]</span>
+            <select v-model="wsSort" aria-label="排列方式">
+                <option value="original">原有次序</option><option value="name">按名稱</option><option value="updated">最近更新</option>
+            </select>
+        </label>
+    </div>
+    <div class="tree-scroll custom-scroll" :key="wsView" @dragover.prevent="handleWsDragOver({event: $event})"
+        @drop.stop.prevent="wsView === 'cloud' && !wsQuery.trim() && handleWsDrop({event: $event})">
+        <div v-if="wsOpening" class="ws-line" role="status"><span class="truncate">正在開啟「[[ wsOpening.name ]]」…</span><button @click="cancelOpening">取消</button></div>
+        <div v-else-if="wsOpenError && isWorkspaceAvailable" class="ws-line ws-warn"><span class="truncate">未能開啟「[[ wsOpenError.item.name ]]」</span><button @click="openWorkspaceDeck(wsOpenError.item)">重試</button></div>
+        <div v-if="deletingItem" class="ws-line" role="status">正在核對刪除項目…</div>
+        <div v-if="wsView !== 'local' && treeIssue && isWorkspaceAvailable" class="ws-message ws-warn" role="alert">
+            [[ treeIssue ]] <button :disabled="workspaceLoading" @click="loadWorkspace">重新讀取</button>
         </div>
-        <details v-if="guestDrafts.length" class="text-xs mb-3 p-2 text-blue-200 rounded border border-blue-900">
-            <summary class="cursor-pointer">保留於本機的訪客草稿（[[ guestDrafts.length ]]）</summary>
-            <p class="py-2 text-gray-300">不會自動上載。開啟副本後，可選擇另存到此帳戶。</p>
-            <button v-for="d in guestDrafts" :key="d.draftId" @click="recoverLocalDraft(d, true)" class="w-full text-left py-1 truncate hover:underline">開啟副本 · [[ d.title ]]</button>
-        </details>
-        <div v-if="localDrafts.length" class="text-xs mb-3 border-b border-gray-700 pb-2">
-            <div class="text-amber-300 px-2 py-1">本機草稿 · 尚未同步</div>
-            <div v-for="d in localDrafts" :key="d.draftId" class="flex items-center px-2 gap-2">
-                <button @click="recoverLocalDraft(d)" class="flex-1 truncate py-1 text-left hover:underline" :title="d.title">[[ d.title ]] · [[ formatTimelineTime(d.time) ]]</button>
-                <button class="text-red-300 hover:underline" @click="discardLocalDraft(d)">移除</button>
+        <div v-if="wsView !== 'local' && workspaceLoading" class="ws-line" role="status">[[ workspaceTree.length ? '正在更新清單…' : '正在讀取雲端文件…' ]]</div>
+        <div v-if="wsView === 'cloud' && !isWorkspaceAvailable" class="ws-empty">
+            <span class="ms" aria-hidden="true">cloud_off</span>
+            <strong>[[ sessionExpired ? '同步已暫停' : '登入後可使用雲端' ]]</strong>
+            <p>本機草稿不會自動上載。</p>
+            <button v-if="!sessionExpired" class="btn outline" @click="openAuthModal('login')">登入</button>
+        </div>
+        <template v-else-if="wsView === 'cloud' && !wsQuery.trim()">
+            <div v-if="workspaceTree.length" class="ws-tree" role="tree" aria-label="我的雲端" @keydown="wsTreeKeys">
+                <workspace-tree-node v-for="item in wsCloudTree" :key="item.id" :item="item" :depth="0"
+                    :current-item="currentItem" :expanded-folders="expandedFolders" :has-unsaved-changes="hasUnsavedChanges"
+                    @toggle-folder="toggleFolder" @open-deck="openWorkspaceDeck" @context-menu="openWsContextMenu"
+                    @drag-start="handleWsDragStart" @drag-over="handleWsDragOver" @drop="handleWsDrop">
+                </workspace-tree-node>
             </div>
-        </div>
-        <div v-if="treeIssue" class="text-xs text-amber-300 p-2" role="alert">
-            [[ treeIssue ]] <button :disabled="workspaceLoading" class="underline" @click="loadWorkspace">重新讀取</button>
-        </div>
-        <div v-if="workspaceLoading && !workspaceTree.length" class="text-center py-8 text-gray-400 text-xs">載入工作區中…</div>
-        <div v-else-if="!workspaceTree.length" class="text-center py-8 text-gray-400 text-xs">
-            <p v-if="isWorkspaceAvailable && !treeIssue">尚未建立牌組。</p>
-            <button @click="createNewDeck(null)" class="mt-3 bg-blue-600 hover:bg-blue-500 text-white px-3 py-1.5 rounded">
-                <span class="ms mr-1" aria-hidden="true">add</span>[[ isAuthenticated ? '新增牌組' : '新增本機草稿' ]]
-            </button>
-        </div>
-        <workspace-tree-node v-else v-for="item in workspaceTree" :key="item.id" :item="item" :depth="0"
-            :current-item="currentItem" :expanded-folders="expandedFolders" :has-unsaved-changes="hasUnsavedChanges"
-            @toggle-folder="toggleFolder" @open-deck="openDeck" @context-menu="openWsContextMenu"
-            @drag-start="handleWsDragStart" @drag-over="handleWsDragOver" @drop="handleWsDrop">
-        </workspace-tree-node>
-    </div>
-    <div v-if="currentItem" class="border-t border-gray-700 max-h-56 flex flex-col">
-        <div class="px-3 py-1 flex items-center justify-between text-xs text-gray-300">
-            <div class="font-bold"><span class="ms text-blue-300 mr-1" aria-hidden="true">history</span>版本紀錄</div>
-            <button @click.stop="loadTimeline" class="w-7 h-7 hover:bg-gray-700 rounded" title="重新載入版本紀錄">
-                <span class="ms" :class="{'animate-spin': timelineLoading}" aria-hidden="true">refresh</span>
-            </button>
-        </div>
-        <div class="overflow-y-auto custom-scroll px-2 pb-2 space-y-1">
-            <div v-if="activeDeckTab.timelineError" class="text-xs text-amber-300 px-2">[[ activeDeckTab.timelineError ]]</div>
-            <div v-else-if="!timelineEntries.length" class="text-xs text-gray-400 px-2">[[ timelineLoading ? '載入中…' : '未有版本紀錄' ]]</div>
-            <button v-for="entry in timelineEntries" :key="entry.id" @click.stop="restoreTimeline(entry)"
-                :disabled="timelineRestoring || entry.read_only || activeDeckTab.readOnly || activeDeckTab.paused || activeDeckTab.syncError || activeDeckTab.invalidParent || activeDeckTab.locked || !isWorkspaceAvailable"
-                class="w-full text-left px-2 py-1.5 rounded hover:bg-gray-800 disabled:opacity-50 border-l border-gray-700 hover:border-blue-500">
-                <div class="flex items-center justify-between gap-2 text-xs">
-                    <span class="truncate">[[ entry.revision ? 'v' + entry.revision : '舊快照' ]] · [[ entry.action || '更新' ]]</span>
-                    <span class="shrink-0 text-gray-400">[[ entry.read_only ? '唯讀' : (entry.card_count ?? '待核') + ' 張' ]]</span>
-                </div>
-                <div class="text-[10px] text-gray-400 truncate">[[ formatTimelineTime(entry.created_at) ]] · [[ entry.read_only ? entry.classification : '還原為新版本' ]]</div>
-            </button>
-        </div>
-    </div>
-    <div v-if="activeDeckTab" class="p-2 border-t border-gray-700 bg-gray-800 text-xs">
-        <div class="mb-2 flex items-center justify-between gap-2">
-            <span class="truncate" :title="activeDeckTab.title">[[ activeDeckTab.title ]]</span>
-            <span class="shrink-0" :class="hasUnsavedChanges || activeDeckTab.syncError ? 'text-amber-300' : 'text-gray-300'">[[ saveStatus ]]</span>
-        </div>
-        <div class="flex gap-2">
-            <button v-if="currentItem" @click="saveCurrentDeck" :disabled="!hasUnsavedChanges || activeDeckTab.invalidParent || activeDeckTab.locked || activeDeckTab.saving || !isWorkspaceAvailable || (activeDeckTab.syncError && !activeDeckTab.syncError.retryable)"
-                class="flex-1 rounded bg-green-700 py-2 disabled:bg-gray-700 disabled:text-gray-400">[[ activeDeckTab.pendingSave ? '原要求重試' : activeDeckTab.paused ? '確認並儲存' : '儲存' ]]</button>
-            <button @click="saveAsNewDeck(null)" :disabled="activeDeckTab.locked || activeDeckTab.readOnly || sessionExpired" class="flex-1 rounded bg-blue-600 py-2 disabled:opacity-40">
-                [[ currentItem ? '另存副本' : isAuthenticated ? '儲存至 Workspace' : '儲存於本機' ]]
-            </button>
-            <button v-if="currentItem" :disabled="activeDeckTab.locked || !isWorkspaceAvailable" @click="openSaveModal" class="rounded px-2 bg-gray-700">分享</button>
-        </div>
-    </div>
-    <div v-if="wsContextMenu.visible && wsContextMenu.item" @click.stop class="fixed z-[100] bg-gray-800 border border-gray-600 rounded-xl shadow-2xl p-1 min-w-[164px] flex flex-col text-sm"
-        :style="{ left: wsContextMenu.x + 'px', top: wsContextMenu.y + 'px' }">
-        <button class="rounded p-2 hover:bg-gray-700 text-left" @click="handleWsContextAction('open')">[[ wsContextMenu.item.type === 'deck' ? '開啟' : '展開／收合' ]]</button>
-        <button v-if="wsContextMenu.item.type === 'deck'" class="rounded p-2 text-green-300 hover:bg-gray-700 text-left" @click="handleWsContextAction('publish')">發佈／管理分享</button>
-        <template v-else>
-            <button class="rounded p-2 hover:bg-gray-700 text-left" @click="handleWsContextAction('newDeck')">新增牌組</button>
-            <button class="rounded p-2 hover:bg-gray-700 text-left" @click="handleWsContextAction('newFolder')">新增資料夾</button>
+            <div v-else-if="!treeIssue && !workspaceLoading" class="ws-empty">
+                <span class="ms" aria-hidden="true">folder_open</span><strong>雲端未有文件</strong>
+                <button @click="createNewDeck(null)" class="btn outline">新增雲端牌組</button>
+            </div>
         </template>
-        <button v-if="wsContextMenu.item.parent_id || wsContextMenu.item.invalid_parent" class="rounded p-2 hover:bg-gray-700 text-left" @click="handleWsContextAction('moveRoot')">移至根層</button>
-        <button :disabled="wsContextMenu.item.read_only || wsContextMenu.item.invalid_parent" class="rounded p-2 hover:bg-gray-700 text-left disabled:opacity-40" @click="handleWsContextAction('rename')">重新命名</button>
-        <button :disabled="deletingItem" class="rounded p-2 text-red-300 hover:bg-gray-700 text-left" @click="handleWsContextAction('delete')">刪除…</button>
+        <template v-else>
+            <p v-if="wsView === 'local' && !isAuthenticated" class="ws-message">訪客草稿只存於此瀏覽器，其他使用者亦可開啟。清除網站資料會移除草稿。<button @click="openAuthModal('login')">登入以另存至雲端</button></p>
+            <p v-else-if="wsView === 'local' && guestDrafts.length" class="ws-message">訪客草稿只會開啟副本，不會自動上載。</p>
+            <p v-if="wsQuery.trim() && wsRows.length" class="ws-result" role="status">找到 [[ wsRows.length ]] 個項目</p>
+            <div v-for="row in wsRows" :key="row.key" class="ws-row" :class="{active: row.tab ? row.tab.id === activeDeckTabId : row.item && row.item.id === currentItem?.id}">
+                <button class="ws-document" :title="row.name + ' · ' + row.info" @click="openWsRow(row, !isDesktop ? closeSidePanel : null)">
+                    <span class="ms" aria-hidden="true">[[ row.item?.type === 'folder' ? 'folder' : row.item || (wsView === 'recent' && row.tab?.workspaceItemId) ? 'cloud' : 'draft' ]]</span>
+                    <span class="ws-doc-text"><span class="truncate">[[ row.name ]]</span><span class="truncate">[[ row.info ]]</span></span>
+                    <span v-if="row.item?.read_only" class="ws-warn">唯讀</span>
+                    <span v-else-if="row.tab?.syncError" class="ms ws-warn" title="未同步">sync_problem</span>
+                </button>
+                <button v-if="row.item" class="icon-btn" aria-label="項目選單" @click.stop="openWsContextMenu({event:$event,item:row.item})"><span class="ms" aria-hidden="true">more_horiz</span></button>
+                <button v-else-if="row.draft && !row.guest" class="icon-btn" title="移除本機草稿" :aria-label="'移除本機草稿：' + row.name" @click="discardLocalDraft(row.draft)"><span class="ms" aria-hidden="true">delete</span></button>
+            </div>
+            <div v-if="!wsRows.length && (wsView === 'local' || (!workspaceLoading && !treeIssue))" class="ws-empty" role="status">
+                <template v-if="wsQuery.trim()"><strong>找不到相符的項目</strong><button class="btn outline" @click="wsQuery = ''">清除搜尋</button></template>
+                <template v-else-if="wsView === 'recent'"><strong>未有最近開啟的牌組</strong><p>這個視窗開啟過的牌組會顯示在這裏。</p></template>
+                <template v-else><strong>未有本機草稿</strong><button class="btn outline" @click="createLocalDraft">新增本機草稿</button></template>
+            </div>
+        </template>
+    </div>
+    <div v-if="currentItem" class="timeline" :class="{expanded: wsHistory}">
+        <div class="ws-history-title">
+            <button @click="wsHistory = !wsHistory" :aria-expanded="wsHistory" aria-controls="ws-versions">
+                <span class="ms" aria-hidden="true">history</span>版本紀錄<span class="ms" aria-hidden="true">[[ wsHistory ? 'expand_more' : 'expand_less' ]]</span>
+            </button>
+            <button class="icon-btn" @click="loadTimeline" :disabled="timelineLoading || !isWorkspaceAvailable" title="重新載入版本紀錄" aria-label="重新載入版本紀錄"><span class="ms" :class="{'animate-spin': timelineLoading}" aria-hidden="true">refresh</span></button>
+        </div>
+        <div v-show="wsHistory" id="ws-versions" class="custom-scroll">
+            <p v-if="activeDeckTab.timelineError" class="ws-warn" role="alert">[[ activeDeckTab.timelineError ]]</p>
+            <p v-else-if="!timelineEntries.length" role="status">[[ timelineLoading ? '正在讀取…' : '未有版本紀錄' ]]</p>
+            <button v-for="entry in timelineEntries" :key="entry.id" @click="restoreTimeline(entry)" :title="entry.action"
+                :disabled="!wsCanRestore || entry.is_deleted || entry.read_only">
+                <span class="truncate">[[ entry.revision ? 'v' + entry.revision : '舊快照' ]] · [[ entry.action || '更新' ]]</span>
+                <span>[[ entry.read_only ? '唯讀' : (entry.card_count ?? '待核') + ' 張' ]]</span>
+                <span class="truncate">[[ formatTimelineTime(entry.created_at) ]] [[ entry.read_only || entry.is_deleted || activeDeckTab.readOnly ? '· 不可還原' : wsCanRestore ? '· 還原為新版本' : '· 暫停還原' ]]</span>
+            </button>
+        </div>
+    </div>
+    <div v-if="activeDeckTab" class="ws-bottom">
+        <div class="ws-status"><span class="truncate" :title="activeDeckTab.title">[[ activeDeckTab.title ]]</span>
+            <span :class="{'ws-warn': hasUnsavedChanges || activeDeckTab.syncError || activeDeckTab.localIssue}" role="status">[[ saveStatus ]]</span>
+        </div>
+        <div v-if="activeDeckTab.readOnly" class="ws-line"><span>請核對原文，不能編輯或分享。</span><button @click="closeSidePanel">查看原文</button></div>
+        <div v-else-if="sessionExpired" class="ws-line">請在頁首重新登入原有帳戶，再核對儲存狀態。</div>
+        <div v-else class="ws-actions">
+            <button v-if="activeDeckTab.syncError?.status === 409" class="btn primary" :disabled="activeDeckTab.locked || !isWorkspaceAvailable" @click="openWsConflict()">處理衝突</button>
+            <button v-else-if="activeDeckTab.invalidParent" class="btn outline" :disabled="activeDeckTab.locked || !isWorkspaceAvailable" @click="moveItem(currentItem.id, null)">移至根層</button>
+            <button v-else-if="currentItem" @click="saveCurrentDeck" :disabled="!hasUnsavedChanges || activeDeckTab.locked || activeDeckTab.saving || !isWorkspaceAvailable || (activeDeckTab.syncError && !activeDeckTab.syncError.retryable)"
+                class="btn outline">[[ activeDeckTab.pendingSave ? '原要求重試' : activeDeckTab.paused ? '確認儲存' : activeDeckTab.syncError?.retryable ? '重試' : '儲存' ]]</button>
+            <button @click="saveAsNewDeck(null)" :disabled="activeDeckTab.locked" class="btn" :class="activeDeckTab.syncError?.status === 409 ? 'outline' : 'primary'">
+                [[ currentItem ? '另存副本' : isAuthenticated ? '儲存至雲端' : '儲存於本機' ]]
+            </button>
+            <button v-if="currentItem" :disabled="activeDeckTab.locked || !isWorkspaceAvailable" @click="openSaveModal" class="icon-btn" title="分享" aria-label="分享"><span class="ms" aria-hidden="true">share</span></button>
+        </div>
+    </div>
+    <div v-if="showWsMenu && wsContextMenu.item" data-layer="工作區項目" class="ws-menu-layer" @click.self="closeWsContextMenu">
+        <div class="modal-panel" role="dialog" aria-modal="true" aria-labelledby="ws-menu-title" @click.stop
+            :style="{ '--ws-x': wsContextMenu.x + 'px', '--ws-y': wsContextMenu.y + 'px' }">
+            <div class="ws-menu-head"><strong id="ws-menu-title">[[ wsContextMenu.item.name ]]</strong>
+                <button data-dismiss class="icon-btn" @click="closeWsContextMenu" aria-label="關閉選單"><span class="ms" aria-hidden="true">close</span></button>
+            </div>
+            <button @click="handleWsContextAction('open', !isDesktop ? closeSidePanel : null)"><span class="ms" aria-hidden="true">open_in_new</span>[[ wsContextMenu.item.type === 'deck' || wsQuery.trim() ? '開啟' : '展開／收合' ]]</button>
+            <p v-if="wsContextMenu.item.read_only" class="ws-warn">唯讀文件，只可檢視原文。</p>
+            <template v-else>
+                <template v-if="wsContextMenu.item.type === 'deck'">
+                    <button :disabled="wsMenuBlocked" @click="handleWsContextAction('copy')"><span class="ms" aria-hidden="true">file_copy</span>另存副本</button>
+                    <button :disabled="wsMenuBlocked || wsContextMenu.item.invalid_parent" @click="handleWsContextAction('publish')"><span class="ms" aria-hidden="true">share</span>發佈／管理分享</button>
+                </template>
+                <template v-else>
+                    <button :disabled="wsMenuBlocked || wsContextMenu.item.invalid_parent" @click="handleWsContextAction('newDeck')"><span class="ms" aria-hidden="true">note_add</span>新增牌組</button>
+                    <button :disabled="wsMenuBlocked || wsContextMenu.item.invalid_parent" @click="handleWsContextAction('newFolder')"><span class="ms" aria-hidden="true">create_new_folder</span>新增資料夾</button>
+                </template>
+                <button :disabled="wsMenuBlocked || wsContextMenu.item.invalid_parent" @click="handleWsContextAction('rename')"><span class="ms" aria-hidden="true">edit</span>重新命名</button>
+                <button :disabled="!wsMenuCanMove" @click="handleWsContextAction('move')"><span class="ms" aria-hidden="true">drive_file_move</span>移動至…</button>
+                <button v-if="wsContextMenu.item.parent_id || wsContextMenu.item.invalid_parent" :disabled="wsMenuBlocked" @click="handleWsContextAction('moveRoot')"><span class="ms" aria-hidden="true">drive_folder_upload</span>移至根層</button>
+                <button :disabled="wsMenuBlocked || deletingItem || wsContextMenu.item.invalid_parent" class="ws-warn" @click="handleWsContextAction('delete')"><span class="ms" aria-hidden="true">delete</span>刪除…</button>
+            </template>
+        </div>
     </div>
 </section>

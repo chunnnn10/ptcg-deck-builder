@@ -29,6 +29,7 @@ import re
 import sys
 import unicodedata
 from collections import Counter
+from copy import deepcopy
 from typing import Any, Callable, Iterable, Mapping
 
 from .card_name_overrides import ENERGY_NAME_MAP, TRAINER_NAME_MAP
@@ -78,17 +79,17 @@ _NAME_LOOKUP.update({'リザードンex': '噴火龍ex', 'charizardex': '噴火�
 
 # Known ACE SPEC names (TW / JP / EN). A trusted lookup may also set ``ace_spec``.
 _ACE_SPEC_NAMES = frozenset(normalize_card_name(n) for n in (
-    '極限腰帶', '能量輸送PRO', '遺產能量', '不公印章', '特殊紅牌', '大師球', '頂尖捕捉器', '英雄斗篷',
+    '極限腰帶', '能量輸送PRO', '遺產能量', '不公印章', '新衝天能量', '大師球', '頂尖捕捉器', '英雄斗篷',
     'マキシマムベルト', 'エネルギー転送PRO', 'レガシーエネルギー', 'アンフェアスタンプ', 'マスターボール',
     'プライムキャッチャー', 'ヒーローマント', 'ネオアッパーエネルギー', 'シークレットボックス',
     'サバイバルブレス', 'すいとるサイクロン', '覚醒のドラム', 'リブートポッド', 'ハイパーアロマ',
-    'きらめく結晶', 'デンジャラスレーザー', 'デラックスボム', '特殊レッドカード',
+    'きらめく結晶', 'デンジャラスレーザー', 'デラックスボム',
     'Maximum Belt', 'Energy Search Pro', 'Legacy Energy', 'Unfair Stamp', 'Master Ball', 'Prime Catcher',
     "Hero's Cape", 'Neo Upper Energy', 'Secret Box', 'Survival Brace', 'Scoop Up Cyclone',
     'Awakening Drum', 'Reboot Pod', 'Hyper Aroma', 'Sparkling Crystal', 'Dangerous Laser',
     'Deluxe Bomb', 'Grand Tree', 'Megaton Blower', 'Precious Trolley', 'Poké Vital A',
     'Treasure Tracker', 'Brilliant Blender', 'Amulet of Hope', 'Neutralization Zone', 'Max Rod',
-    'Ace Spec Red Card', 'Special Red Card', 'Miracle Headset',
+    'Ace Spec Red Card', 'Miracle Headset',
 ))
 _RADIANT_PREFIXES = ('光輝', '輝耀', 'かがやく', 'radiant')
 
@@ -326,13 +327,17 @@ def printing_id_of(card: Mapping) -> str:
         if type(value) in (str, int) and str(value).strip():
             return str(value).strip()
     image = card.get('image_file')
-    return image.replace('\\', '/').rsplit('/', 1)[-1].split('.', 1)[0] if isinstance(image, str) else ''
+    return image.replace('\\', '/').rsplit('/', 1)[-1].rsplit('.', 1)[0].strip() if isinstance(image, str) else ''
 
 
 def _unwrap(raw, hint, errors):
     """Return rows, source hint, number of resolved lines and strict V2 flag."""
     if isinstance(raw, Mapping):
         strict = 'schemaVersion' in raw
+        wrappers = [key for key in ('instances', 'cards', 'deck', 'entries') if isinstance(raw.get(key), list)]
+        if len(wrappers) > 1 or (wrappers and ('lines' in raw or raw.get('unresolved'))):
+            errors.append({'code': 'not_a_deck', 'message': '不可同時提供多份牌表'})
+            return [], hint, 0, strict
         if strict or 'lines' in raw:
             lines, pending = raw.get('lines'), raw.get('unresolved', [])
             if not isinstance(lines, list) or not isinstance(pending, list):
@@ -362,13 +367,33 @@ def _card_fields(row):
 
 def _valid_reference(card, row):
     for field in ('card_id', 'id', 'printing_id', *INSTANCE_ID_FIELDS):
-        if row.get(field) is not None and type(row[field]) not in (str, int):
+        value = (row if field in INSTANCE_ID_FIELDS else card).get(field)
+        if value is not None and not (isinstance(value, str) or type(value) is int and abs(value) < 2**53):
             return False
     for field in ('name', 'card_name', 'logical_card_key', 'image_file'):
         if card.get(field) is not None and not isinstance(card[field], str):
             return False
     if 'printingId' in card:
         return isinstance(card['printingId'], str) and bool(card['printingId'].strip())
+    return True
+
+
+def _valid_facts(row, strict):
+    """Nested facts cannot change which line or how many copies are read."""
+    inner = row['card']
+    if not isinstance(inner, Mapping) or 'card' in inner or any(k in inner for k in INSTANCE_ID_FIELDS):
+        return False
+    if ((row.get('printingId') or row.get('printing_id') is not None)
+            and (inner.get('printingId') or inner.get('printing_id') is not None)
+            and printing_id_of(row) != printing_id_of(inner)):
+        return False
+    # The Limitless join repeats count on the card as well as qty on the line.
+    if any(k in inner for k in QTY_FIELDS):
+        if strict or not any(k in row for k in QTY_FIELDS) or ('qty' in inner and type(inner['qty']) is not int):
+            return False
+        values = {parse_qty(part[k]) for part in (row, inner) for k in QTY_FIELDS if k in part}
+        if None in values or len(values) != 1:
+            return False
     return True
 
 
@@ -385,15 +410,16 @@ def normalize_deck_entries(raw_cards: Any, *, source_hint: str | None = None) ->
     rows, hint, resolved, strict = _unwrap(raw_cards, source_hint, errors)
     parsed, occurrences = [], Counter()
     for index, row in enumerate(rows):
-        if not isinstance(row, Mapping) or not isinstance(row.get('card', {}), Mapping):
+        if not isinstance(row, Mapping) or ('card' in row and not _valid_facts(row, strict)):
             errors.append({'code': 'malformed_entry', 'index': index})
             continue
         card = _card_fields(row)
         pid = printing_id_of(card)
         names = _names(card, _ALL_NAME_FIELDS + ('logical_card_key',))
         instance_id = any(row.get(f) not in (None, '') for f in INSTANCE_ID_FIELDS)
-        if (not pid and not names or not _valid_reference(card, row)
-                or strict and (instance_id or (index < resolved) != bool(pid)
+        if (not _valid_reference(card, row) or (not pid and (not names or (card.get('image_file') or '').strip()))
+                or (pid and card.get('missing'))
+                or strict and (any(k in row for k in INSTANCE_ID_FIELDS) or (index < resolved) != bool(pid)
                                or (index < resolved and 'printingId' not in row))):
             errors.append({'code': 'malformed_entry', 'index': index})
             continue
@@ -405,7 +431,8 @@ def normalize_deck_entries(raw_cards: Any, *, source_hint: str | None = None) ->
                 or strict and len(values) != 1):
             errors.append({'code': 'invalid_qty', 'index': index, 'message': '張數必須為正整數'})
             continue
-        identity = (pid,) if pid else (names[0], str(card.get('set_code')), str(card.get('set_number')))
+        identity = (pid,) if pid else (names[0], *(str(v) if v is not None else None
+                                                   for v in (card.get('set_code'), card.get('set_number'))))
         occurrences[identity] += 1
         explicit = hint == 'lines' or ('printingId' in row and 'qty' in row)
         parsed.append((index, card, pid, identity, values[0] if values else 1, instance_id, explicit))
@@ -466,8 +493,8 @@ def to_deck_v2(raw_cards: Any, *, title: str | None = None, fmt: str | None = No
     fmt = doc.get('format', 'standard') if fmt is None else fmt
     if fmt not in FORMATS:
         norm['errors'].append({'code': 'unknown_format'})
-    if norm['errors']:
-        raise DeckContractError('Invalid deck structure', norm['errors'])
+    if norm['errors'] or norm['ambiguous']:
+        raise DeckContractError('Invalid deck structure', norm['errors'] + norm['ambiguous'])
     keep = set(keep_fields) - set(QTY_FIELDS + INSTANCE_ID_FIELDS)
     lines = []
     previous = None
@@ -486,15 +513,15 @@ def to_deck_v2(raw_cards: Any, *, title: str | None = None, fmt: str | None = No
         rules_version = rules_version or doc.get('rulesVersion')
     return {'schemaVersion': SCHEMA_VERSION, 'title': str(doc.get('title', '') if title is None else title),
             'format': fmt, 'rulesVersion': str(rules_version or rules_version_for(fmt)), 'lines': lines,
-            'sourceRef': dict(source) if isinstance(source, Mapping) else None,
-            'unresolved': [{**e['card'], 'qty': e['qty']} for e in norm['unresolved']]}
+            'sourceRef': deepcopy(dict(source)) if isinstance(source, Mapping) else None,
+            'unresolved': [{**deepcopy(e['card']), 'qty': e['qty']} for e in norm['unresolved']]}
 
 
 def expand_instances(lines: Any, *, instance_id_factory: Callable[[], str] | None = None) -> list[dict]:
     """Expand checked quantity lines, never carrying a previous instance ID or weight."""
     if isinstance(lines, Mapping) and 'entries' in lines and 'errors' in lines:
-        if lines['errors']:
-            raise DeckContractError('Invalid quantity lines', lines['errors'])
+        if lines['errors'] or lines.get('ambiguous'):
+            raise DeckContractError('Invalid quantity lines', lines['errors'] + lines.get('ambiguous', []))
         lines = [{'card': e['card'], 'qty': e['qty']} for e in lines['entries']]
     norm = normalize_deck_entries(lines, source_hint='lines')
     if norm['errors']:

@@ -1,0 +1,96 @@
+<!-- Only live shares. Do not mount a deck editor or load a share's original content here. -->
+<div v-if="showDeckManager" data-layer="牌組管理" class="sc-layer sc-shares"
+     @vue:mounted="observeDeckManagerTab(() => activeDeckTabId, $event.el)">
+    <div class="modal-panel" role="dialog" aria-labelledby="sc-share-title" :inert="deckResult.confirming" @click.stop>
+        <div class="sc-head">
+            <h2 id="sc-share-title"><span class="ms" aria-hidden="true">share</span>分享查閱</h2>
+            <button class="icon-btn" data-dismiss aria-label="關閉" @click="closeDeckManager"><span class="ms" aria-hidden="true">close</span></button>
+        </div>
+        <div class="sc-body">
+            <div v-if="!contentAdmin || deckResult.denied" class="sc-empty" role="alert">
+                <span class="ms" aria-hidden="true">lock</span>[[ deckResult.error || '只有管理員可以查閱分享。' ]]
+            </div>
+            <template v-else>
+                <div class="sc-search-tools">
+                    <div class="sc-row sc-between sc-scope">
+                        <strong :class="{ 'sc-caution': deckManagerShowAll }">
+                            <span class="ms" aria-hidden="true">[[ deckManagerShowAll ? 'lock' : 'public' ]]</span>
+                            [[ deckManagerShowAll ? '公開及非公開分享' : '只看公開分享' ]]
+                        </strong>
+                        <button class="btn outline" :aria-haspopup="deckManagerShowAll ? null : 'dialog'"
+                                @click="deckManagerShowAll ? changeDeckScope(false) : deckResult.confirming = true">
+                            [[ deckManagerShowAll ? '返回公開範圍' : '包括非公開…' ]]
+                        </button>
+                    </div>
+                    <form role="search" class="sc-search" @submit.prevent="loadAdminDecks()">
+                        <input type="text" v-model="deckManagerSearch" placeholder="搜尋分享名稱或牌組內容" aria-label="搜尋分享名稱或牌組內容"
+                               autocomplete="off" spellcheck="false" enterkeyhint="search" ref="scShareSearch">
+                        <button v-if="deckManagerSearch" class="icon-btn" type="button" aria-label="清除搜尋"
+                                @click="deckManagerSearch = ''; loadAdminDecks(); $refs.scShareSearch.focus()">
+                            <span class="ms" aria-hidden="true">cancel</span>
+                        </button>
+                        <button type="submit" class="btn primary" :disabled="deckManagerLoading">
+                            <span class="ms" aria-hidden="true">search</span>搜尋
+                        </button>
+                        <button type="button" class="icon-btn" :disabled="deckManagerLoading" aria-label="重新載入" title="重新載入" @click="loadAdminDecks()">
+                            <span class="ms" aria-hidden="true">refresh</span>
+                        </button>
+                    </form>
+                </div>
+                <div class="sc-outcome" role="status" aria-atomic="true">
+                    <div v-if="deckManagerLoading" class="sc-empty"><span class="ms" aria-hidden="true">hourglass_top</span>正在載入分享…</div>
+                    <div v-else-if="deckResult.error" class="sc-empty">
+                        <span class="ms" aria-hidden="true">cloud_off</span>[[ deckResult.error ]]
+                        <button class="btn outline" @click="loadAdminDecks()">重試</button>
+                    </div>
+                    <div v-else-if="deckResult.query === null" class="sc-empty">按「搜尋」或 Enter 鍵查看結果。</div>
+                    <template v-else>
+                        <p v-if="deckResult.incomplete" class="sc-caution">部分紀錄未能確認分享範圍或格式，已略過。</p>
+                        <p v-if="deckResult.limited" class="sc-caution">已達 100 筆上限，可能還有結果。請收窄搜尋範圍。</p>
+                        <div v-if="!filteredAdminDecks.length" class="sc-empty">
+                            <span class="ms" aria-hidden="true">folder_open</span>
+                            [[ deckResult.incomplete ? '未有可顯示的分享。' : deckResult.query ? '找不到相符的分享，請試用其他名稱或卡名。' : '這個範圍暫時沒有分享。' ]]
+                        </div>
+                        <p v-else class="sc-row sc-between"><span>本次顯示 [[ filteredAdminDecks.length ]] 筆</span><span>最新在先</span></p>
+                    </template>
+                </div>
+                <ul v-if="filteredAdminDecks.length" class="sc-results" aria-label="分享列表">
+                    <li v-for="deck in filteredAdminDecks" :key="deck.id">
+                        <div class="sc-art" aria-hidden="true">
+                            <template v-if="deck.preview_images.length">
+                                <img v-for="(src, index) in deck.preview_images" :key="index" :src="src" alt="" loading="lazy" referrerpolicy="no-referrer"
+                                     @error="$event.target.hidden = true">
+                            </template>
+                            <span class="ms">style</span>
+                        </div>
+                        <div class="sc-info">
+                            <h3><bdi>[[ deck.name || '未命名牌組' ]]</bdi></h3>
+                            <p>分享 ID：<bdi>[[ deck.id ]]</bdi> · [[ deck.count === null ? '張數待核' : deck.count + ' 張' ]]</p>
+                        </div>
+                        <div class="sc-date">
+                            [[ deck.release_id ? '已發佈版本' : '舊分享' ]]
+                            <span>[[ deck.created_at ? formatDate(deck.created_at) : '時間未知' ]]</span>
+                        </div>
+                        <span class="sc-visibility" :class="{ 'sc-caution': !deck.is_public }">
+                            <span class="ms" aria-hidden="true">[[ deck.is_public ? 'public' : 'lock' ]]</span>[[ deck.is_public ? '公開' : '非公開' ]]
+                        </span>
+                    </li>
+                </ul>
+            </template>
+        </div>
+        <div class="sc-foot sc-row sc-between">
+            <p>只列出未撤回的分享，不包括私人草稿。只有擁有人可更新或撤回。</p>
+            <button class="btn outline" @click="closeDeckManager">關閉</button>
+        </div>
+    </div>
+    <div v-if="deckResult.confirming" data-layer="查閱非公開分享" class="sc-layer sc-confirm" @click.stop>
+        <div class="modal-panel" role="dialog" aria-labelledby="sc-confirm-title" aria-describedby="sc-privacy">
+            <h2 id="sc-confirm-title">同時查閱非公開分享？</h2>
+            <p id="sc-privacy">結果將包括未公開的分享名稱、分享 ID 和卡圖。只限有需要時查閱，請勿轉載。關閉視窗後會清除結果，回復只看公開分享。</p>
+            <div class="sc-row">
+                <button autofocus data-dismiss class="btn outline" @click="deckResult.confirming = false">取消</button>
+                <button class="btn primary" @click="changeDeckScope(true)">確認查閱</button>
+            </div>
+        </div>
+    </div>
+</div>

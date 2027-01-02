@@ -6,19 +6,52 @@ function useCardManager(deckHandlers) {
     const { addToDeck, removeCardInstance, currentLang, deckSession: dm } = deckHandlers;
     const codec = globalThis.DeckCodec;
     const pid = card => codec.printingId(card);
-    const locale = card => card?.language === 'jp' || card?.region === 'jp' || pid(card).startsWith('jp') ? 'jp' : 'tw';
+    const rawId = card => pid(card).replace(/^(tw|jp|prov):/, '');
+    const locale = card => card?.language || card?.region || (pid(card).startsWith('jp') ? 'jp' : 'tw');
+    // 搜尋和 batch 必須有明確編號。DeckCodec 匯入舊檔時可從檔名推斷，但不可用它核實卡面。
+    const catalogId = row => {
+        if (!row || [row.printingId, row.printing_id, row.card_id, row.id].every(value => value == null || !String(value).trim())) return '';
+        const id = pid(row);
+        return row.card_id == null || [id, rawId(row)].includes(String(row.card_id)) ? id : '';
+    };
+    // DeckV2 只保留 printingId。日版舊庫偶有不帶 jp 的卡號，不可於重開時變成繁中卡。
+    const catalogCard = (row, language) => {
+        const id = catalogId(row);
+        if (!id || !rawId(row) || !['tw', 'jp'].includes(language) || (row.language && row.language !== language) ||
+            (language === 'jp' ? /^(tw|prov):/ : /^jp:/).test(id)) {
+            throw new Error('卡牌編號或語言不符。');
+        }
+        return { ...row, language, printingId: language === 'jp' && !id.startsWith('jp') ? `jp:${id}` : id };
+    };
     const searchPath = lang => lang === 'jp' ? '/api/jp/search' : '/api/search';
-    const request = async (url, options) => {
+    const request = async (url, options, catalog = false) => {
         const res = await fetch(url, options);
+        if (catalog && res.status === 401) throw new Error('請先登入，再試一次。');
+        if (catalog && res.status === 403) throw new Error('此帳戶沒有查閱權限。');
+        if (catalog && res.status === 429) throw new Error(res.headers?.get('X-Need-Login') === '1'
+            ? '今日的訪客查詢次數已用完，請登入後再試。' : '查詢次數過多，請稍後再試。');
         let data;
         try { data = await res.json(); }
         catch { throw new Error(`伺服器回應格式錯誤（HTTP ${res.status}）`); }
         if (!res.ok || data?.success === false || data?.error) throw new Error(data?.error || `連線失敗（HTTP ${res.status}）`);
         return data;
     };
+    // 只限卡庫讀取，不替新增卡片、讀圖等寫入請求設自動重試。
+    const readCatalog = async (url, controller, options = {}) => {
+        const timer = setTimeout(() => controller.abort(), 20000);
+        try {
+            const data = await request(url, { ...options, cache: 'no-store', signal: controller.signal }, true);
+            if (controller.signal.aborted) throw new Error();
+            return data;
+        } catch (error) {
+            if (controller.signal.aborted) throw new Error('等候逾時，請重試。');
+            if (error instanceof TypeError) throw new Error('連線中斷，請檢查網絡。');
+            throw error;
+        } finally { clearTimeout(timer); }
+    };
 
     // === 狀態 ===
-    const searchQuery = ref('皮卡丘');
+    const searchQuery = ref('');
     const searchFilters = reactive({
         type: '',        // Pokémon, Trainer...
         element: '',     // Fire, Water...
@@ -26,8 +59,36 @@ function useCardManager(deckHandlers) {
         regulation: ''   // standard, expanded, all
     });
     const showFilters = ref(false);
-    const hasActiveFilters = computed(() => !!(searchFilters.type || searchFilters.element || searchFilters.stage || searchFilters.regulation));
+    // These facets describe only the current result set, never SQL parameters.
+    const facets = reactive({ set: '', mark: '' });
+    const searchOrder = ref('default');
+    const searchError = ref('');
+    const searched = ref(false);
+    const searchLimit = ref(48);
+    const filterNames = {
+        'Pokémon': '寶可夢', Trainer: '訓練家', Item: '物品', 'Pokémon Tool': '寶可夢道具', Supporter: '支援者', Stadium: '競技場', Energy: '能量',
+        Grass: '草', Fire: '火', Water: '水', Lightning: '雷', Psychic: '超', Fighting: '鬥', Darkness: '惡', Metal: '鋼', Dragon: '龍', Colorless: '無色', Fairy: '妖',
+        Basic: '基礎', 'Stage 1': '一階', 'Stage 2': '二階', standard: '標準賽', expanded: '非標準'
+    };
+    const filterChips = computed(() => Object.entries({ ...searchFilters, ...facets }).filter(([,v]) => v)
+        .map(([key,v]) => ({ key, label: key === 'mark' ? `標記 ${v}` : (filterNames[v] || v) })));
+    const hasActiveFilters = computed(() => filterChips.value.length > 0);
     const searchResults = ref([]);
+    const facetValues = key => [...new Set(searchResults.value.map(card => card[key]).filter(Boolean))].sort();
+    const resultSets = computed(() => facetValues('set_code'));
+    const resultMarks = computed(() => facetValues('regulation_mark'));
+    const resultOrder = computed(() => new Intl.Collator(currentLang?.value === 'jp' ? 'ja' : 'zh-Hant', { numeric: true }));
+    const filteredCards = computed(() => {
+        const cards = searchResults.value.filter(card => (!facets.set || card.set_code === facets.set) &&
+            (!facets.mark || card.regulation_mark === facets.mark));
+        switch (searchOrder.value) {
+            case 'hp': return cards.sort((a,b) => (Number(b.hp) || 0) - (Number(a.hp) || 0));
+            case 'name': return cards.sort((a,b) => resultOrder.value.compare(a.name, b.name));
+            case 'set': return cards.sort((a,b) => resultOrder.value.compare(`${a.set_code} ${a.set_number}`, `${b.set_code} ${b.set_number}`));
+            default: return cards;
+        }
+    });
+    const resultPane = ref(null);
     const loading = ref(false);
     const showModal = ref(false);
     const selectedCard = ref({});
@@ -145,52 +206,189 @@ function useCardManager(deckHandlers) {
         }
     };
 
-    // 搜尋條件及語言屬於同一個請求；舊回應不可重設新結果或 loading。
-    let searchSeq = 0;
-    const searchKey = () => JSON.stringify([currentLang?.value, searchQuery.value.trim(), searchFilters]);
     // 舊 API 在 SQL 過濾後才加入跨語 TCGDex 結果，須對這些候選重套相同條件。
-    const filterFallbacks = async (rows, params) => {
+    const filterFallbacks = async (rows, params, controller) => {
         const type = params.get('type'), stage = params.get('stage'), element = params.get('element');
         const trainer = ['Item', 'Pokémon Tool', 'Supporter', 'Stadium'].includes(type);
         const regulation = params.get('regulation');
         let marks;
         if (regulation && rows.some(card => card.source === 'tcgdex')) {
-            try {
-                const settings = await request('/api/regulation-settings', { cache: 'no-store' });
-                if (Array.isArray(settings.standard_marks)) marks = new Set(settings.standard_marks);
-            } catch { /* 沒有標記證據，不展示未經過濾的跨語候選。 */ }
+            const settings = await readCatalog('/api/regulation-settings', controller);
+            if (!Array.isArray(settings?.standard_marks) || !settings.standard_marks.length) throw new Error('暫時無法核對賽制。');
+            marks = new Set(settings.standard_marks);
         }
         return rows.filter(card => {
             if (card.source !== 'tcgdex') return true;
             if (trainer ? card.card_type !== 'Trainer' || card.sub_type !== type : type && card.card_type !== type) return false;
             if (stage && !String(card.sub_type || '').includes(stage)) return false;
             if (element && card.element_type !== element) return false;
-            return !regulation || (marks?.size && marks.has(card.regulation_mark) === (regulation === 'standard'));
+            return !regulation || (marks.has(card.regulation_mark) === (regulation === 'standard'));
         });
     };
-    const searchCards = async () => {
-        const seq = ++searchSeq;
-        const key = searchKey();
-        const params = new URLSearchParams();
-        if (searchQuery.value.trim()) params.set('q', searchQuery.value.trim());
-        for (const [name, value] of Object.entries(searchFilters)) if (value) params.set(name, value);
-        searchResults.value = [];
+    // 在輸入或轉頁當刻作廢，而非等到下一次 fetch。即使網絡層忽略 abort，
+    // A → B → A 的首個回應亦不能更新結果、錯誤或載入狀態。
+    const searchInput = ref(null);
+    const inputEpoch = ref(0);
+    const composing = ref(false);
+    const slowSearch = ref(false);
+    const canGoBack = ref(false);
+    const keyword = () => searchQuery.value.trim().normalize('NFKC');
+    const searchKey = () => JSON.stringify([currentLang?.value, keyword(), searchFilters]);
+    let searchSeq = 0, searchController, searchTimer, slowTimer, settledKey, pendingKey;
+    let tabSearches = new WeakMap(), previousSearch, restoring = false, resultTop = 0;
+    const stopSearch = () => {
+        ++searchSeq;
+        clearTimeout(searchTimer);
+        clearTimeout(slowTimer);
+        searchController?.abort();
+        searchController = null;
+        pendingKey = null;
+        loading.value = slowSearch.value = false;
         closeContextMenu();
-        loading.value = !!params.toString();
-        if (!loading.value) return;
+    };
+    const rememberScroll = () => {
+        if (resultPane.value?.clientHeight) resultTop = resultPane.value.scrollTop;
+    };
+    const restoreScroll = () => {
+        if (resultPane.value?.clientHeight) resultPane.value.scrollTop = resultTop;
+    };
+    const startAtTop = () => {
+        if (restoring) return;
+        resultTop = 0;
+        searchLimit.value = 48;
+        restoreScroll();
+    };
+    Vue.watch([searchOrder, facets], startAtTop, { flush: 'sync' });
+    const searchCards = async () => {
+        if (composing.value) return;
+        stopSearch();
+        const seq = searchSeq, key = searchKey(), lang = currentLang?.value || 'tw';
+        const current = () => seq === searchSeq && key === searchKey();
+        const params = new URLSearchParams();
+        if (keyword()) params.set('q', keyword());
+        for (const [name, value] of Object.entries(searchFilters)) if (value) params.set(name, value);
+        if (key !== settledKey) {
+            facets.mark = facets.set = '';
+            startAtTop();
+        }
+        searchResults.value = [];
+        searchError.value = '';
+        settledKey = null;
+        searched.value = !!params.toString();
+        if (!searched.value) return;
+        const controller = searchController = new AbortController();
+        pendingKey = key;
+        loading.value = true;
+        slowTimer = setTimeout(() => { if (current()) slowSearch.value = true; }, 1800);
         try {
-            const data = await request(`${searchPath(currentLang?.value)}?${params}`);
-            if (!Array.isArray(data)) throw new Error('搜尋回應格式錯誤');
-            if (seq !== searchSeq || key !== searchKey()) return;
-            const results = await filterFallbacks(data, params);
-            if (seq === searchSeq && key === searchKey()) searchResults.value = results;
+            const data = await readCatalog(`${searchPath(lang)}?${params}`, controller);
+            if (!current()) return;
+            if (!Array.isArray(data)) throw new Error('卡庫回應格式錯誤。');
+            const results = await filterFallbacks(data.map(row => catalogCard(row, lang)), params, controller);
+            if (!current()) return;
+            searchResults.value = [...new Map(results.map(row => [pid(row), row])).values()];
+            settledKey = key;
         } catch (error) {
-            if (seq === searchSeq && key === searchKey()) alert(`搜尋失敗：${error.message}`);
+            if (current()) searchError.value = `搜尋失敗：${error.message}`;
         } finally {
-            if (seq === searchSeq) loading.value = false;
+            if (seq === searchSeq) {
+                clearTimeout(slowTimer);
+                searchController = null;
+                pendingKey = null;
+                slowSearch.value = loading.value = false;
+            }
         }
     };
-    if (currentLang) Vue.watch(currentLang, searchCards);
+    const scheduleSearch = () => {
+        // 有些輸入法在 compositionend 後仍發最後一次 input。
+        if (pendingKey === searchKey()) return;
+        stopSearch();
+        if (composing.value || settledKey === searchKey()) return;
+        if (!keyword()) return searchCards();
+        loading.value = true;
+        searchError.value = '';
+        searchTimer = setTimeout(searchCards, 280);
+    };
+    const startComposition = () => {
+        stopSearch();
+        composing.value = true;
+    };
+    const inputSearch = event => {
+        if (event.target !== searchInput.value) return;
+        searchQuery.value = event.target.value;
+        // 部分手機鍵盤在確認選字／離開輸入框時只觸發 change。
+        if (event.type === 'compositionend' || event.type === 'change') composing.value = false;
+        if (event.isComposing && !composing.value) startComposition();
+        if (!composing.value) scheduleSearch();
+    };
+    const submitSearch = () => {
+        if (composing.value) return;
+        if (!keyword() && !hasActiveFilters.value) return searchInput.value?.focus();
+        searchInput.value?.blur();
+        if (pendingKey !== searchKey() && settledKey !== searchKey()) return searchCards();
+    };
+    const clearFilters = () => {
+        for (const key of Object.keys(searchFilters)) searchFilters[key] = '';
+        facets.mark = facets.set = '';
+        searchOrder.value = 'default';
+    };
+    const clearFilter = key => {
+        if (key === 'query') {
+            composing.value = false;
+            searchQuery.value = '';
+            searchInput.value?.focus({ preventScroll: true });
+        } else if (key in facets) facets[key] = '';
+        else if (key) searchFilters[key] = '';
+        else clearFilters();
+        if (key !== 'query') Vue.nextTick(() => {
+            if (document.activeElement === document.body) document.getElementById('card-filter-toggle')?.focus();
+        });
+        if (settledKey !== searchKey()) return searchCards();
+        stopSearch();
+    };
+    if (currentLang) Vue.watch(currentLang, () => {
+        if (!restoring) searchCards();
+    }, { flush: 'sync' });
+
+    // 每頁只保留已完成的搜尋及一層「搜同名卡」返回點，絕不持久化或重用未完成的回應。
+    const captureSearch = () => {
+        rememberScroll();
+        return { lang: currentLang?.value, query: searchQuery.value, filters: { ...searchFilters },
+            facets: { ...facets }, expanded: showFilters.value, order: searchOrder.value,
+            rows: !loading.value && !composing.value ? searchResults.value : [], limit: searchLimit.value,
+            error: loading.value || composing.value ? '搜尋已中斷，請重試。' : searchError.value,
+            top: resultTop, searched: searched.value };
+    };
+    const restoreSearch = state => {
+        stopSearch();
+        restoring = true;
+        composing.value = false;
+        ++inputEpoch.value;
+        clearFilters();
+        searchQuery.value = state?.query || '';
+        if (state) {
+            if (currentLang) currentLang.value = state.lang;
+            Object.assign(searchFilters, state.filters);
+            Object.assign(facets, state.facets);
+            searchOrder.value = state.order;
+        }
+        showFilters.value = !!state?.expanded;
+        searchResults.value = state?.rows || [];
+        searchLimit.value = state?.limit || 48;
+        searchError.value = state?.error || '';
+        searched.value = !!state?.searched;
+        settledKey = searchError.value ? null : searchKey();
+        resultTop = state?.top || 0;
+        restoring = false;
+        Vue.nextTick(restoreScroll);
+    };
+    const returnToResults = () => {
+        if (!previousSearch) return;
+        restoreSearch(previousSearch);
+        previousSearch = null;
+        canGoBack.value = false;
+        Vue.nextTick(() => resultPane.value?.focus({ preventScroll: true }));
+    };
 
     // 詳情只讀；瀏覽另一印刷不會改變來源實例或目標分頁。
     const modalContext = ref('search');
@@ -206,112 +404,133 @@ function useCardManager(deckHandlers) {
         const tab = dm?.activeDeckTab.value;
         return !!dm && (!tab || tab.locked || tab.readOnly);
     });
-    let detailSeq = 0;
-    let modalTarget = null;
+    const variantsBusy = ref(false);
+    const pendingPrint = ref('');
+    const failedPrint = ref('');
+    const variantError = ref('');
+    const imageFailed = ref(false);
+    const printPreviews = new Map();
+    let detailSeq = 0, detailController, variantsController, modalTarget;
+    const targetChanged = computed(() => showModal.value && !!dm && !dm.matchesTarget(modalTarget));
+    const previewBlocked = computed(() => detailBusy.value || previewReadOnly.value || targetChanged.value ||
+        !!detailError.value || !previewId.value || !!selectedCard.value.missing);
     const detailCurrent = seq => seq === detailSeq && showModal.value;
-    const hydrateCardDetail = async card => {
-        const printingId = pid(card);
-        const cid = printingId.replace(/^(tw|jp|prov):/, '');
-        const language = locale(card);
+    const hydrateCardDetail = async (card, controller) => {
+        const printingId = pid(card), cid = rawId(card), language = locale(card);
         const url = language === 'jp' ? '/api/jp/cards/batch' : '/api/cards/batch';
-        const data = await request(url, {
+        const data = await readCatalog(url, controller, {
             method: 'POST', headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ ids: [cid] })
         });
-        const exact = Array.isArray(data) && data.find(row => (pid(row) === cid || pid(row) === printingId) &&
+        // batch 也接受 image_file。即使有同名或同檔名結果，亦不可代替指定的印刷。
+        const exact = Array.isArray(data) && data.find(row => [cid, printingId].includes(catalogId(row)) &&
             (!row.language || row.language === language));
-        if (!exact) throw new Error(`找不到指定印刷 ${printingId}`);
+        if (!exact || exact.missing || exact.catalogMissing || !exact.name) throw new Error(`找不到指定印刷 ${printingId}。`);
         return { ...card, ...exact, printingId, language, catalogMissing: false, uniqueId: card.uniqueId };
     };
-    const loadVariants = async (card, seq) => {
-        const cid = pid(card).replace(/^(tw|jp|prov):/, '');
-        const lang = locale(card);
-        let data = {};
-        try { data = await request(`/api/card/variants/${encodeURIComponent(cid)}?language=${lang}`); }
-        catch (error) {
-            if (!detailCurrent(seq)) return;
-            detailError.value = `版本資料暫不可用：${error.message}。以下只列同名候選。`;
-        }
-        if (!detailCurrent(seq)) return;
-        cardVariants.value = { tw: data.tw || null, jp: data.jp || null };
-        const choices = new Map([[pid(card), card]]);
-        const addChoice = item => {
-            if (!pid(item) || pid(item) === cid || choices.has(pid(item))) return;
-            choices.set(pid(item), { ...item, printingId: pid(item) });
-        };
-        const variants = data.variants || data.printings;
-        if (Array.isArray(variants)) variants.forEach(addChoice);
-        for (const language of ['tw', 'jp']) {
-            if (data[language]) addChoice({ language, ...data[language] });
-        }
-        variantChoices.value = [...choices.values()];
-        // 相容只回傳跨語版本的舊卡庫。同名不是同規則；套用時另行確認。
-        if (!Array.isArray(variants) && card.name) {
-            const rows = await request(`${searchPath(lang)}?q=${encodeURIComponent(card.name)}`);
-            if (!detailCurrent(seq)) return;
-            for (const row of rows) if (codec.copyKey(row) === codec.copyKey(card)) addChoice(row);
+    const loadVariants = async () => {
+        if (!showModal.value || !originalCard.value) return;
+        const card = originalCard.value, cid = rawId(card), lang = locale(card);
+        variantsController?.abort();
+        const controller = variantsController = new AbortController();
+        const current = () => variantsController === controller && showModal.value;
+        variantsBusy.value = true;
+        variantError.value = '';
+        try {
+            const data = await readCatalog(`/api/card/variants/${encodeURIComponent(cid)}?language=${lang}`, controller);
+            if (!current()) return;
+            const variants = data?.variants ?? data?.printings;
+            if (!data || (!Array.isArray(variants) && !('tw' in data || 'jp' in data)) ||
+                (data[lang] && rawId(data[lang]) !== cid)) throw new Error('印刷資料不符。');
+            cardVariants.value = { tw: data.tw || null, jp: data.jp || null };
+            const choices = new Map([[pid(card), card]]);
+            const addChoice = (item, language, verified) => {
+                if (!pid(item) || (language === lang && rawId(item) === cid)) return;
+                const candidate = catalogCard(item, language);
+                if (choices.has(pid(candidate))) return;
+                // 僅 variants[] 相對原卡的核對結果有效；同名／同系列編號都不是規則證據。
+                if (!verified) candidate.same_rules = false;
+                choices.set(pid(candidate), candidate);
+            };
+            if (Array.isArray(variants)) {
+                for (const row of variants) addChoice(row, locale(row), true);
+            }
+            for (const language of ['tw', 'jp']) {
+                if (data[language]) addChoice(data[language], language, false);
+            }
             variantChoices.value = [...choices.values()];
+            // 只有舊版成功回傳 {tw,jp} 才查同名候選。拒絕、配額或逾時不可觸發另一次搜尋。
+            if (!Array.isArray(variants) && card.name) {
+                const rows = await readCatalog(`${searchPath(lang)}?q=${encodeURIComponent(card.name)}`, controller);
+                if (!current()) return;
+                if (!Array.isArray(rows)) throw new Error('同名卡資料有誤。');
+                for (const row of rows) if (row && codec.copyKey(row) === codec.copyKey(card)) addChoice(row, lang, false);
+                variantChoices.value = [...choices.values()];
+            }
+        } catch (error) {
+            if (current()) variantError.value = `未能載入其他印刷：${error.message}`;
+        } finally {
+            if (current()) variantsBusy.value = false;
         }
     };
     const closeModal = () => {
         ++detailSeq;
-        showModal.value = detailBusy.value = false;
-        modalTarget = null;
+        detailController?.abort();
+        variantsController?.abort();
+        variantsController = detailController = modalTarget = null;
+        showModal.value = detailBusy.value = variantsBusy.value = false;
+        printPreviews.clear();
         originalCard.value = null;
         selectedCard.value = {};
         variantChoices.value = [];
         cardVariants.value = { tw: null, jp: null };
+        detailError.value = variantError.value = pendingPrint.value = failedPrint.value = '';
+    };
+    const switchCardVariant = async cardId => {
+        if (!showModal.value || !cardId) return false;
+        const id = String(cardId), first = id === originalId.value && !printPreviews.has(id);
+        const candidate = first ? originalCard.value : variantChoices.value.find(card => pid(card) === id);
+        if (!candidate || candidate.missing) return false;
+        const seq = ++detailSeq;
+        detailController?.abort();
+        detailController = new AbortController();
+        detailBusy.value = true;
+        pendingPrint.value = id;
+        detailError.value = failedPrint.value = '';
+        try {
+            const preview = printPreviews.get(id) || await hydrateCardDetail(candidate, detailController);
+            if (!detailCurrent(seq)) return false;
+            printPreviews.set(id, preview);
+            if (first) originalCard.value = preview;
+            selectedCard.value = preview;
+        } catch (error) {
+            if (detailCurrent(seq)) {
+                failedPrint.value = id;
+                detailError.value = `${first ? '未能核對卡牌' : '未能切換印刷'}：${error.message} 已保留原卡面。`;
+            }
+            return false;
+        } finally {
+            if (detailCurrent(seq)) {
+                detailBusy.value = false;
+                pendingPrint.value = '';
+            }
+        }
+        if (first) await loadVariants();
+        return detailCurrent(seq);
     };
     const openModal = async (card, context = 'search') => {
         if (!card) return;
         closeModal();
         closeContextMenu();
-        const seq = ++detailSeq;
         modalTarget = dm?.captureTarget();
         originalCard.value = selectedCard.value = { ...card };
         modalContext.value = context;
         showModal.value = true;
-        isLowResolution.value = false;
-        detailError.value = '';
         if (!pid(card) || card.missing) {
             detailError.value = '未能對應印刷，只供預覽。';
             return;
         }
-        detailBusy.value = true;
-        try {
-            const fresh = await hydrateCardDetail(card);
-            if (!detailCurrent(seq)) return;
-            originalCard.value = selectedCard.value = { ...fresh, uniqueId: card.uniqueId };
-        } catch (error) {
-            if (!detailCurrent(seq)) return;
-            detailError.value = `${error.message}，保留原卡面。`;
-        } finally {
-            if (detailCurrent(seq)) detailBusy.value = false;
-        }
-        try { await loadVariants(originalCard.value, seq); }
-        catch (error) {
-            if (detailCurrent(seq)) detailError.value = `未能載入其他印刷：${error.message}`;
-        }
-    };
-    const switchCardVariant = async cardId => {
-        if (!showModal.value || !cardId) return false;
-        const candidate = variantChoices.value.find(card => pid(card) === String(cardId));
-        if (!candidate) return false;
-        const seq = ++detailSeq;
-        detailBusy.value = true;
-        detailError.value = '';
-        try {
-            const preview = pid(candidate) === originalId.value ? originalCard.value : await hydrateCardDetail(candidate);
-            if (!detailCurrent(seq)) return false;
-            selectedCard.value = preview;
-            isLowResolution.value = false;
-            return true;
-        } catch (error) {
-            if (detailCurrent(seq)) detailError.value = `未能切換印刷：${error.message}`;
-            return false;
-        } finally {
-            if (detailCurrent(seq)) detailBusy.value = false;
-        }
+        return switchCardVariant(pid(card));
     };
     const sameRules = computed(() => dm?.samePrintingRules(originalCard.value, selectedCard.value) || false);
     const applyCardPreview = action => {
@@ -321,10 +540,16 @@ function useCardManager(deckHandlers) {
             detailError.value = '牌組版本已變更，請關閉再重新選取卡片。';
             return false;
         }
+        if (action !== 'remove' && previewBlocked.value) return false;
         let changed = false;
-        if (action === 'add' && pid(card) && !card.missing) changed = addToDeck(card);
+        if (action === 'add') {
+            const copy = { ...card };
+            delete copy.same_rules;
+            delete copy.sameRules;
+            changed = addToDeck(copy);
+        }
         if (modalContext.value === 'deck' && original?.uniqueId) {
-            if (action === 'remove' && !previewingVariant.value) changed = removeCardInstance(original.uniqueId);
+            if (action === 'remove' && !previewingVariant.value && !failedPrint.value) changed = removeCardInstance(original.uniqueId);
             if (action === 'replace' && previewingVariant.value && dm) {
                 changed = dm.replacePrinting(modalTarget.id, original.uniqueId, pid(card), { ...card, same_rules: sameRules.value });
             }
@@ -332,32 +557,51 @@ function useCardManager(deckHandlers) {
         if (changed) closeModal();
         return !!changed;
     };
-    const searchSameName = name => {
-        searchQuery.value = name || '';
+    const searchSameName = (name, source = selectedCard.value) => {
+        if (!name) return;
+        const lang = pid(source) ? locale(source) : currentLang?.value;
+        if (searched.value && !loading.value) {
+            previousSearch = captureSearch();
+            canGoBack.value = true;
+        }
         closeModal();
-        return searchCards();
+        composing.value = false;
+        clearFilters();
+        showFilters.value = false;
+        searchQuery.value = name;
+        deckHandlers.openSearch?.();
+        if (currentLang && currentLang.value !== lang) currentLang.value = lang;
+        else return searchCards();
     };
 
+    const previewImageUrl = computed(() => {
+        const src = selectedCard.value.image_url;
+        return typeof src === 'string' && /^(?:https?:\/\/|\/(?!\/))/.test(src) ? src : '';
+    });
+    Vue.watch([previewId, previewImageUrl], () => {
+        imageFailed.value = isLowResolution.value = false;
+    });
+    const cardArtFailed = event => event.target.classList.add('art-failed');
+    const imageReady = event => { event.target.classList.add('art-loaded'); };
     const handleImageError = (e) => {
         const img = e.target;
-        if (img.src.includes("placehold.co")) return;
-        if (img.src.includes("asia.pokemon-card.com") || img.dataset.officialFallback === '1') {
-            img.src = "https://placehold.co/245x342?text=No+Image";
-            return;
+        if (!img.src.includes('asia.pokemon-card.com') && !img.dataset.officialFallback) {
+            const fileName = img.src.split('/').pop();
+            if (fileName) {
+                img.dataset.officialFallback = '1';
+                img.src = `https://asia.pokemon-card.com/tw/card-img/${fileName}`;
+                return;
+            }
         }
-        const srcParts = img.src.split('/');
-        const fileName = srcParts[srcParts.length - 1];
-        if (fileName && fileName.length > 0) {
-            img.dataset.officialFallback = '1';
-            img.src = `https://asia.pokemon-card.com/tw/card-img/${fileName}`;
-        }
-        else img.src = "https://placehold.co/245x342?text=No+Image";
+        // No third-party placeholder request (or recursive error event).
+        img.classList.add('art-failed');
     };
 
     const checkResolution = (e) => {
+        if (!e.target.isConnected) return;
         if (e.target.naturalWidth < 300) {
             isLowResolution.value = true;
-            resolutionInfo.value = `${e.target.naturalWidth}x`;
+            resolutionInfo.value = `${e.target.naturalWidth}`;
         } else {
             isLowResolution.value = false;
         }
@@ -372,8 +616,8 @@ function useCardManager(deckHandlers) {
         event.stopPropagation();
         dm?.closeDeckContextMenu();
         contextMenu.value = { visible: true, card, target: dm?.captureTarget(),
-            x: Math.max(0, Math.min(event.clientX, window.innerWidth - 210)),
-            y: Math.max(0, Math.min(event.clientY, window.innerHeight - 185)) };
+            x: Math.max(0, Math.min(event.clientX, window.innerWidth - 240)),
+            y: Math.max(0, Math.min(event.clientY, window.innerHeight - 232)) };
     };
     const contextAction = action => {
         const { card, visible, target } = contextMenu.value;
@@ -381,8 +625,8 @@ function useCardManager(deckHandlers) {
         if (!visible || !card || (dm && !dm.matchesTarget(target))) return false;
         switch (action) {
             case 'delete': return removeCardInstance(card.uniqueId);
-            case 'copy': return addToDeck(card);
-            case 'search': return searchSameName(card.name);
+            case 'copy': return !previewReadOnly.value && addToDeck(card);
+            case 'search': return searchSameName(card.name, card);
             case 'detail': return openModal(card);
         }
     };
@@ -390,11 +634,13 @@ function useCardManager(deckHandlers) {
     // 新增、異圖及讀圖共用同一份可修正草稿。讀圖永不核准；儲存只提交畫面上的值。
     let formSeq = 0;
     let sourceSeq = 0;
-    let extractController = null;
+    let extractController = null, submitController = null;
     const formBusy = computed(() => isSubmittingCard.value || isExtractingCard.value);
     const resetCardForm = () => {
         ++formSeq;
         ++sourceSeq;
+        submitController?.abort();
+        submitController = null;
         extractController?.abort();
         extractController = null;
         isSubmittingCard.value = isExtractingCard.value = false;
@@ -529,6 +775,8 @@ function useCardManager(deckHandlers) {
         const seq = formSeq;
         isSubmittingCard.value = true;
         extractMessage.value = '儲存中…';
+        const controller = submitController = new AbortController();
+        const timeout = setTimeout(() => controller.abort(), 45000);
         try {
             const body = new FormData();
             body.append('image', newCardData.imageFile);
@@ -543,7 +791,8 @@ function useCardManager(deckHandlers) {
                 for (const key of textFields) fields[key] = newCardData[key];
                 for (const [key, value] of Object.entries(fields)) body.append(key, value);
             }
-            const data = await request('/api/card/add', { method: 'POST', body });
+            const data = await request('/api/card/add', { method: 'POST', body, signal: controller.signal });
+            if (controller.signal.aborted) throw new Error('回應逾時');
             if (seq !== formSeq) return false;
             if (!data.success || data.card_id !== id) return formError('未能確認新增結果，請先查核卡牌 ID。');
             showAddCardModal.value = false;
@@ -551,32 +800,46 @@ function useCardManager(deckHandlers) {
             if (searchQuery.value || hasActiveFilters.value) searchCards();
             return true;
         } catch (error) {
-            if (seq === formSeq) return formError(`未能確認新增：${error.message}。已保留輸入，請核對 ID 後再試。`);
+            if (seq === formSeq) return formError(`未能確認新增：${controller.signal.aborted ? '回應逾時' : error.message}。已保留輸入，請核對 ID 後再試。`);
             return false;
         } finally {
-            if (seq === formSeq) isSubmittingCard.value = false;
+            clearTimeout(timeout);
+            if (seq === formSeq) { isSubmittingCard.value = false; submitController = null; }
         }
     };
     const saveAsProvisionalCard = () => saveCard(true);
     const submitNewCard = () => saveCard(false);
     const resetCardSession = () => {
-        closeContextMenu();
         closeModal();
         showAddCardModal.value = false;
-        ++searchSeq;
-        loading.value = false;
-        searchResults.value = [];
+        tabSearches = new WeakMap();
+        previousSearch = null;
+        canGoBack.value = false;
+        restoreSearch();
     };
     if (dm) {
-        Vue.watch(dm.activeDeckTab, () => {
-            closeContextMenu();
+        Vue.watch(dm.activeDeckTab, (tab, prior) => {
+            if (prior) tabSearches.set(prior, { state: captureSearch(), previousSearch });
             closeModal();
             showAddCardModal.value = false;
+            const saved = tabSearches.get(tab);
+            previousSearch = saved?.previousSearch;
+            canGoBack.value = !!previousSearch;
+            restoreSearch(saved?.state);
         }, { flush: 'sync' });
         Vue.watch(() => dm.deckContextMenu.visible, visible => { if (visible) closeContextMenu(); });
     }
-    onMounted(() => window.addEventListener('click', closeContextMenu));
+    let observer;
+    onMounted(() => {
+        window.addEventListener('click', closeContextMenu);
+        // 分頁在卡庫隱藏時切換：待 v-show 重現、有實際高度才可還原 scrollTop。
+        if (resultPane.value && globalThis.ResizeObserver) {
+            observer = new ResizeObserver(restoreScroll);
+            observer.observe(resultPane.value);
+        }
+    });
     onUnmounted(() => {
+        observer?.disconnect();
         window.removeEventListener('click', closeContextMenu);
         resetCardSession();
     });
@@ -588,8 +851,13 @@ function useCardManager(deckHandlers) {
         openContextMenu, contextAction,
         modalContext,
         cardVariants, switchCardVariant, variantChoices, detailBusy, detailError,
+        failedPrint, pendingPrint, variantError, variantsBusy, loadVariants, previewBlocked, targetChanged,
+        imageFailed, previewImageUrl, cardArtFailed,
         previewId, originalId, previewingVariant, previewReadOnly, sameRules, applyCardPreview,
-        showFilters, hasActiveFilters, // [新增]
+        showFilters, hasActiveFilters, facets, filterNames, filterChips, searchOrder, searchError, searched,
+        searchInput, inputEpoch, composing, inputSearch, submitSearch, startComposition, slowSearch,
+        rememberScroll, returnToResults, canGoBack,
+        filteredCards, resultPane, searchLimit, resultSets, resultMarks, scheduleSearch, clearFilter, imageReady,
         
         // Add Card
         showAddCardModal, addCardMode, isSubmittingCard, newCardData, sourceSearchQuery, sourceSearchResults, previewImage,

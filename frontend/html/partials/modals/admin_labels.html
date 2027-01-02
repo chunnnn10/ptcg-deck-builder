@@ -1,0 +1,219 @@
+<div v-if="showDeckAdmin && deckAdminTab === 'roles'" data-layer="匯入牌組管理" class="studio-labels" :style="labelDesk.viewport">
+    <div class="modal-panel labels-panel" role="dialog" aria-labelledby="labels-title" :inert="!!labelDesk.confirm">
+        <div class="labels-head">
+            <span class="ms" aria-hidden="true">sell</span>
+            <h2 id="labels-title">卡牌效果標籤</h2>
+            <button v-if="labelAllowed && !labelDesk.denied" class="icon-btn" aria-label="重新整理" title="重新整理本頁"
+                    @click="refreshLabels" :disabled="labelBusy || aiSettingsLoading || (labelDesk.page === 'ai' && labelAiChanges.length > 0)">
+                <span class="ms" aria-hidden="true">refresh</span>
+            </button>
+            <button class="icon-btn" data-dismiss @click="showDeckAdmin = false" aria-label="關閉"><span class="ms" aria-hidden="true">close</span></button>
+        </div>
+        <p v-if="!labelAllowed || labelDesk.denied" role="alert" class="labels-empty">[[ labelDesk.denied || '只有管理員可查看卡牌效果標籤。' ]]</p>
+        <template v-else>
+            <nav aria-label="效果標籤管理" class="labels-nav">
+                <button v-for="(name, key) in {review:'標籤覆核', jobs:'標註工作', ai:'AI 設定'}" :key="key"
+                        :aria-current="labelDesk.page === key ? 'page' : null" aria-controls="labels-body"
+                        @click="labelDesk.page !== key && enterLabelPage(key)">[[ name ]]</button>
+            </nav>
+            <div id="labels-body" class="labels-scroll" tabindex="-1" :key="labelDesk.page">
+                <p v-if="labelDesk.notice" :class="['labels-note', {'labels-warning': labelDesk.warning}]" role="status">[[ labelDesk.notice ]]</p>
+                <p v-if="labelDesk.writing || Object.keys(labelDesk.slow).length" class="labels-note" role="status">
+                    [[ labelDesk.writing ? '正處理要求，請勿重複提交。' : '回應比平常慢，仍在等候伺服器。' ]]</p>
+                <div v-if="cardRoleState.lastError" class="labels-line labels-warning" role="alert">
+                    <span>[[ cardRoleState.lastError ]]</span><button class="btn outline" :disabled="labelBusy" @click="loadCardRoleStatus">重試查詢</button>
+                </div>
+
+                <!-- 覆核：狀態顯示全隊列，效果及分頁只套用於清單。 -->
+                <template v-if="labelDesk.page === 'review'">
+                    <div class="labels-filters">
+                        <div class="labels-status" role="group" aria-label="按狀態篩選，全隊列數目">
+                            <button v-for="(title, status) in roleStatuses" :key="status" :disabled="labelDesk.writing"
+                                    :aria-pressed="cardRoleFilterStatus === status" @click="filterCardRoles(status, cardRoleFilterRole)">
+                                [[ title ]]<strong v-if="status !== 'all'">[[ cardRoleQueue[status] ?? '—' ]]</strong>
+                            </button>
+                        </div>
+                        <select aria-label="按效果篩選" :value="cardRoleFilterRole" :disabled="labelDesk.writing"
+                                @change="filterCardRoles(cardRoleFilterStatus, $event.target.value)">
+                            <option value="">全部效果</option>
+                            <option v-for="r in cardRoleRoleOptions" :key="r" :value="r">[[ roleNames[r] ]] · [[ r ]]</option>
+                        </select>
+                    </div>
+                    <div v-if="cardRoleState.running && !cardRoleState.lastError" class="labels-line">
+                        <span>正進行標註，重新整理可查看新標籤。</span><button class="btn" @click="enterLabelPage('jobs')">查看進度</button>
+                    </div>
+                    <p v-if="cardRoleListLoading" class="labels-empty" role="status">正在讀取標籤…</p>
+                    <div v-else-if="labelDesk.listError" class="labels-empty" role="alert">
+                        <p>[[ labelDesk.listError ]]</p><button class="btn outline" @click="loadCardRoleList()">重試</button>
+                    </div>
+                    <div v-else-if="!cardRoleList.length" class="labels-empty" role="status">
+                        <span class="ms" aria-hidden="true">inbox</span>
+                        <h3>[[ cardRoleFilterStatus === 'pending' && !cardRoleFilterRole ? '目前沒有待覆核標籤' : '沒有符合條件的標籤' ]]</h3>
+                        <button v-if="cardRoleFilterRole || cardRoleFilterStatus !== 'all'" class="btn outline" @click="filterCardRoles('all', '')">查看全部標籤</button>
+                    </div>
+                    <template v-else>
+                        <div class="labels-line labels-selection">
+                            <label v-if="rolePending.length" class="labels-check">
+                                <input type="checkbox" :disabled="labelDesk.writing" :checked="cardRoleAllSelected"
+                                       :indeterminate="!!cardRoleSelected.size && !cardRoleAllSelected" @change="toggleCardRoleSelectAll">
+                                全選本頁待覆核
+                            </label>
+                            <span v-if="cardRoleSelected.size" role="status">已選 [[ cardRoleSelected.size ]] 項</span>
+                            <span v-else role="status">[[ cardRoleFilterRole ? '符合篩選' : '共' ]] [[ cardRoleTotal ]] 項</span>
+                            <span v-if="!cardRoleSelected.size" class="labels-key">底線標示<span>卡文證據</span></span>
+                            <div class="labels-actions" v-if="cardRoleSelected.size">
+                                <button class="btn outline" :disabled="labelDesk.writing" @click="reviewCardRoles('reject')">拒絕所選</button>
+                                <button class="btn primary" :disabled="labelDesk.writing" @click="reviewCardRoles('approve')">批准所選</button>
+                            </div>
+                        </div>
+                        <article class="labels-entry" v-for="tag in cardRoleList" :key="tag.id" :class="{ 'labels-selected': cardRoleSelected.has(tag.id) }">
+                            <div class="labels-identity">
+                                <label v-if="tag.status === 'pending'" class="labels-check">
+                                    <input type="checkbox" :checked="cardRoleSelected.has(tag.id)" :aria-label="'選取 ' + (tag.tw_name || tag.card_id) + ' ' + tag.role"
+                                           @change="toggleCardRoleSelect(tag.id)" :disabled="labelDesk.writing">
+                                </label>
+                                <div>
+                                    <h3>[[ tag.tw_name || tag.card_id ]]</h3>
+                                    <p>[[ tag.set_code ]] [[ tag.set_number ]]<span v-if="tag.japanese_name">　[[ tag.japanese_name ]]</span></p>
+                                </div>
+                                <span v-if="cardRoleFilterStatus === 'all'" class="labels-push">[[ roleStatuses[tag.status] || '狀態未知' ]]</span>
+                            </div>
+                            <div class="labels-evidence">
+                                <div class="labels-facts">
+                                    <strong :class="roleBadgeClass(tag.role)">[[ roleNames[tag.role] ]] <span lang="en">[[ tag.role ]]</span></strong>
+                                    <span>可信度 [[ tag.confidence ?? '未知' ]]</span>
+                                </div>
+                                <p class="labels-text" v-if="tag.card_text"><span class="sr-only">卡文：</span>[[ tag.evidence.before ]]<mark v-if="tag.evidence.hit" :aria-label="'證據：' + tag.evidence.hit">[[ tag.evidence.hit ]]</mark>[[ tag.evidence.after ]]</p>
+                                <p v-if="!tag.evidence.hit" class="labels-warning">[[ tag.card_text ? (tag.evidence_span ? '卡文未能匹配證據' : '未有證據') : '沒有卡文可供比對' ]]<span v-if="tag.evidence_span">：「[[ tag.evidence_span ]]」</span></p>
+                                <p v-if="formatCardRoleParams(tag.params)" class="labels-params">[[ formatCardRoleParams(tag.params) ]]</p>
+                                <p v-for="(warning, i) in tag.warnings" :key="i" class="labels-warning">注意：[[ warning ]]</p>
+                            </div>
+                            <div v-if="tag.status === 'pending'" :aria-label="(tag.tw_name || tag.card_id) + ' · ' + tag.role" role="group" class="labels-actions">
+                                <button class="btn" :disabled="labelDesk.writing" @click="reviewCardRoles('reject', [tag.id])">拒絕</button>
+                                <button class="btn outline" :disabled="labelDesk.writing" @click="reviewCardRoles('approve', [tag.id])"><span class="ms" aria-hidden="true">check</span>批准</button>
+                            </div>
+                        </article>
+                        <div class="labels-pages" v-if="rolePages > 1">
+                            <button class="btn outline" :disabled="cardRolePage <= 1 || labelDesk.writing" @click="filterCardRoles(cardRoleFilterStatus, cardRoleFilterRole, cardRolePage-1)">上一頁</button>
+                            <span>[[ cardRolePage ]] / [[ rolePages ]]</span>
+                            <button class="btn outline" :disabled="cardRolePage >= rolePages || labelDesk.writing" @click="filterCardRoles(cardRoleFilterStatus, cardRoleFilterRole, cardRolePage+1)">下一頁</button>
+                        </div>
+                    </template>
+                </template>
+
+                <!-- 工作：只訂閱此頁。危險操作與覆核分開。 -->
+                <template v-else-if="labelDesk.page === 'jobs'">
+                    <div class="labels-line">
+                        <h3 role="status">[[ cardRoleState.connectionStatus === 'ok' ? cardRoleState.message : labelDesk.statusLoading ? '正在查詢工作…' : '工作狀態不明' ]]</h3>
+                        <span v-if="cardRoleState.checked">上次核實 [[ cardRoleState.checked ]]</span>
+                    </div>
+                    <template v-if="cardRoleState.connectionStatus === 'ok' && cardRoleState.status !== 'idle'">
+                        <div class="labels-line">
+                            <span>已處理 [[ cardRoleState.processed ?? '—' ]] / [[ cardRoleState.total ?? '—' ]] 張</span>
+                            <span v-if="cardRoleState.running">[[ cardRoleState.progress === null ? '進度未明' : cardRoleState.progress + '%' ]]</span>
+                        </div>
+                        <progress v-if="cardRoleState.running" aria-label="標註進度" max="100" :value="cardRoleState.progress ?? undefined"></progress>
+                        <dl class="labels-metrics">
+                            <div v-for="(name, key) in roleMetrics" :key="key"><dt>[[ name ]]</dt><dd>[[ cardRoleState[key] ?? '—' ]]</dd></div>
+                        </dl>
+                        <p v-if="cardRoleState.started" class="labels-sub">開始 [[ cardRoleState.started ]] <span v-if="cardRoleState.finished">　結束 [[ cardRoleState.finished ]]</span></p>
+                        <details v-if="cardRoleState.logs.length"><summary>近期工作記錄</summary>
+                            <ul><li v-for="(log, i) in cardRoleState.logs" :key="i">[[ log ]]</li></ul>
+                        </details>
+                    </template>
+                    <p class="labels-sub">只顯示回應伺服器的工作。切頁或關閉只會停止查詢，不會取消已提交的工作。</p>
+                    <section class="labels-section">
+                        <h3>新一批標註</h3>
+                        <p>由 AI 分析台版卡文，驗證證據後，達到系統可信度門檻的標籤會自動批准，其餘合格標籤交由人手覆核。</p>
+                        <div class="labels-line labels-launch">
+                            <label for="labels-limit">最多處理（張）</label>
+                            <input id="labels-limit" type="text" inputmode="numeric" autocomplete="off" v-model="cardRoleBatchSize" aria-describedby="labels-range" :aria-invalid="!roleValidBatch" :disabled="labelBusy || cardRoleState.running">
+                            <span id="labels-range" :class="{'labels-warning': !roleValidBatch}">1 至 5,000 張，限整數</span>
+                            <button class="btn primary" @click="startCardRoleLabeling" :disabled="!roleCanRun || !roleValidBatch">核對並啟動</button>
+                        </div>
+                        <p class="labels-sub">查看資料不會呼叫 AI。啟動後可能收費，現時無法估算費用。</p>
+                    </section>
+                    <details class="labels-section">
+                        <summary>清理標籤隊列</summary>
+                        <p>清空會刪除指定狀態的所有標籤，並將受影響的卡牌重新排隊。已批准的標籤會保留。</p>
+                        <div class="labels-actions">
+                            <button v-for="status in ['pending','rejected']" :key="status" class="btn outline" :disabled="!roleCanRun || !cardRoleQueue[status]"
+                                    @click="clearCardRoleQueue(status)">清空[[ roleStatuses[status] ]]（[[ cardRoleQueue[status] ?? '—' ]]）</button>
+                        </div>
+                    </details>
+                </template>
+
+                <!-- 只列出非憑證設定；不渲染、保存或提交金鑰。 -->
+                <template v-else-if="labelDesk.page === 'ai'">
+                    <p v-if="aiSettingsLoading" class="labels-empty" role="status">正在讀取 AI 設定…</p>
+                    <p v-if="aiSettingsMessage" class="labels-note" :class="{'labels-warning': aiSettingsMessage.includes('未能核實')}" role="status">[[ aiSettingsMessage ]]</p>
+                    <div v-if="labelDesk.aiError || (!labelDesk.aiReady && !aiSettingsLoading)" class="labels-line labels-warning" role="alert">
+                        <span>[[ labelDesk.aiError ]]</span><button v-if="!labelDesk.aiReady" class="btn outline" @click="loadAiSettings()">重讀設定</button>
+                    </div>
+                    <template v-if="labelDesk.aiReady">
+                        <h3>共用 AI 服務</h3>
+                        <p class="labels-sub">對話及標註優先使用專用模型，再用通用模型。自訂值優先於環境設定，留空會移除該項自訂值。此處不管理金鑰。</p>
+                        <p v-if="labelDesk.chatModel" class="labels-note">對話專用模型：[[ labelDesk.chatModel ]]，優先於下方通用模型。</p>
+                        <fieldset :disabled="aiSettingsSaving">
+                            <div class="labels-fields" v-for="(keys, group) in [['AI_BASE_URL','AI_MODEL','AI_TIMEOUT','AI_THINKING_ENABLED','AI_REASONING_EFFORT'],['AI_EMBEDDING_BASE_URL','AI_EMBEDDING_MODEL','AI_EMBEDDING_DIMENSIONS']]" :key="group">
+                                <h3 v-if="group">向量服務</h3>
+                                <label v-for="key in keys" :key="key" :class="{ 'labels-url': key.endsWith('_BASE_URL') }">
+                                    [[ labelAiFields[key] ]]
+                                    <select v-if="key === 'AI_THINKING_ENABLED'" v-model="aiSettingsForm[key]">
+                                        <option value="">沿用系統設定</option><option value="true">啟用</option><option value="false">停用</option>
+                                    </select>
+                                    <select v-else-if="key === 'AI_REASONING_EFFORT'" v-model="aiSettingsForm[key]">
+                                        <option value="">沿用系統設定</option><option value="low">低</option><option value="medium">中</option><option value="high">高</option>
+                                    </select>
+                                    <input v-else type="text" autocomplete="off" autocapitalize="none" spellcheck="false" :aria-invalid="!!labelAiErrors[key]"
+                                           :inputmode="key.endsWith('_BASE_URL') ? 'url' : key.endsWith('_MODEL') ? 'text' : 'numeric'"
+                                           v-model="aiSettingsForm[key]" :placeholder="key.endsWith('_BASE_URL') ? 'https://' : '沿用系統設定'">
+                                    <span v-if="labelAiErrors[key]" class="labels-warning">[[ labelAiErrors[key] ]]</span>
+                                </label>
+                            </div>
+                        </fieldset>
+                        <div class="labels-line labels-save">
+                            <span v-if="labelAiChanges.length" role="status">[[ labelAiChanges.length ]] 項未儲存，切頁或關閉會捨棄。<button class="btn" @click="loadAiSettings()" :disabled="labelBusy">捨棄修改</button></span>
+                            <button class="btn primary" :disabled="!labelAiCanSave" @click="saveAiSettings">核對並儲存</button>
+                        </div>
+                        <details class="labels-section"><summary>還原共用及向量設定</summary>
+                            <p>只移除上述八項自訂值，不影響金鑰、供應商或對話及讀圖的專用設定。</p>
+                            <button class="btn outline" @click="clearAiSettings" :disabled="labelBusy">清除自訂設定</button>
+                        </details>
+                    </template>
+                </template>
+            </div>
+        </template>
+    </div>
+
+    <div v-if="labelDesk.confirm" data-layer="核對標籤操作" class="labels-overlay">
+        <div class="modal-panel labels-confirm" role="dialog" aria-labelledby="labels-confirm-title" aria-describedby="labels-impact">
+            <h2 id="labels-confirm-title">[[ labelDesk.confirm.title ]]？</h2>
+            <div id="labels-impact">
+                <template v-if="labelDesk.confirm.kind === 'start'">
+                    <p>從整個台版卡庫選取最多 <strong>[[ labelDesk.confirm.limit ]] 張</strong>需標註的卡牌，不限於覆核清單或所選效果。</p>
+                    <p>卡名及卡文會交由 AI 對話服務處理。實際模型版本及自動批准門檻以伺服器設定為準。提交後無法在此取消。</p>
+                    <p class="labels-warning">可能產生模型及重試費用。未有用量或單價資料，無法估算費用。</p>
+                </template>
+                <template v-else-if="labelDesk.confirm.kind === 'clear'">
+                    <p>刪除全庫<strong>所有「[[ roleStatuses[labelDesk.confirm.status] ]]」標籤</strong>，目前共 <strong>[[ labelDesk.confirm.count ]] 項</strong>。不限於本頁或所選效果，以執行時為準。</p>
+                    <p>已批准標籤會保留。受影響的卡牌會重新排隊，實際張數要在清空後才知道。</p>
+                    <p class="labels-warning">清空本身不會呼叫 AI。下次標註可能收費，現時無法估算費用。</p>
+                    <label class="labels-check"><input v-model="labelDesk.confirm.ack" type="checkbox">我明白清空後無法復原</label>
+                </template>
+                <template v-else-if="labelDesk.confirm.kind === 'review'">
+                    <p>只會[[ labelDesk.confirm.title ]]本頁已選的 <strong>[[ labelDesk.confirm.ids.length ]] 項</strong>待覆核標籤。已由其他人處理的項目會跳過。</p>
+                </template>
+                <template v-else>
+                    <p>以下變更會影響共用服務。清除的項目會改用環境或系統設定，金鑰及專用設定不變。</p>
+                    <ul><li v-for="(value, key) in labelDesk.confirm.body" :key="key">[[ labelAiFields[key] ]]：[[ labelAiPreview(key, value) ]]</li></ul>
+                    <p class="labels-warning">請核實服務網址已獲批准。轉換網址會改變資料及既有憑證的傳送目的地。設定本身不會呼叫 AI，日後用量費用無法估算。</p>
+                </template>
+            </div>
+            <div class="labels-actions">
+                <button class="btn outline" data-dismiss autofocus @click="cancelLabelAction">取消</button>
+                <button class="btn primary" :disabled="labelDesk.confirm.kind === 'clear' && !labelDesk.confirm.ack" @click="acceptLabelAction">確認[[ labelDesk.confirm.title ]]</button>
+            </div>
+        </div>
+    </div>
+</div>

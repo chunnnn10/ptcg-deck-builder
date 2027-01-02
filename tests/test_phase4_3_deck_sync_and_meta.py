@@ -687,6 +687,36 @@ class PostgreSQL16Wave43Tests(unittest.TestCase):
             ],
         )
 
+    def test_studio_deck_region_applies_before_paging_and_to_the_search_count(self):
+        self.sql("""INSERT INTO imported_decks(deck_code, title, deck_date, source, card_list)
+                    SELECT 'demo-' || n, 'Example', '2026-12-22', 'jp', '[]' FROM generate_series(1,21) AS n""")
+        self.sql("""INSERT INTO imported_decks(deck_code, title, deck_date, source, card_list)
+                    VALUES ('older', 'Example', '2026-12-04', 'en','[]'), ('unknown', 'Example', NULL, 'en','[]')""")
+        self.sql("""INSERT INTO deck_search_index(deck_id,card_name,count)
+                    SELECT id,'Test',1 FROM imported_decks""")
+        for query in ('', 'q=Test&'):
+            get = lambda params: self.api(self.routes.get_japanese_decks, '/?' + query + params, method='GET')
+            status, body = get('source=en')
+            self.assertEqual(status, 200, body)
+            self.assertEqual((body['total'], body['pages']), (2, 1))
+            self.assertEqual(body['latest_dates'], {'jp':'2026-12-22', 'en':'2026-12-04'})
+            self.assertEqual([(d['code'], d['source']) for d in body['decks']], [('older', 'en'), ('unknown', 'en')])
+            status, body = get('source=jp&page=2')
+            self.assertEqual((status, body['total'], body['pages'], len(body['decks'])), (200, 21, 2, 1))
+            self.assertEqual(get('source=all')[0], 400)
+            self.assertEqual(get('')[1]['total'], 23)
+
+    def test_shop_detail_never_truncates_a_corrupt_list(self):
+        self.sql("""INSERT INTO imported_decks(deck_code, title, deck_date, source, card_list)
+                    VALUES ('MIX', 'Example', '9999-01-01', 'jp','[{"id":1,"c":1},{"id":1,"c":1.5}]')""")
+        status, body = self.api(self.routes.get_japanese_decks, '/', method='GET')
+        self.assertEqual(status, 200, body)
+        self.assertIsNone(body['decks'][0]['card_count'])
+        self.assertFalse(body['latest_dates'])
+        status, body = self.api(lambda: self.routes.get_japanese_deck_content('MIX'), '/', method='GET')
+        self.assertEqual(status, 422, body)
+        self.assertFalse(body['success'])
+
     def test_package_e_and_audit_b_p1_17_jp_search_multi_term_and_typed_variant_id_and_detail_guard(self):
         self.sql("""INSERT INTO cards(card_id, card_type, name, japanese_name, set_code, set_number) VALUES
                     ('c12', 'Pokémon', '噴火龍ex', 'リザードンex', 'SV3', '066'),
@@ -731,6 +761,40 @@ class PostgreSQL16Wave43Tests(unittest.TestCase):
     # Package F — Limitless Atomic Mode Publish, Swapped Pairs, Entries, Budget,
     #             Empty Import Guard, and Rematcher Durability/Rollback
     # =========================================================================
+
+    def test_studio_event_import_checks_the_selected_active_entry_and_rechecks_after_matching(self):
+        self.sql("INSERT INTO limitless_tournaments(tournament_id, title, source_region) VALUES ('T','Cup','jp')")
+        self.sql("INSERT INTO limitless_decks(deck_id, tournament_id, title) VALUES ('A','T','First'),('B','T','Other')")
+        self.sql("""INSERT INTO limitless_deck_cards(deck_id, language, mode, section, line_order, count, card_name)
+                    VALUES ('A','jp','normal','pokemon',1,2,'Test')""")
+        self.sql("""INSERT INTO limitless_tournament_deck_entries
+                    (entry_id,tournament_id,deck_id,player_name,placement,is_active) VALUES
+                    ('E1','T','A','Ada',1,true), ('E2','T','A','Jay',2,true),
+                    ('old','T','A','Old',3,false), ('other','T','B','Different',4,true)""")
+        def submit(entry_id):
+            return self.api(lambda: self.routes.import_limitless_deck.__wrapped__('A'),
+                            body={'entry_id':entry_id,'use_tcgdex':False})
+        with patch.object(ll_repo, '_tw_import_card', return_value=None) as match:
+            for malformed in ([], False, 0, '', ['E1']):
+                status, _ = self.api(lambda: self.routes.import_limitless_deck.__wrapped__('A'), body=malformed)
+                self.assertEqual(status, 400)
+            for bad in ('old','other','absent'):
+                status, result = submit(bad)
+                self.assertEqual((status,result.get('code')), (409,'entry_changed'))
+            for malformed in ('',False,{},'\0',' '):
+                self.assertEqual(submit(malformed)[0],400)
+            match.assert_not_called()
+            for eid, name, place in [('E1','Ada',1),('E2','Jay',2)]:
+                status, result = submit(eid)
+                self.assertEqual(status,200,result)
+                self.assertEqual(result['entry_id'],eid)
+                self.assertEqual(result['entry'],dict(tournament_id='T',player_name=name,placement=place))
+                self.assertEqual(result['total_count'],2)
+            self.assertNotIn('entry',submit(None)[1])
+            def retire(*args, **kwargs):
+                self.sql("UPDATE limitless_tournament_deck_entries SET is_active=false WHERE entry_id='E1'")
+            match.side_effect = retire
+            self.assertEqual(submit('E1')[0],409)
 
     def test_package_f_limitless_atomic_mode_matrix_swapped_pairs_entries_budget_and_rematch(self):
         self.sql("""INSERT INTO cards(card_id, card_type, name, japanese_name, set_code, set_number, regulation_mark) VALUES

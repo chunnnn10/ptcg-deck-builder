@@ -1,0 +1,51 @@
+/* Studio → 對戰大廳 */
+.hub .bridge-layer[data-layer] {
+    position: fixed;
+    inset: 0;
+    z-index: 150;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 16px;
+}
+.hub .bridge-layer > .modal-panel {
+    display: flex;
+    flex-direction: column;
+    width: min(440px, 100%);
+    max-height: 100%;
+    color: var(--ink);
+    overflow-wrap: anywhere;
+}
+.hub .bridge-head, .hub .bridge-actions, .hub .bridge-summary {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+}
+.hub .bridge-head { padding: 12px 12px 4px 24px; }
+.hub .bridge-head > .ms { font-size: 24px; color: var(--mint); }
+.hub .bridge-head h2 { font-weight: 720; }
+.hub .bridge-head .icon-btn { width: 44px; min-height: 44px; margin-left: auto; }
+.hub .bridge-detail { padding: 4px 24px 24px; overflow: auto; overscroll-behavior: contain; }
+.hub .bridge-detail p { color: var(--muted); font-size: 15px; line-height: 1.65; text-wrap: pretty; }
+.hub .bridge-summary { justify-content: space-between; padding: 4px 0 12px; font-size: 16px; }
+.hub .bridge-summary strong { font-weight: 650; max-height: min(4.5em, 24dvh); overflow: auto; }
+.hub .bridge-summary b { color: var(--mint); white-space: nowrap; align-self: flex-start; }
+.hub .bridge-warning :is(.bridge-summary b,.bridge-head > .ms) { color: var(--amber); }
+.hub .bridge-actions { border-top: 1px solid var(--edge); justify-content: flex-end; padding: 16px 24px; }
+.hub .bridge-actions .btn { padding: 8px 16px; min-height: 44px; font-size: 14px; white-space: normal; }
+.hub .bridge-actions .btn.outline { background: var(--raised); border-color: var(--stroke, var(--edge)); }
+.hub .bridge-actions .btn:focus-visible { outline: 2px solid var(--mint); outline-offset: 2px; }
+@media (max-width: 520px) {
+    .hub #btn-send-to-battle { min-width: 44px; }
+    .hub .bridge-layer[data-layer] { align-items: flex-end; padding: max(8px, env(safe-area-inset-top)) 0 0; }
+    .hub .bridge-layer > .modal-panel {
+        width: 100%;
+        border-radius: 20px 20px 0 0;
+        padding-bottom: env(safe-area-inset-bottom);
+    }
+    .hub .bridge-head { padding: 8px 8px 4px 16px; gap: 8px; }
+    .hub .bridge-detail { padding: 4px 16px 16px; }
+    .hub .bridge-actions { padding: 12px 16px 16px; gap: 8px; }
+    .hub .bridge-actions .btn { padding-inline: 8px; flex: 1; }
+    .hub .bridge-actions .primary { flex: 1.3; }
+}

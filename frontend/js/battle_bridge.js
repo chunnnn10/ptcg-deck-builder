@@ -1,249 +1,458 @@
-/* Read-only bridge from Chun Deck Builder to Battle Arena v2.
- * Reads the active Vue 3 deck tab without modifying app.js or deck_manager.js.
+/* Read-only boundary: the editor owns the document; the lobby accepts {cards: [...]}.
+ * Keep the public synchronous entry points for integrations and the v1 storage key.
  */
 (() => {
     'use strict';
-
     const STORAGE_KEY = 'ptcg_battle_bridge_deck_v1';
     const BATTLE_URL = '/battle?from=builder';
-    const EMPTY_BATTLE_URL = '/battle';
-
-    function unwrap(val) {
-        if (val && typeof val === 'object' && 'value' in val && (val.__v_isRef || Object.keys(val).length <= 4)) {
-            return val.value;
-        }
-        return val;
+    const TRIGGER = '#btn-send-to-battle, [data-battle-bridge-launch]';
+    const unwrap = v => v?.__v_isRef || (v && typeof v === 'object' && 'value' in v && Object.keys(v).length === 1) ? v.value : v;
+    const text = v => typeof v === 'string' ? v.trim() : '';
+    const identifier = v => Number.isSafeInteger(v) ? String(v) : text(v);
+    const codec = globalThis.DeckCodec || window.DeckCodec;
+    const root = () => document.querySelector('#app');
+    function editor() {
+        const el = root(), app = el?.__vue_app__;
+        const vm = app?._instance || el?._vnode?.component || app?._container?._vnode?.component;
+        return vm?.proxy || vm?.setupState || window.app;
     }
 
-    function getBuilderState() {
-        const root = document.querySelector('#app');
-        const candidates = [
-            root && root.__vue_app__ && root.__vue_app__._instance && root.__vue_app__._instance.proxy,
-            root && root._vnode && root._vnode.component && root._vnode.component.proxy,
-            root && root.__vue_app__ && root.__vue_app__._container && root.__vue_app__._container._vnode
-                && root.__vue_app__._container._vnode.component && root.__vue_app__._container._vnode.component.proxy,
-            root && root.__vue_app__ && root.__vue_app__._instance && root.__vue_app__._instance.setupState,
-            root && root._vnode && root._vnode.component && root._vnode.component.setupState,
-            window.app,
-        ];
-        for (const source of candidates) {
-            if (!source || typeof source !== 'object') continue;
-            const deck = unwrap(source.deck);
-            const activeTab = unwrap(source.activeDeckTab);
-            if (Array.isArray(deck) || (activeTab && Array.isArray(activeTab.deck))) {
-                const cards = Array.isArray(deck) ? deck : activeTab.deck;
-                const name = unwrap(source.currentDeckName) || (activeTab && activeTab.title) || '組牌器牌組';
-                return {
-                    title: String(name || '組牌器牌組').trim() || '組牌器牌組',
-                    rawCards: cards || [],
-                    tabSource: activeTab && activeTab.source ? String(activeTab.source) : 'scratch',
-                };
-            }
-        }
-        return { title: '組牌器牌組', rawCards: [], tabSource: 'scratch' };
+    // Do not fall back to a previously active tab when the editor has no current document.
+    function accessIssue(vm, tab) {
+        if (!vm || vm.authGeneration === 0 || vm.isLoading || (!tab && 'activeDeckTab' in vm)) return 'loading';
+        if (vm.sessionExpired || vm.authError || (tab?.workspaceItemId && vm.isWorkspaceAvailable === false) ||
+            [401, 403, 404].includes(tab?.syncError?.status)) return 'permission';
+        if (vm.getSessionId && (!tab?.sessionId || vm.getSessionId() !== tab.sessionId ||
+            vm.activeDeckTabId !== tab.id || !vm.deckTabs.includes(tab))) return 'stale';
+        if (tab?.readOnly || tab?.readIssue || tab?.workspaceItem?.read_only) return 'readonly';
+        if (tab?.hydrating || tab?.locked || tab?.loading || tab?.restoring) return 'loading';
+        if (vm.getSessionId && !codec) return 'invalid';
     }
 
-    function normalizeCards(rawCards) {
+    // Older embedded builders have neither EditorSession nor DeckCodec. Only their
+    // original flat rows support a name-only reference; Studio must never guess one.
+    function legacyRows(rows) {
+        if (!Array.isArray(rows)) throw Error();
+        return rows.map(row => {
+            const weights = ['qty', 'count', 'quantity'].filter(k => Object.hasOwn(row, k)).map(k => {
+                const q = row[k];
+                const n = k !== 'qty' && typeof q === 'string' && /^\d+$/.test(q.trim()) ? Number(q) : q;
+                if (!Number.isSafeInteger(n) || n < 1 || n > 10000) throw Error();
+                return n;
+            });
+            if (new Set(weights).size > 1) throw Error();
+            const instance = [row.uniqueId, row.instanceId, row.instance_id].some(id => id != null && id !== '');
+            return { ...row, printingId: identifier(row.printingId) || identifier(row.printing_id) ||
+                identifier(row.card_id) || identifier(row.id), count: instance ? 1 : weights[0] ?? 1 };
+        });
+    }
+
+    // The same bare and regional IDs are aliases in the editor catalog. Do not
+    // group by name, artwork URL or logical key (all can be shared by alt prints).
+    function printKey(id) {
+        if (id.includes(':')) return id;
+        const region = id.startsWith('jp') ? 'jp' : id.startsWith('prov_') ? 'prov' : 'tw';
+        return `${region}:${id}`;
+    }
+    function cardRow(card) {
+        const pid = card.printingId;
+        const logical = text(card.logical_card_key) || text(card.logicalCardKey) || text(card.logicalKey);
+        const name = text(card.name) || text(card.card_name) || text(card.canonical_tw_name) || text(card.chinese_name);
+        if (!(pid || logical || name)) throw Error();
+        // Keep only existing local card paths. Never relay credentials, arbitrary
+        // URLs, inline images, editorial metadata or instance/session identifiers.
+        const file = /^[\w-]+\.(?:png|webp|jpe?g)$/i.test(text(card.image_file)) ? text(card.image_file) : '';
+        const local = text(card.image_url);
+        const jp = card.language === 'jp' || card.region === 'jp' || pid.startsWith('jp');
+        const url = /^\/images(?:_jp)?\/[\w-]+\.(?:png|webp|jpe?g)$/i.test(local) ? local
+            : file ? `/${jp ? 'images_jp' : 'images'}/${file}` : '';
+        const row = {
+            name: name || pid || logical, count: card.count ?? 1, image_url: url, image_file: file,
+            card_type: text(card.card_type) || text(card.supertype), sub_type: text(card.sub_type) || text(card.stage),
+            element_type: text(card.element_type), hp: Number(card.hp) || 0,
+        };
+        if (pid) row.printing_id = pid;
+        const cid = identifier(card.card_id);
+        if (cid && printKey(cid) === printKey(pid)) row.card_id = cid;
+        if (logical) row.logical_card_key = logical;
+        if (card.support_status === 'unimplemented') row.support_status = card.support_status;
+        return row;
+    }
+    function group(cards) {
         const grouped = new Map();
-        let total = 0;
-        for (const item of rawCards || []) {
-            if (!item || typeof item !== 'object') continue;
-            const countNum = Number(item.count || 1);
-            const count = Number.isFinite(countNum) && countNum > 0 ? Math.floor(countNum) : 1;
-            const name = String(item.name || item.card_name || '').trim();
-            const cardId = item.card_id != null && item.card_id !== '' ? String(item.card_id).trim() : '';
-            const logicalKey = item.logical_card_key ? String(item.logical_card_key).trim() : '';
-            const printingId = item.printing_id ? String(item.printing_id).trim() : '';
-            if (!name && !cardId && !logicalKey && !printingId) continue;
-
-            const imageUrl = String(item.image_url || '').trim();
-            const imageFile = String(item.image_file || '').trim();
-            const key = `${printingId || cardId || logicalKey}::${name}`;
-            if (grouped.has(key)) {
-                grouped.get(key).count += count;
-            } else {
-                const entry = {
-                    name,
-                    count,
-                    image_url: imageUrl,
-                    image_file: imageFile,
-                    card_type: String(item.card_type || item.supertype || ''),
-                    sub_type: String(item.sub_type || item.stage || ''),
-                    element_type: String(item.element_type || ''),
-                    hp: Number(item.hp || 0) || 0,
-                };
-                if (cardId) entry.card_id = cardId;
-                if (logicalKey) entry.logical_card_key = logicalKey;
-                if (printingId) entry.printing_id = printingId;
-                grouped.set(key, entry);
-            }
-            total += count;
-        }
-        return { cards: Array.from(grouped.values()), cardCount: total };
-    }
-
-    function pickPreview(cards) {
-        const score = (c) => {
-            const ctype = String(c.card_type || '').toLowerCase();
-            const name = String(c.name || '').toLowerCase();
-            const isPokemon = ctype.includes('pok') || ctype.includes('寶可夢') ? 1 : 0;
-            const isAce = /(ex|vstar|vmax|gx|v)$/.test(name) ? 1 : 0;
-            const hasImg = c.image_url || c.image_file ? 1 : 0;
-            return hasImg * 1000 + isPokemon * 200 + isAce * 100 + (c.hp || 0) + (c.count || 0);
-        };
-        const sorted = [...cards].sort((a, b) => score(b) - score(a));
-        const cover = sorted[0] || null;
-        return {
-            coverImageUrl: cover ? (cover.image_url || (cover.image_file ? `/images/${cover.image_file}` : '')) : '',
-            previewCards: sorted.slice(0, 4).map((c) => ({
-                name: c.name,
-                count: c.count,
-                image_url: c.image_url || (c.image_file ? `/images/${c.image_file}` : ''),
-                card_type: c.card_type,
-                element_type: c.element_type,
-            })),
-        };
-    }
-
-    function exportDeckPayload() {
-        const state = getBuilderState();
-        const { cards, cardCount } = normalizeCards(state.rawCards);
-        const { coverImageUrl, previewCards } = pickPreview(cards);
-        return {
-            title: state.title,
-            cards,
-            cardCount,
-            coverImageUrl,
-            previewCards,
-            tabSource: state.tabSource,
-            exportedAt: new Date().toISOString(),
-            source: 'deck-builder',
-        };
-    }
-
-    function showToast(message, options = {}) {
-        const existing = document.getElementById('ptcg-battle-bridge-toast');
-        if (existing) existing.remove();
-
-        const toast = document.createElement('div');
-        toast.id = 'ptcg-battle-bridge-toast';
-        toast.setAttribute('role', 'status');
-        toast.className = 'fixed bottom-5 right-5 z-[9999] max-w-sm rounded-2xl border border-amber-400/50 bg-gray-900/95 px-4 py-3 text-sm text-gray-100 shadow-2xl backdrop-blur flex flex-col gap-2';
-
-        const header = document.createElement('div');
-        header.className = 'flex items-start gap-2.5';
-
-        const icon = document.createElement('span');
-        icon.className = 'ms text-amber-400 shrink-0 mt-0.5';
-        icon.setAttribute('aria-hidden', 'true');
-        icon.textContent = options.icon || 'swords';
-
-        const body = document.createElement('div');
-        body.className = 'flex-1 leading-relaxed';
-        body.textContent = message;
-
-        const closeBtn = document.createElement('button');
-        closeBtn.type = 'button';
-        closeBtn.className = 'text-gray-400 hover:text-white ml-1';
-        closeBtn.setAttribute('aria-label', '關閉提示');
-        closeBtn.textContent = '✕';
-        closeBtn.addEventListener('click', () => toast.remove());
-
-        header.append(icon, body, closeBtn);
-        toast.append(header);
-
-        if (options.actions && options.actions.length) {
-            const bar = document.createElement('div');
-            bar.className = 'flex items-center justify-end gap-2 pt-1';
-            for (const act of options.actions) {
-                if (act.href) {
-                    const link = document.createElement('a');
-                    link.href = act.href;
-                    link.target = '_blank';
-                    link.rel = 'noopener';
-                    link.className = act.primary
-                        ? 'px-3 py-1.5 rounded-full bg-amber-500 hover:bg-amber-400 text-gray-950 font-bold text-xs transition'
-                        : 'px-3 py-1.5 rounded-full bg-gray-800 hover:bg-gray-700 text-gray-200 text-xs transition';
-                    link.textContent = act.label;
-                    link.addEventListener('click', () => toast.remove());
-                    bar.append(link);
-                } else {
-                    const btn = document.createElement('button');
-                    btn.type = 'button';
-                    btn.className = act.primary
-                        ? 'px-3 py-1.5 rounded-full bg-amber-500 hover:bg-amber-400 text-gray-950 font-bold text-xs transition'
-                        : 'px-3 py-1.5 rounded-full bg-gray-800 hover:bg-gray-700 text-gray-200 text-xs transition';
-                    btn.textContent = act.label;
-                    btn.addEventListener('click', () => {
-                        toast.remove();
-                        if (act.onClick) act.onClick();
-                    });
-                    bar.append(btn);
+        for (const card of cards) {
+            const row = cardRow(card);
+            const key = row.printing_id ? printKey(row.printing_id) : `legacy:${row.logical_card_key || row.name}`;
+            const prev = grouped.get(key);
+            if (!prev) grouped.set(key, row);
+            else {
+                prev.count += row.count;
+                if (prev.name === prev.printing_id) prev.name = row.name;
+                if (!prev.image_url && row.image_url) {
+                    prev.image_url = row.image_url;
+                    prev.image_file = row.image_file;
                 }
             }
-            toast.append(bar);
         }
-
-        document.body.append(toast);
-        if (!options.persist) {
-            window.setTimeout(() => {
-                if (toast.parentNode) toast.remove();
-            }, options.duration || 5200);
-        }
+        return [...grouped.values()];
     }
-
-    function launchCurrentDeck() {
-        const payload = exportDeckPayload();
-        if (!payload.cardCount) {
-            showToast('目前分頁尚未加入任何卡片！你可以先在組牌器加入 60 張卡，或直接前往對戰沙盒體驗官方示範牌組。', {
-                icon: 'info',
-                persist: true,
-                actions: [
-                    { label: '留在組牌器' },
-                    { label: '直接前往對戰沙盒', href: EMPTY_BATTLE_URL, primary: true },
-                ],
-            });
-            return { ok: false, reason: 'empty', payload };
-        }
-
+    function payloadFor(title, source, cards) {
+        const score = c => (c.image_url ? 1000 : 0) + (/pok|寶可夢/i.test(c.card_type) ? 200 : 0) +
+            (/(ex|vstar|vmax|gx|v)$/i.test(c.name) ? 100 : 0) + c.hp + c.count;
+        const previewCards = [...cards].sort((a, b) => score(b) - score(a)).slice(0, 4)
+            .map(({ name, count, image_url, card_type, element_type }) => ({ name, count, image_url, card_type, element_type }));
+        return {
+            title: title || '組牌器牌組', cards, cardCount: cards.reduce((n, c) => n + c.count, 0),
+            coverImageUrl: previewCards[0]?.image_url || '', previewCards,
+            tabSource: ['workspace', 'ai', 'limitless', 'japanese', 'public', 'import'].includes(source) ? source : 'scratch',
+            exportedAt: new Date().toISOString(), source: 'deck-builder',
+        };
+    }
+    // Never expose a partial, transferable payload on a failed read.
+    function blocked(reason, pending = 0) {
+        return { ...payloadFor('', '', []), reason, pending };
+    }
+    function exportDeckPayload() {
         try {
-            window.localStorage.setItem(STORAGE_KEY, JSON.stringify(payload));
-        } catch (err) {
-            showToast('瀏覽器儲存空間無法寫入，請檢查隱私設定後再試。', { icon: 'warning' });
-            return { ok: false, reason: 'storage_error', error: err };
-        }
-
-        const note = payload.cardCount === 60
-            ? `已將「${payload.title}」（60 張）送往對戰沙盒！原組牌器分頁內容已完整保留。`
-            : `已將「${payload.title}」（${payload.cardCount} 張）送往對戰沙盒。提醒：開戰需剛好 60 張，可在對戰大廳檢視或回組牌器補齊。`;
-
-        const opened = window.open(BATTLE_URL, '_blank', 'noopener');
-        if (!opened) {
-            showToast(`${note}（瀏覽器阻擋了新分頁，請點擊下方按鈕開啟）`, {
-                icon: 'swords',
-                persist: true,
-                actions: [{ label: '前往對戰沙盒 ↗', href: BATTLE_URL, primary: true }],
-            });
-        } else {
-            showToast(note, { icon: 'swords' });
-        }
-        return { ok: true, payload };
+            const vm = editor(), tab = unwrap(vm?.activeDeckTab);
+            const issue = accessIssue(vm, tab);
+            if (issue) return blocked(issue);
+            const raw = unwrap(tab?.deck ?? vm.deck);
+            // Older flat lists flagged unavailable printings as `missing:true`,
+            // even when they carried an ID. Count these via the codec, but never
+            // let one of these rows enter an outbound payload.
+            const list = Array.isArray(raw) && raw.some(c => c?.missing) ? raw.map(c =>
+                c?.missing ? {...c, missing:false, catalogMissing:true} : c) : raw;
+            const decoded = codec ? codec.decode(list) : { cards: legacyRows(list), meta: {} };
+            const extra = tab?.meta?.unresolved ?? [];
+            if (!Array.isArray(extra)) return blocked('invalid');
+            const missing = [...extra, ...(decoded.meta.unresolved || []),
+                ...decoded.cards.filter(c => c.catalogMissing || c.missing || c.unresolved)];
+            if (missing.length) {
+                const pending = missing.reduce((n, c) => n + (c.qty ?? c.count ?? 1), 0);
+                return blocked('unresolved', Number.isSafeInteger(pending) && pending > 0 ? pending : 0);
+            }
+            if (tab?.hydrateIssue && decoded.cards.length) return blocked('hydrate');
+            if (!decoded.cards.length && vm.workspaceLoading) return blocked('loading');
+            const title = text(tab?.title) || text(unwrap(vm.currentDeckName)) || text(decoded.title);
+            return payloadFor(title, tab?.source, group(decoded.cards));
+        } catch { return blocked('invalid'); }
     }
 
-    window.ptcgBattleBridge = {
-        STORAGE_KEY,
-        readCurrentDeck: exportDeckPayload,
-        exportDeckPayload,
-        launchCurrentDeck,
+    const problems = {
+        loading: ['正在讀取牌組', '請等候帳戶和卡牌資料載入完畢，再檢查目前分頁。'],
+        readonly: ['牌組只供檢視', '未能安全讀取這份牌表。請先在組牌器核對原文。'],
+        permission: ['未能確認存取權限', '沒有帶入牌組。請核對登入狀態及文件權限後再試。'],
+        invalid: ['未能讀取牌表', '請檢查印刷編號及張數。每行須有明確的正整數張數。'],
+        hydrate: ['未能載入卡牌資料', '請在牌組上方按「重新核對」，載入完成後再試。'],
+        unresolved: ['尚有卡牌待核對', '請先核對卡牌及印刷編號。為免漏牌，未有帶入任何卡牌。'],
+        stale: ['目前牌組已變更', '已停止轉交。請在目前分頁重新確認牌組。'],
+        storage_error: ['未能使用本機儲存', '請允許此網站使用本機儲存，或騰出瀏覽器空間後再試。'],
+        cleanup: ['未能清除對戰暫存', '請在對戰大廳按「清除暫存」。使用共用裝置時，請先關閉對戰分頁。'],
+        popup_blocked: ['未能開啟新分頁', '沒有帶入牌組。請允許此網站開啟彈出式視窗，再試一次。'],
+        lobby: ['未能帶入牌組', '對戰大廳未有接收牌表。請檢查連線及對戰分頁後再試。'],
+        timeout: ['等候時間過長', '已停止轉交。請檢查連線後再試，組牌器的內容不受影響。'],
+        network: ['未能核對帳戶', '請檢查連線後再試。未有帶入牌組。'],
     };
+    let layer, operation, toast;
+    function el(tag, cls, value) {
+        const node = document.createElement(tag);
+        node.className = cls;
+        if (value) node.textContent = value;
+        return node;
+    }
+    function icon(name) {
+        const symbol = el('span', 'ms', name);
+        symbol.setAttribute('aria-hidden', 'true');
+        return symbol;
+    }
+    function button(label, cls, fn) {
+        const btn = el('button', cls, label);
+        btn.type = 'button';
+        btn.addEventListener('click', fn);
+        return btn;
+    }
+    function dismiss() {
+        operation?.cancel();
+        layer?.remove();
+        layer = null;
+    }
+    function status(message) {
+        toast?.remove();
+        const note = toast = el('div', 'studio-toast bridge-status', message);
+        note.id = 'ptcg-battle-bridge-toast';
+        note.setAttribute('role', 'status');
+        document.body.append(note);
+        window.setTimeout(() => note.remove(), 4200);
+    }
+    // Mount inside #app so the existing nested layer trap handles Tab, Escape
+    // and restoration to the header or tools button, including on touch devices.
+    function dialog(title, detail, { deck, action, run, href, busy, warning } = {}) {
+        toast?.remove();
+        const panel = el('section', 'modal-panel');
+        panel.setAttribute('role', 'dialog');
+        panel.setAttribute('aria-modal', 'true');
+        panel.setAttribute('aria-labelledby', 'bridge-title');
+        panel.setAttribute('aria-describedby', 'bridge-detail');
+        panel.tabIndex = -1;
+        const head = el('div', 'bridge-head');
+        const h = el('h2', '', title);
+        h.id = 'bridge-title';
+        const close = button('', 'icon-btn', dismiss);
+        close.setAttribute('aria-label', '關閉');
+        close.setAttribute('data-dismiss', '');
+        close.append(icon('close'));
+        head.append(icon(warning ? 'info' : 'swords'), h, close);
+        const description = el('div', 'bridge-detail');
+        description.id = 'bridge-detail';
+        if (deck) {
+            const summary = el('div', 'bridge-summary');
+            summary.append(el('strong', '', deck.title), el('b', '', `${deck.cardCount} 張`));
+            description.append(summary);
+        }
+        const message = el('p', '', detail);
+        if (!deck) message.setAttribute('role', warning ? 'alert' : 'status');
+        description.append(message);
+        const actions = el('div', 'bridge-actions');
+        actions.append(button(busy ? '取消轉交' : '返回組牌器', 'btn outline', dismiss));
+        if (action) {
+            const next = href ? el('a', 'btn primary', action) : button(action, 'btn primary', run);
+            if (href) {
+                next.href = href;
+                next.target = '_blank';
+                next.rel = 'noopener';
+                next.addEventListener('click', dismiss);
+            }
+            if (deck || href) next.append(icon('open_in_new'));
+            actions.append(next);
+        }
+        panel.append(head, description, actions);
+        if (layer?.replaceChildren) {
+            layer.replaceChildren(panel);
+            panel.focus({ preventScroll: true });
+        } else {
+            layer = el('div', 'bridge-layer');
+            layer.setAttribute('data-layer', '用此牌組對戰');
+            layer.addEventListener('click', e => { if (e.target === layer) dismiss(); });
+            layer.append(panel);
+            (root()?.append ? root() : document.body).append(layer);
+        }
+        layer.className = `bridge-layer${warning ? ' bridge-warning' : ''}`;
+        const name = panel.querySelector?.('.bridge-summary strong');
+        if (name && name.scrollHeight > name.clientHeight) name.tabIndex = 0;
+    }
+    function fail(reason, pending) {
+        const [title, detail] = problems[reason];
+        const retry = ['loading', 'stale', 'network', 'storage_error', 'lobby', 'popup_blocked', 'timeout'].includes(reason);
+        dialog(pending ? `尚有 ${pending} 張待核對` : title, detail, {
+            warning: reason !== 'loading', action: retry && '重新檢查', run: review,
+        });
+        return { ok: false, reason };
+    }
+    function unavailable(deck) {
+        if (deck.reason) return fail(deck.reason, deck.pending);
+        if (deck.cardCount) return null;
+        dialog('目前牌組是空的', '請先加入卡牌，或直接到對戰大廳選擇示範牌組。', {
+            action: '直接前往大廳', href: '/battle',
+        });
+        return { ok: false, reason: 'empty', payload: deck };
+    }
+    function review() {
+        if (operation) return;
+        const deck = exportDeckPayload();
+        if (unavailable(deck)) return;
+        const target = editor().captureTarget?.();
+        const diff = 60 - deck.cardCount;
+        const detail = diff ? `${diff > 0 ? `還欠 ${diff}` : `多了 ${-diff}`} 張。開局需要剛好 60 張，目前只可在大廳預覽牌表。`
+            : '新分頁會為玩家 1 選用這副牌。重新整理大廳後，需再次帶入牌組。';
+        dialog('帶入對戰大廳', detail, {
+            deck, warning: !!diff, action: diff ? '預覽牌表' : '帶入牌組',
+            run: () => launchCurrentDeck({ target, deck }),
+        });
+    }
 
-    // CSP-safe delegated listener for header and dropdown launch buttons.
-    document.addEventListener('click', (event) => {
-        const trigger = event.target && event.target.closest
-            ? event.target.closest('#btn-send-to-battle, [data-battle-bridge-launch]')
-            : null;
-        if (!trigger) return;
+    function matches(vm, target, deck, current) {
+        if (target && !vm.matchesTarget(target)) {
+            // Hiding the builder can ACK a save. Allow only a revision-only
+            // change on the exact same, now acknowledged document and edit.
+            const tab = vm.activeDeckTab;
+            if (!tab || tab.ackedSeq !== target.editSeq || tab.baseRevision <= target.baseRevision ||
+                !vm.matchesTarget({ ...target, baseRevision: tab.baseRevision })) return false;
+        }
+        return current.title === deck.title && JSON.stringify(current.cards) === JSON.stringify(deck.cards);
+    }
+
+    const identityKey = 'ptcg.identity.changed';
+    // The v1 receiver has no account namespace. Remove old persistent exports
+    // on boot, and signal an empty slot to already open lobbies on sign-out.
+    function forget(notify = false) {
+        try {
+            const storage = window.localStorage;
+            if (notify && storage.getItem(STORAGE_KEY) == null) storage.setItem(STORAGE_KEY, 'null');
+            storage.removeItem(STORAGE_KEY);
+        } catch { /* A new hand-off requires working storage and checks it again. */ }
+    }
+    function resetAccount() {
+        dismiss();
+        toast?.remove();
+        forget(true);
+    }
+    function lobbyReady(child) {
+        if (child.closed) throw 'lobby';
+        const { location, document: doc } = child;
+        if (location.href === 'about:blank') return false;
+        if (location.origin !== window.location.origin || location.pathname + location.search !== BATTLE_URL ||
+            doc.getElementById('lobby')?.hidden || doc.getElementById('notice')?.hidden === false) throw 'lobby';
+        return !!doc.querySelector('#start:not(:disabled)') && !!doc.getElementById('bridge-banner');
+    }
+    function waitForLobby(child, signal) {
+        return new Promise((resolve, reject) => {
+            let timer;
+            signal.addEventListener('abort', () => { window.clearTimeout(timer); reject('timeout'); }, { once: true });
+            function check() {
+                try {
+                    if (lobbyReady(child)) return resolve();
+                    timer = window.setTimeout(check, 150);
+                } catch { reject('lobby'); }
+            }
+            check();
+        });
+    }
+    async function checkAccount(vm, signal) {
+        // A different tab can change the cookie before the storage event arrives.
+        // Do not call checkAuth(): it resets EditorSession and the current tab.
+        if (!vm.getSessionId) return;
+        const id = vm.user?.id;
+        let data;
+        try {
+            const res = await window.fetch('/api/auth/user', { cache: 'no-store', signal });
+            if (res.status === 401 || res.status === 403) throw 'permission';
+            if (!res.ok) throw 'network';
+            data = await res.json();
+        } catch (e) { throw e === 'permission' ? e : 'network'; }
+        if (id == null ? data?.is_authenticated !== false :
+            data?.is_authenticated !== true || data.user?.id !== id) throw 'permission';
+    }
+
+    // Write from the receiving window. A writer gets no native storage event,
+    // so notify its existing lobby listener of this write synchronously. Remove
+    // the slot in the same task, from that same window: no delayed remove event
+    // can undo its selection. Do not keep a second deck, URL payload or owner ID.
+    function deliver(child, deck, stamp) {
+        const raw = JSON.stringify(deck);
+        let storage, written = false;
+        try {
+            storage = child.localStorage;
+            if (storage.getItem(identityKey) !== stamp) throw 'permission';
+            storage.removeItem(STORAGE_KEY);
+            storage.setItem(STORAGE_KEY, raw);
+            written = true;
+            if (storage.getItem(STORAGE_KEY) !== raw) throw 'storage_error';
+            child.dispatchEvent(new child.StorageEvent('storage', { key: STORAGE_KEY, storageArea: storage, newValue: raw }));
+            const doc = child.document;
+            if (doc.getElementById('bridge-banner').hidden ||
+                doc.getElementById('seat-summary-1')?.textContent !== deck.title ||
+                !doc.querySelector('#source-tabs-1 [data-source="builder"][aria-pressed="true"]')) throw 'lobby';
+        } catch (e) {
+            throw e === 'permission' || e === 'lobby' ? e : 'storage_error';
+        } finally {
+            if (written) {
+                try {
+                    storage.removeItem(STORAGE_KEY);
+                    if (storage.getItem(STORAGE_KEY) != null) throw Error();
+                } catch {
+                    try { storage.setItem(STORAGE_KEY, 'null'); } catch { /* report below */ }
+                    throw 'cleanup';
+                }
+            }
+        }
+    }
+    async function transfer(child, vm, target, deck, stamp) {
+        const controller = new AbortController();
+        const job = operation = { cancel() { operation = null; controller.abort(); } };
+        const timer = window.setTimeout(() => controller.abort(), 18000);
+        dialog('正在開啟對戰大廳', '正在等候新分頁及核對帳戶。取消後不會帶入牌組。', { busy: true });
+        try {
+            await waitForLobby(child, controller.signal);
+            await checkAccount(vm, controller.signal);
+            if (controller.signal.aborted || job !== operation) throw 'timeout';
+            if (!lobbyReady(child)) throw 'lobby';
+            const current = exportDeckPayload();
+            if (current.reason) throw current.reason;
+            if (vm !== editor() || !matches(vm, target, deck, current)) throw 'stale';
+            deliver(child, current, stamp);
+            operation = null;
+            dismiss();
+            status(`已帶入 ${deck.cardCount} 張至玩家 1${deck.cardCount === 60 ? '。' : '，只供預覽。'}`);
+            return { ok: true };
+        } catch (e) {
+            if (job !== operation) return { ok: false, reason: 'cancelled' };
+            operation = null;
+            return fail(controller.signal.aborted ? 'timeout' : Object.hasOwn(problems, e) ? e : 'lobby');
+        } finally {
+            window.clearTimeout(timer);
+            if (!controller.signal.aborted) controller.abort();
+        }
+    }
+    function launchCurrentDeck(reviewed) {
+        if (operation) return { ok: false, reason: 'busy' };
+        const vm = editor(), payload = exportDeckPayload();
+        const issue = unavailable(payload);
+        if (issue) return issue;
+        if (reviewed?.deck && !matches(vm, reviewed.target, reviewed.deck, payload)) return fail('stale');
+        const target = vm.captureTarget?.();
+        let stamp, child;
+        try {
+            const storage = window.localStorage;
+            storage.removeItem?.(STORAGE_KEY);
+            if (storage.getItem(STORAGE_KEY) != null) return fail('cleanup');
+            stamp = storage.getItem(identityKey);
+        } catch { return fail('storage_error'); }
+        try {
+            // noopener as a feature also returns null on a successful open. Detach
+            // synchronously, before navigation, so blocked and opened are distinct.
+            child = window.open(BATTLE_URL, '_blank');
+            if (!child || child.closed || child === window) return fail('popup_blocked');
+            child.opener = null;
+            if (child.location?.href === 'about:blank') {
+                // A fresh _blank inherits a copy of the opener's session journal.
+                // Do not take private editor requests into the new tab.
+                const copy = child.sessionStorage;
+                for (let i = copy.length - 1; i >= 0; i--) {
+                    const k = copy.key(i);
+                    if (k?.startsWith('ptcg.editor.v1.')) copy.removeItem(k);
+                }
+            }
+        } catch { return fail(child ? 'storage_error' : 'popup_blocked'); }
+        if (!vm.getSessionId && !child.document) {
+            // Legacy embedded launchers expose only an open handle, not a DOM.
+            try {
+                window.localStorage.setItem(STORAGE_KEY, JSON.stringify(payload));
+                window.setTimeout(forget, 0);
+            } catch { return fail('storage_error'); }
+            status('已要求開啟對戰大廳。');
+            return { ok: true, payload };
+        }
+        return { ok: true, pending: true, payload, completion: transfer(child, vm, target, payload, stamp) };
+    }
+
+    window.ptcgBattleBridge = { STORAGE_KEY, readCurrentDeck: exportDeckPayload, exportDeckPayload, launchCurrentDeck };
+    forget();
+    window.addEventListener?.('pagehide', () => { dismiss(); forget(); });
+    window.addEventListener?.('storage', e => { if (e.key === identityKey || e.key === null) resetAccount(); });
+    const vm = editor();
+    if (vm && window.Vue?.watch) {
+        window.Vue.watch([() => vm.authGeneration, () => vm.getSessionId?.(), () => vm.sessionExpired, () => vm.user?.id],
+            (_, previous) => { if (previous[0]) resetAccount(); }, { flush: 'sync' });
+        window.Vue.watch(() => vm.activeDeckTabId, dismiss, { flush: 'sync' });
+    }
+    document.getElementById('btn-send-to-battle')?.setAttribute('aria-haspopup', 'dialog');
+    document.addEventListener('click', event => {
+        const trigger = event.target?.closest?.(TRIGGER);
+        if (!trigger || trigger.disabled || trigger.getAttribute?.('aria-disabled') === 'true') return;
         event.preventDefault();
-        launchCurrentDeck();
+        if (layer) return;
+        if (!document.activeElement?.closest('[data-layer]')) trigger.focus?.({ preventScroll: true });
+        review();
     });
 })();

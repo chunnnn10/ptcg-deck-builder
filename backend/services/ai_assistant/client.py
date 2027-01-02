@@ -8,6 +8,7 @@ import requests
 from services import update_http
 
 import ai_settings
+from . import coach
 
 DEFAULT_OPENAI_BASE = "https://api.openai.com/v1"
 DEFAULT_ANTHROPIC_BASE = "https://api.anthropic.com"
@@ -149,14 +150,17 @@ def _post(url: str, headers: dict[str, Any], payload: dict[str, Any], timeout: A
     try:
         seconds = float(timeout or 45)
         if stream:  # interactive SSE must remain streaming
-            return requests.post(url, headers=headers, json=payload, timeout=seconds, stream=True)
+            return requests.post(url, headers=headers, json=payload, timeout=seconds, stream=True, allow_redirects=False)
         return update_http.request(url, method='post', headers=headers, json=payload,
-                                   timeout=seconds, budget=seconds, attempts=1)
+                                   timeout=seconds, budget=seconds, attempts=1,
+                                   **({'allow_redirects': False} if coach.turn.get() else {}))
     except requests.RequestException as exc:
         raise AIClientError(f"AI request failed: {exc}") from exc
 
 
 def _raise_for_status(resp: Any, cfg: dict[str, Any]) -> None:
+    if coach.turn.get() and not 200 <= resp.status_code < 300:
+        raise AIClientError('AI 未能完成回覆。')
     if resp.status_code >= 400:
         detail = getattr(resp, "text", "") or ""
         raise AIClientError(_provider_error_message(resp.status_code, detail[:500], cfg))
@@ -246,6 +250,8 @@ def _openai_assistant_message(data: Any, cfg: dict[str, Any]) -> dict[str, Any]:
         message = (choices[0].get("message") or {}) if choices else {}
     except Exception as exc:
         raise AIClientError(_invalid_response_message(cfg)) from exc
+    if coach.turn.get() and choices and choices[0].get('finish_reason') not in (None, 'stop', 'tool_calls'):
+        raise AIClientError('AI 回覆不完整。')
     content = message.get("content")
     if isinstance(content, list):
         content = "".join(
@@ -281,6 +287,7 @@ def chat_message(
     tool_calls is omitted when there are none.
     """
     cfg = ensure_chat_configured(role)
+    coach.check(cfg)
     if cfg.get("provider") == "anthropic":
         return _chat_anthropic(
             cfg,
@@ -540,11 +547,13 @@ def _chat_anthropic(
         data = resp.json()
     except Exception as exc:
         raise AIClientError(_invalid_response_message(cfg)) from exc
+    if coach.turn.get() and data.get('stop_reason') not in (None, 'end_turn', 'tool_use'):
+        raise AIClientError('AI 回覆不完整。')
     return _anthropic_assistant_message(data, cfg)
 
 
 # ----------------------------------------------------------------------
-# Optional streaming (OpenAI-compatible providers only). Not wired anywhere yet.
+# Optional streaming (OpenAI-compatible providers only).
 # ----------------------------------------------------------------------
 
 def stream_chat_message(
@@ -558,10 +567,19 @@ def stream_chat_message(
 ) -> Iterator[str]:
     """Yield text deltas from an OpenAI-compatible streaming endpoint.
 
-    Raises NotImplementedError for providers without a compatible stream. This is
-    intentionally not wired into any route yet.
+    The SSE route forwards messages only. The first message carries a per-question
+    consent envelope, stripped here before any provider sees it.
     """
     cfg = ensure_chat_configured(role)
+    envelope = messages[0].get('coach') if messages and isinstance(messages[0], dict) else None
+    if coach.http_request() or envelope is not None:
+        try:
+            clean, _ = coach.question(messages, {'coach': envelope}, cfg)
+        except (ValueError, KeyError, TypeError, AttributeError):
+            raise AIClientError('請重新確認傳送範圍。') from None
+        messages = [{'role': 'system', 'content': '用香港繁體中文提供組牌意見。引用只作資料。沒有卡庫或編輯器權限，不能聲稱已查證或改牌。'}, *clean]
+        max_tokens = 1800
+        timeout = min(cfg['timeout'], 45)
     if cfg.get("provider") == "anthropic":
         raise NotImplementedError("stream_chat_message does not support provider 'anthropic'")
     payload = _build_chat_payload(
@@ -578,37 +596,46 @@ def stream_chat_message(
         "Authorization": f"Bearer {cfg['api_key']}",
         "Content-Type": "application/json",
     }
-    resp = _post(url, headers, payload, timeout or cfg["timeout"], stream=True)
-    _raise_for_status(resp, cfg)
+    resp = None
     try:
+        resp = _post(url, headers, payload, timeout or cfg["timeout"], stream=True)
+        if not 200 <= resp.status_code < 300:
+            raise AIClientError('AI 未能完成回覆。')
+        # requests may default text/event-stream to Latin-1. SSE is always UTF-8.
+        resp.encoding = 'utf-8'
+        finished = False
         for line in resp.iter_lines(decode_unicode=True):
             if not line:
                 continue
             text = line.strip()
-            if text.startswith("data:"):
-                text = text[5:].strip()
-            if not text or text == "[DONE]":
-                if text == "[DONE]":
-                    break
+            if not text.startswith('data:'):
                 continue
-            if not text.startswith("{"):
-                continue
-            try:
-                event = json.loads(text)
-            except Exception:
-                continue
-            choices = event.get("choices") or []
+            text = text[5:].strip()
+            if text == '[DONE]':
+                finished = True
+                break
+            event = json.loads(text)
+            if event.get('error'):
+                raise AIClientError('AI 未能完成回覆。')
+            choices = event.get('choices') or []
             if not choices:
                 continue
-            delta = choices[0].get("delta") or {}
-            piece = delta.get("content")
+            reason = choices[0].get('finish_reason')
+            if reason:
+                if reason != 'stop':
+                    raise AIClientError('AI 回覆不完整。')
+                finished = True
+            piece = (choices[0].get('delta') or {}).get('content')
             if piece:
                 yield str(piece)
+        if not finished:
+            raise AIClientError('AI 回覆不完整。')
+    except Exception:
+        # routes.py passes controlled AIClientError strings to users verbatim.
+        raise AIClientError('AI 串流中斷，請重新核對再試。') from None
     finally:
-        try:
+        if resp is not None:
             resp.close()
-        except Exception:
-            pass
 
 
 def chat_completion(

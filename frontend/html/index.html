@@ -1,26 +1,48 @@
 <!DOCTYPE html>
-<html lang="zh-HK">
+<html lang="zh-HK" data-hub data-palette="amber">
 <head>
     <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+    <script src="/static/js/studio_boot.js"></script>
     <title>Chun Deck Builder</title>
     <link rel="icon" href="/favicon.ico">
-    <!-- Tailwind 3.4.17 自托管（play CDN 不發 CORS header，SRI 無法用於外部載入） -->
-    <script src="/static/js/vendor/tailwind-3.4.17.js" integrity="sha384-igm5BeiBt36UU4gqwWS7imYmelpTsZlQ45FZf+XBn9MuJbn4nQr7yx1yFydocC/K"></script>
-    <script src="/static/js/tailwind-config.js"></script>
-    <script src="https://unpkg.com/vue@3.5.40/dist/vue.global.prod.js" integrity="sha384-yjSqnKX+01fhYzLUMRlCkMrHMTdKxwYcGIk5HZ6ug+4nfJn10+F7YsKRuGR5kQac" crossorigin="anonymous"></script>
+    <link rel="manifest" href="/static/pwa/manifest.webmanifest">
+    <meta name="theme-color" content="#1b1c1e">
+    <meta name="mobile-web-app-capable" content="yes">
+    <meta name="apple-mobile-web-app-capable" content="yes">
+    <meta name="apple-mobile-web-app-title" content="Chun">
+    <link rel="apple-touch-icon" href="/static/pwa/hub-180.png">
+    <link rel="stylesheet" href="/static/css/studio/utilities.css">
+    <script src="/static/js/vendor/vue-3.5.40.global.prod.js" integrity="sha384-yjSqnKX+01fhYzLUMRlCkMrHMTdKxwYcGIk5HZ6ug+4nfJn10+F7YsKRuGR5kQac" crossorigin="anonymous"></script>
     <link rel="stylesheet" href="/static/css/style.css">
+    <link rel="stylesheet" href="/static/css/studio/core.css">
+    <link rel="stylesheet" href="/static/css/studio/space.css">
+    <link rel="stylesheet" href="/static/css/studio/canvas.css">
+    <link rel="stylesheet" href="/static/css/studio/search.css">
+    <link rel="stylesheet" href="/static/css/studio/coach.css">
+    <link rel="stylesheet" href="/static/css/studio/settings.css">
+    <link rel="stylesheet" href="/static/css/studio/admin.css">
+    <link rel="stylesheet" href="/static/css/studio/sim.css">
+    <link rel="stylesheet" href="/static/css/studio/auth.css">
+    <link rel="stylesheet" href="/static/css/studio/sharing.css">
+    <link rel="stylesheet" href="/static/css/studio/library.css">
+    <link rel="stylesheet" href="/static/css/studio/events.css">
+    <link rel="stylesheet" href="/static/css/studio/transfer.css">
+    <link rel="stylesheet" href="/static/css/studio/output.css">
+    <link rel="stylesheet" href="/static/css/studio/bridge.css">
+    <link rel="stylesheet" href="/static/css/studio/people.css">
+    <link rel="stylesheet" href="/static/css/studio/catalog.css">
+    <link rel="stylesheet" href="/static/css/studio/sources.css">
+    <link rel="stylesheet" href="/static/css/studio/labels.css">
+    <link rel="stylesheet" href="/static/css/studio/content.css">
+    <link rel="preload" href="/static/fonts/RobotoFlex.woff2" as="font" type="font/woff2" crossorigin>
     <style>
         [v-cloak] { display: none !important; }
-        .bg-grid { background-image: radial-gradient(#3C4043 1px, transparent 1px); background-size: 20px 20px; }
-        .workspace-item { transition: all 0.15s ease; }
-        .workspace-item:hover { background-color: rgba(156, 160, 166, 0.08); }
-        .workspace-item.active { background-color: rgba(53, 116, 240, 0.18); border-left: 2px solid #3574F0; }
-        .workspace-item.drag-over { background-color: rgba(53, 116, 240, 0.15); outline: 1px dashed #3574F0; }
     </style>
 </head>
-<body class="bg-gray-900 text-gray-100 font-sans overflow-hidden h-[100dvh]">
+<body class="hub bg-gray-900 text-gray-100 font-sans overflow-hidden h-[100dvh]">
     <div id="app" class="h-full flex flex-col" v-cloak>
+        <a class="hub-skip" href="#deck-main" @click.prevent="skipToDeck">跳到牌組內容</a>
         {% include 'partials/header.html' %}
         <div v-if="!authGeneration" class="fixed inset-0 z-[160] grid place-items-center bg-gray-950 text-sm" role="status">正在確認帳戶…</div>
         <div v-if="authError || workspaceError || storageWarning || sessionExpired" class="px-4 py-2 text-sm text-amber-100 bg-amber-950 border-b border-amber-800 max-h-32 overflow-auto" role="alert">
@@ -32,31 +54,23 @@
             <div v-if="sessionExpired">已暫停同步，請用同一帳戶 <button class="font-bold underline" @click="openAuthModal('login')">重新登入</button>。</div>
         </div>
 
-        <div class="flex flex-1 min-h-0 overflow-hidden relative">
-            <nav class="w-12 bg-gray-950 border-r border-gray-800 flex flex-col items-center py-2 gap-1 shrink-0 z-40">
-                <button @click="toggleActivity('workspace')"
-                        class="w-10 h-9 rounded-full flex items-center justify-center transition"
-                        :class="activeActivity === 'workspace' && sidePanelVisible ? 'bg-blue-600 text-white' : 'text-gray-400 hover:text-white hover:bg-gray-800'"
-                        title="Workspace">
-                    <span class="ms" aria-hidden="true">account_tree</span>
+        <div class="studio flex flex-1 min-h-0 overflow-hidden relative">
+            <nav class="tool-rail" aria-label="工作台">
+                <button class="mobile-canvas" @click="closeSidePanel" :aria-current="!sidePanelVisible ? 'page' : null">
+                    <span class="ms" aria-hidden="true">style</span>牌組
+                    <small v-if="activeDeckTab && !activeDeckTab.readOnly">[[ tabCount(activeDeckTab) ]]</small>
                 </button>
-                <button @click="toggleActivity('search')"
-                        class="w-10 h-9 rounded-full flex items-center justify-center transition"
-                        :class="activeActivity === 'search' && sidePanelVisible ? 'bg-blue-600 text-white' : 'text-gray-400 hover:text-white hover:bg-gray-800'"
-                        title="Search">
-                    <span class="ms" aria-hidden="true">search</span>
+                <button v-for="tool in tools" :key="tool.id" @click="toggleActivity(tool.id)" :title="tool.title"
+                        :aria-expanded="activeActivity === tool.id && sidePanelVisible" aria-controls="side-panel">
+                    <span class="ms" aria-hidden="true">[[ tool.icon ]]</span>[[ tool.label ]]
                 </button>
-                <button @click="toggleActivity('ai')"
-                        class="w-10 h-9 rounded-full flex items-center justify-center transition"
-                        :class="activeActivity === 'ai' && sidePanelVisible ? 'bg-indigo-600 text-white' : 'text-gray-400 hover:text-white hover:bg-gray-800'"
-                        title="AI Agent">
-                    <span class="ms" aria-hidden="true">auto_awesome</span>
+                <button class="rail-help" @click="showShortcuts = true" title="鍵盤快捷鍵">
+                    <span class="ms" aria-hidden="true">keyboard</span>快捷鍵
                 </button>
             </nav>
 
-            <div v-if="sidePanelVisible"
-                 class="absolute md:relative left-12 md:left-auto top-0 bottom-0 z-30 md:z-20 bg-gray-900 border-r border-gray-700 shadow-2xl md:shadow-none flex flex-col"
-                 :style="isDesktop ? { width: sidePanelWidth + 'px' } : { width: 'calc(100vw - 3rem)' }">
+            <aside v-show="sidePanelVisible" id="side-panel" class="side-panel relative flex flex-col min-h-0 shrink-0"
+                   :style="{ '--side-width': sidePanelWidth + 'px' }">
                 <div v-show="activeActivity === 'workspace'" class="h-full min-h-0">
                     {% include 'partials/workspace.html' %}
                 </div>
@@ -67,29 +81,54 @@
                     {% include 'partials/ai_assistant.html' %}
                 </div>
                 <div v-if="isDesktop"
-                     class="absolute top-0 right-0 h-full w-1 cursor-col-resize hover:bg-blue-500/60 transition"
+                     class="resize-handle" role="separator" tabindex="0" aria-label="調整側欄闊度" aria-orientation="vertical"
+                     :aria-valuenow="sidePanelWidth" aria-valuemin="280" aria-valuemax="520"
+                     @keydown.left.prevent="resizeSidePanel(-16)" @keydown.right.prevent="resizeSidePanel(16)"
                      @mousedown="startSidePanelResize"></div>
-            </div>
+            </aside>
 
-            <main class="flex-1 min-w-0 min-h-0 overflow-hidden">
+            <main id="deck-main" tabindex="-1" v-show="isDesktop || !sidePanelVisible" class="flex-1 min-w-0 min-h-0 overflow-hidden">
                 {% include 'partials/main_panel.html' %}
             </main>
         </div>
 
+        <div v-if="toast" class="studio-toast" role="status" :key="toast.id">
+            <span class="ms" aria-hidden="true">check_circle</span><span>[[ toast.message ]]</span>
+        </div>
+        <div v-if="showShortcuts" class="fixed inset-0 z-[120] flex items-center justify-center p-4" data-layer="快捷鍵" @click.self="showShortcuts = false">
+            <div class="modal-panel max-w-sm w-full p-5 space-y-3">
+                <h2 class="flex items-center justify-between font-bold">鍵盤與滑鼠<button class="icon-btn" data-dismiss @click="showShortcuts = false" aria-label="關閉"><span class="ms" aria-hidden="true">close</span></button></h2>
+                <p v-for="(keys, label) in shortcuts" :key="label" class="flex justify-between text-sm">[[ label ]]<kbd>[[ keys ]]</kbd></p>
+            </div>
+        </div>
+        {% include 'partials/studio_settings.html' %}
+        {% include 'partials/studio_admin.html' %}
         {% include 'partials/overlay.html' %}
         {% include 'partials/modals/editor.html' %}
+        {% include 'partials/modals/sharing.html' %}
         {% include 'partials/modals/auth.html' %}
         {% include 'partials/modals/simulation.html' %}
-        {% include 'partials/modals/admin.html' %}
+        {% include 'partials/modals/admin_people.html' %}
+        {% include 'partials/modals/admin_catalog.html' %}
+        {% include 'partials/modals/admin_sources.html' %}
+        {% include 'partials/modals/admin_labels.html' %}
+        {% include 'partials/modals/admin_content.html' %}
         {% include 'partials/modals/cards.html' %}
+        {% include 'partials/modals/library.html' %}
+        {% include 'partials/modals/events.html' %}
         {% include 'partials/modals/io.html' %}
+        {% include 'partials/modals/output.html' %}
     </div>
 
     <template id="workspace-tree-node-template">
-        <div class="workspace-node">
+        <div class="workspace-node" role="none">
             <div class="workspace-item flex items-center px-2 py-1.5 rounded-full cursor-pointer text-sm"
                  :class="{ 'active': currentItem && currentItem.id === item.id, 'drag-over': isDragOver }"
-                 :style="{ paddingLeft: (depth * 12 + 8) + 'px' }"
+                 :style="{ paddingLeft: (Math.min(depth, 6) * 12 + 8) + 'px' }"
+                 role="treeitem" :aria-level="depth + 1" :aria-expanded="item.type === 'folder' ? isExpanded : undefined"
+                 :aria-label="item.name + (item.read_only ? '，唯讀' : '') + (item.invalid_parent ? '，父層異常' : '')"
+                 tabindex="0" @keydown.enter.self.prevent="handleClick" @keydown.space.self.prevent="handleClick"
+                 :aria-current="currentItem?.id === item.id ? 'page' : null"
                  @click="handleClick"
                  @contextmenu.stop.prevent="$emit('context-menu', { event: $event, item })"
                  draggable="true"
@@ -102,20 +141,20 @@
                 </span>
                 <span v-else class="w-4 mr-1"></span>
                 <span v-if="item.type === 'folder'" class="ms mr-2 text-yellow-500" aria-hidden="true">[[ isExpanded ? 'folder_open' : 'folder' ]]</span>
-                <span v-else class="ms mr-2 text-green-400" aria-hidden="true">description</span>
+                <span v-else class="ms mr-2 text-blue-300" aria-hidden="true">style</span>
                 <span class="flex-1 truncate" :title="item.name">[[ item.name ]]</span>
                 <span v-if="item.invalid_parent || item.read_only" class="text-xs text-amber-300 ml-1" :title="item.classification">[[ item.invalid_parent ? '父層異常' : '唯讀' ]]</span>
-                <span class="ml-1 text-[10px] text-gray-400">v[[ item.revision ]]</span>
+                <span class="ws-revision">v[[ item.revision ]]</span>
                 <button class="text-gray-400 hover:text-white px-1" aria-label="項目選單" @click.stop="$emit('context-menu', { event: $event, item })"><span class="ms" aria-hidden="true">more_horiz</span></button>
                 <span v-if="currentItem && currentItem.id === item.id && hasUnsavedChanges" class="text-yellow-400 ml-1" title="未儲存">
                     <span class="ms ms-fill text-[6px]" aria-hidden="true">circle</span>
                 </span>
-                <span v-if="item.type === 'deck' && item.card_count !== undefined" class="text-xs text-gray-500 ml-1">
+                <span v-if="item.type === 'deck' && item.card_count !== undefined" class="ws-count">
                     [[ item.card_count ?? '待核' ]]
                 </span>
             </div>
 
-            <div v-if="item.type === 'folder' && isExpanded && item.children && item.children.length > 0" class="children">
+            <div v-if="item.type === 'folder' && isExpanded && item.children && item.children.length > 0" class="children" role="group">
                 <workspace-tree-node
                     v-for="child in item.children"
                     :key="child.id"
@@ -152,6 +191,12 @@
     <script src="/static/js/editor_sharing.js"></script>
     <script src="/static/js/workspace.js"></script>
     <script src="/static/js/ai_assistant.js"></script>
+    <script src="/static/js/studio_settings.js"></script>
+    <script src="/static/js/studio_admin.js"></script>
+    <script src="/static/js/studio_commands.js"></script>
+    <script src="/static/js/studio_library.js"></script>
+    <script src="/static/js/studio_events.js"></script>
+    <script src="/static/js/studio_output.js"></script>
     <script src="/static/js/app.js"></script>
     <script src="/static/js/battle_bridge.js"></script>
 </body>

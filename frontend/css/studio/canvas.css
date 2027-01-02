@@ -1,0 +1,194 @@
+/* Deck Studio · 只在編輯畫布內調整共用元件 */
+.hub .deck-studio {
+    --pad: clamp(12px, 2.4cqw, 24px);
+    --alert-edge: color-mix(in srgb, var(--amber) 42%, var(--edge));
+    background: var(--well);
+    font-variant-numeric: tabular-nums;
+}
+.hub .deck-studio .tab-strip { height: 48px; background: var(--surface); padding-inline: 0 4px; }
+.hub .deck-studio .tab-scroll { min-width: 0; scrollbar-width: thin; overscroll-behavior-x: contain; }
+.hub .deck-studio .deck-tab { padding: 0; max-width: min(280px, 74cqw); }
+.hub .deck-studio .deck-tab.current { background: var(--raised); }
+.hub .deck-studio .tab-open { padding-left: 12px; gap: 8px; min-height: 44px; }
+.hub .deck-studio .tab-open .tab-number { flex: none; }
+.hub .deck-studio .tab-open .notice { color: var(--amber); }
+.hub .deck-studio :is(.tab-x, .icon-btn) { width: 44px; min-height: 44px; flex: none; margin: 0; }
+.hub .deck-studio .deck-heading { padding-block: 16px 12px; }
+.hub .deck-studio .deck-title h2 {
+    overflow: hidden;
+    display: -webkit-box;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 2;
+    overflow-wrap: anywhere;
+}
+.hub .deck-studio .sync-line { gap: 8px; margin: 0; min-height: 28px; }
+.hub .deck-studio .sync-line button { min-height: 32px; border-radius: 8px; padding-inline: 4px; }
+.hub .deck-studio .sync-line button .ms { margin: 0; }
+.hub .deck-studio .edit-controls { gap: 8px; flex: none; }
+.hub .deck-studio .segment button { min-width: 36px; min-height: 32px; font-size: 13px; }
+.hub .deck-studio .btn { min-height: 40px; }
+.hub .deck-studio .save-btn {
+    color: var(--mint);
+    border-color: color-mix(in srgb, var(--mint) 35%, var(--edge));
+    background: var(--wash);
+}
+.hub .deck-studio .deck-metrics {
+    flex: none;
+    padding: 12px 16px;
+    gap: 16px;
+    background: color-mix(in srgb, var(--raised) 60%, var(--surface));
+    border-color: var(--edge);
+    border-radius: 12px;
+}
+.hub .deck-studio .format-warning {
+    flex: none;
+    white-space: nowrap;
+    padding: 4px 6px;
+    border: 1px solid var(--alert-edge);
+    border-radius: 6px;
+    color: var(--amber);
+    font-size: 13px;
+    font-weight: 700;
+}
+.hub .deck-studio .count-display { gap: 4px; }
+.hub .deck-studio .distribution { min-width: 210px; }
+.hub .deck-studio .legend { color: var(--ink); }
+.hub .deck-studio .legend span { white-space: nowrap; }
+.hub .deck-studio .deck-profile { font-size: 12px; gap: 16px; padding-left: 16px; border-color: var(--edge); }
+.hub .deck-studio .canvas-tools { flex: none; padding-block: 12px 8px; }
+.hub .deck-studio .canvas-tools .btn { padding-inline: 8px; }
+.hub .deck-studio .canvas-select { color: var(--mint); }
+.hub .deck-studio .canvas-danger { color: var(--amber); }
+.hub .deck-studio .canvas-danger:hover { background: var(--amber); color: var(--well); }
+.hub .deck-studio .canvas-hint { color: var(--muted); font-size: 13px; }
+.hub .deck-studio .deck-scroll { padding-bottom: 24px; scroll-padding-block: 8px; }
+.hub .deck-studio .deck-scroll.drop-zone-active { outline: 2px dashed var(--mint); outline-offset: -4px; border: none; background: var(--wash); }
+.hub .deck-studio .remove-zone { color: var(--amber); border-color: var(--amber); background: var(--surface); }
+.hub .deck-studio .remove-zone.over { color: var(--well); background: var(--amber); }
+.hub .deck-studio .remove-zone > * { pointer-events: none; }
+.hub .deck-studio .empty-deck { background: none; padding-block: clamp(24px,8dvh,96px); }
+.hub .deck-studio .deck-group { margin-bottom: 16px; }
+.hub .deck-studio .deck-group h3 { margin-bottom: 12px; font-size: 14px; }
+.hub .deck-studio .deck-tile { cursor: default; }
+.hub .deck-studio .tile-open {
+    display: block;
+    width: 100%;
+    border-radius: 8px;
+    text-align: left;
+    -webkit-touch-callout: none;
+    -webkit-user-select: none;
+    touch-action: pan-y pinch-zoom;
+}
+/* The coach and deck checks can also focus a card after a tap. */
+.hub .deck-studio .tile-open:focus { outline: 2px solid var(--mint); outline-offset: 2px; }
+.hub .deck-studio .tile-open img { pointer-events: none; }
+.hub .deck-studio .deck-tile .selected-check { color: var(--ink); background: var(--well); padding: 2px; }
+.hub .deck-studio .card-selected .selected-check { color: var(--well); background: var(--mint); }
+.hub .deck-studio .card-selected { box-shadow: 0 0 0 4px var(--wash); }
+.hub .deck-studio .print-label { display: block; font-size: 13px; }
+.hub .deck-studio .print-label small { font-size: 12px; }
+.hub .deck-studio .print-label > span { color: var(--muted); }
+.hub .deck-studio .card-selected .print-label > span { color: var(--mint); }
+.hub .deck-studio .missing-print { overflow: hidden; background: var(--raised); }
+.hub .deck-studio .art-frame img.art-failed { padding: 8px; overflow-wrap: anywhere; }
+.hub .deck-studio .stepper { margin-top: 4px; background: var(--raised); border-color: var(--edge); }
+.hub .deck-studio .stepper button { min-height: 36px; flex-shrink: 1; }
+.hub .deck-studio .stepper button:last-child:not(:disabled) { background: var(--wash); }
+.hub .deck-studio .view-list .deck-tile { flex-wrap: wrap; padding: 8px; gap: 8px; }
+.hub .deck-studio .view-list .tile-open { flex: 1; display: flex; align-items: center; gap: 12px; }
+.hub .deck-studio .view-list .stepper { width: auto; margin: 0; }
+.hub .deck-studio .view-list .stepper button { width: auto; min-width: 44px; min-height: 44px; }
+.hub .deck-studio .view-list .edit-amount { font-size: 15px; text-decoration: underline dotted var(--muted); text-underline-offset: 4px; }
+.hub .deck-studio .deck-tile.adjusting { outline: 1px solid var(--mint); }
+.hub .deck-studio .canvas-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+.hub .deck-studio :is(.pending-form, .amount-form) { color: var(--ink); font-size: 14px; }
+.hub .deck-studio :is(.pending-form, .amount-form) input {
+    border: 1px solid var(--edge);
+    border-radius: 8px;
+    color: var(--ink);
+    background: var(--well);
+    min-height: 44px;
+    font-size: 16px;
+    padding: 8px;
+    scroll-margin-block: 64px;
+}
+.hub .deck-studio .amount-form input { width: 72px; text-align: center; }
+.hub .deck-studio :is(.pending-form, .amount-form) [role=alert] { margin-top: 8px; color: var(--amber); }
+.hub .deck-studio .pending-line { border-top: 1px solid var(--edge); padding-top: 4px; margin-top: 8px; }
+.hub .deck-studio .pending-line > div { display: flex; align-items: center; gap: 4px; }
+.hub .deck-studio .pending-line b { margin-right: auto; color: var(--ink); }
+.hub .deck-studio .pending-form input { flex: 1; min-width: 100px; }
+.hub .deck-studio .pending-form .canvas-actions { margin-block: 8px; }
+.hub .deck-studio .pending-form img { width: 56px; }
+.hub .deck-studio .pending-form span { flex: 1 1 112px; }
+.hub .deck-studio .editor-notices { font-size: 14px; overflow-wrap: anywhere; }
+.hub .deck-studio .editor-notices:not(:empty) { margin-block: 0 12px; }
+.hub .deck-studio .editor-notices > * + * { margin-top: 12px; }
+.hub .deck-studio .editor-notices .btn { white-space: normal; }
+.hub .deck-studio .canvas-loading { color: var(--muted); padding-block: 8px; }
+.hub .deck-studio .canvas-alert {
+    color: var(--amber);
+    background: var(--surface);
+    border-left: 3px solid var(--alert-edge);
+    border-radius: 4px;
+    padding: 12px;
+}
+.hub .deck-studio .canvas-alert p { margin-top: 4px; color: var(--muted); }
+.hub .deck-studio .canvas-alert pre { margin-top: 12px; white-space: pre-wrap; word-break: break-all; color: var(--ink); user-select: text; }
+.hub .deck-studio .canvas-menu {
+    position: fixed;
+    z-index: 100;
+    width: min(224px, 100vw - 16px);
+    padding: 8px;
+    max-height: calc(100dvh - 16px);
+    overflow: auto;
+    box-shadow: var(--shadow);
+    border: 1px solid var(--edge);
+    border-radius: 12px;
+    background: var(--surface);
+}
+.hub .deck-studio .canvas-menu :is(p,strong) { display: block; padding-inline: 8px; }
+.hub .deck-studio .canvas-menu p { font-size: 13px; color: var(--muted); }
+.hub .deck-studio .canvas-menu button { display: flex; gap: 8px; align-items: center; width: 100%; padding: 8px; min-height: 44px; border-radius: 8px; }
+.hub .deck-studio .canvas-menu button:not(:disabled):hover { background: var(--raised); color: var(--ink); }
+
+@container (width < 820px) {
+    .hub .deck-studio .deck-metrics { flex-wrap: wrap; gap: 8px 12px; padding: 8px 12px; }
+    .hub .deck-studio .deck-profile { border: none; flex: 1; justify-content: space-between; padding: 0; gap: 8px; }
+    .hub .deck-studio .distribution { flex: 1 1 calc(100% - 112px); min-width: min(194px,100%); }
+    .hub .deck-studio .canvas-hint { display: none; }
+}
+@container (width < 600px) {
+    .hub .deck-studio .deck-heading { flex-direction: column; align-items: stretch; padding-block: 8px; gap: 4px; }
+    .hub .deck-studio .deck-title h2 { font-size: 18px; text-align: center; }
+    .hub .deck-studio .sync-line { justify-content: center; }
+    .hub .deck-studio .edit-controls { justify-content: space-between; }
+    .hub .deck-studio .deck-metrics { padding: 8px; gap: 8px; }
+    .hub .deck-studio .deck-profile { gap: 4px; }
+    .hub .deck-studio .legend { gap: 4px; }
+    .hub .deck-studio .legend i { margin-right: 4px; }
+    .hub .deck-studio .canvas-tools { gap: 4px; padding-block: 8px; }
+    .hub .deck-studio .canvas-tools .btn { padding-inline: 8px; gap: 4px; }
+    .hub .deck-studio .deck-grid { gap: 8px; }
+    .hub .deck-studio .view-list .tile-open { gap: 8px; }
+    .hub .deck-studio .amount-form { width: 100%; }
+    .hub .deck-studio .amount-form .canvas-actions { justify-content: space-between; gap: 4px; }
+    .hub .deck-studio .deck-group h3 { margin-bottom: 8px; }
+}
+@media (pointer: coarse), (max-width: 767px) {
+    .hub .deck-studio :is(.btn, .segment button, .stepper button, .sync-line button) { min-height: 44px; min-width: 44px; }
+    .hub .deck-studio .segment { padding: 0; gap: 0; }
+    .hub .deck-studio .sync-line { gap: 4px; }
+    .hub .deck-studio .stepper button { width: 44px; min-width: 0; }
+    .hub .deck-studio .stepper b { min-width: 16px; text-align: center; }
+    .hub .deck-studio .view-grid .deck-grid { grid-template-columns: repeat(auto-fill,minmax(102px,1fr)); }
+    .hub .deck-studio .view-grid .stepper { position: static; opacity: 1; pointer-events: auto; }
+}
+@container (width < 354px) {
+    .hub .deck-studio .edit-controls { gap: 4px; flex-wrap: wrap; }
+    .hub .deck-studio .canvas-tools { flex-wrap: wrap; }
+    .hub .deck-studio :is(.canvas-danger, .canvas-select, .save-btn) .ms,
+    .hub .deck-studio .canvas-tools .segment button span:nth-child(2) { display: none; }
+    .hub .deck-studio .canvas-tools .btn { padding-inline: 4px; }
+    .hub .deck-studio .deck-profile { font-size: 11px; }
+}

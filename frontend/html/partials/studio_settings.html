@@ -1,0 +1,158 @@
+<div v-if="showStudioSettings" class="studio-settings" data-layer="個人設定"
+     @click.self="studioSettings.dismiss" @keydown.stop="studioSettings.keydown">
+    <div class="modal-panel" ref="settingsPanel" role="dialog" aria-modal="true" tabindex="-1"
+         aria-labelledby="settings-title" aria-describedby="settings-description" :class="{'settings-confirm': studioSettings.confirming}">
+        <template v-if="studioSettings.confirming">
+            <div class="settings-confirm-body">
+                <h2 id="settings-title">還原這個瀏覽器的預設值？</h2>
+                <p id="settings-description">所有帳戶共用的偏好會改為琥珀黃、寬鬆間距、動態效果跟隨系統、逐張卡圖、344 px 桌面側欄及繁體中文牌庫。</p>
+                <p>不會更改牌組、草稿或登入狀態。</p>
+            </div>
+            <div class="settings-footer">
+                <button class="btn outline" data-dismiss @click="studioSettings.confirmReset(false)">取消</button>
+                <button class="btn primary" @click="studioSettings.reset">確認還原</button>
+            </div>
+        </template>
+        <template v-else>
+            <div class="settings-heading">
+                <div>
+                    <h2 id="settings-title">個人設定</h2>
+                    <p id="settings-description">偏好自動儲存在這個瀏覽器，所有帳戶共用。</p>
+                </div>
+                <button class="icon-btn" aria-label="關閉" data-dismiss @click="studioSettings.dismiss"><span class="ms" aria-hidden="true">close</span></button>
+            </div>
+            <div class="settings-tabs" role="tablist" aria-label="設定分類" @keydown="studioSettings.tabKey">
+                <button v-for="tab in studioSettings.tabs" :key="tab.id" role="tab" :id="'settings-tab-' + tab.id"
+                        :aria-selected="studioSettings.section === tab.id" :aria-controls="'settings-' + tab.id"
+                        :tabindex="studioSettings.section === tab.id ? 0 : -1" @click="studioSettings.selectTab(tab.id)">
+                    <span class="ms" aria-hidden="true">[[ tab.icon ]]</span>[[ tab.label ]]
+                </button>
+            </div>
+            <div class="settings-content">
+                <section v-show="studioSettings.section === 'appearance'" role="tabpanel" id="settings-appearance" aria-labelledby="settings-tab-appearance">
+                    <fieldset class="settings-palette">
+                        <legend>介面配色</legend>
+                        <div class="settings-themes">
+                            <label v-for="(label, key) in {amber: '琥珀', blue: '藍色'}" :key="key" :data-preview="key">
+                                <input type="radio" name="settings-palette" :value="key" :checked="studioSettings.appearance.palette === key"
+                                       @change="studioSettings.changeAppearance('palette', key)">
+                                <span class="settings-theme">
+                                    <svg viewBox="0 0 240 92" aria-hidden="true" focusable="false" fill="currentColor">
+                                        <rect width="240" height="92" fill="var(--sample-canvas)"/>
+                                        <path d="M0 0H240V20H0zM0 21H62V92H0z" fill="var(--sample-panel)"/>
+                                        <rect x="10" y="6" width="8" height="9" rx="2" transform="rotate(-12 14 10)"/>
+                                        <rect x="22" y="9" width="22" height="3" rx="1.5"/>
+                                        <rect x="197" y="5" width="32" height="10" rx="4"/>
+                                        <rect x="6" y="30" width="50" height="14" rx="3" opacity=".18"/>
+                                        <path d="M13 37h29M13 52h23M13 67h30M13 82h18" stroke="currentColor" stroke-width="3" stroke-linecap="round"/>
+                                        <rect x="74" y="31" width="65" height="5" rx="2.5" fill="var(--ink)"/>
+                                        <rect x="193" y="31" width="36" height="5" rx="2.5" opacity=".5"/>
+                                        <g v-for="i in 5" :key="i" :transform="'translate(' + (74 + (i - 1) * 32) + ' 46)'">
+                                            <rect width="26" height="36" rx="3" :opacity="i === 2 || i === 5 ? .42 : .22"/>
+                                            <rect x="3" y="4" width="20" height="18" rx="2" :opacity="i === 1 ? .95 : .48"/>
+                                            <path d="M4 27h17M4 31h11" stroke="currentColor" stroke-width="2" stroke-linecap="round" opacity=".7"/>
+                                        </g>
+                                    </svg>
+                                    <span>[[ label ]]<span class="ms ms-fill" aria-hidden="true">[[ studioSettings.appearance.palette === key ? 'check_circle' : 'radio_button_unchecked' ]]</span></span>
+                                </span>
+                            </label>
+                        </div>
+                    </fieldset>
+                    <div class="settings-row" v-for="group in [
+                        {key: 'density', label: '介面密度', values: {comfy:'寬鬆', compact:'緊湊'}},
+                        {key: 'motion', label: '動態效果', values: {auto:'跟隨系統', reduced:'減少動態'}}
+                    ]" :key="group.key" role="radiogroup" :aria-label="group.label">
+                        <h3>[[ group.label ]]</h3>
+                        <div class="settings-choices">
+                            <label v-for="(label,key) in group.values" :key="key">
+                                <input type="radio" :name="'settings-' + group.key" :value="key" :checked="studioSettings.appearance[group.key] === key"
+                                       @change="studioSettings.changeAppearance(group.key, key)">
+                                <span><span class="ms" aria-hidden="true">check</span>[[ label ]]</span>
+                            </label>
+                        </div>
+                    </div>
+                </section>
+
+                <section v-show="studioSettings.section === 'editor'" role="tabpanel" id="settings-editor" aria-labelledby="settings-tab-editor">
+                    <fieldset class="settings-views">
+                        <legend>牌組顯示方式</legend>
+                        <div class="settings-choices">
+                            <label v-for="(option,key) in viewOptions" :key="key">
+                                <input type="radio" name="settings-view" :value="key" v-model="deckView">
+                                <span><span class="ms" aria-hidden="true">[[ deckView === key ? 'check' : option[1] ]]</span>[[ option[0] ]]</span>
+                            </label>
+                        </div>
+                    </fieldset>
+                    <div class="settings-width">
+                        <div>
+                            <label for="settings-width">桌面側欄闊度</label>
+                            <output for="settings-width">[[ sidePanelWidth ]] px</output>
+                        </div>
+                        <div>
+                            <button class="icon-btn" aria-label="收窄側欄" :disabled="sidePanelWidth <= 280" @click="studioSettings.resize(sidePanelWidth - 8)"><span class="ms" aria-hidden="true">remove</span></button>
+                            <input id="settings-width" type="range" min="280" max="520" step="1" :value="sidePanelWidth"
+                                   :aria-valuetext="sidePanelWidth + ' 像素'" @input="studioSettings.resize($event.target.valueAsNumber)">
+                            <button class="icon-btn" aria-label="加闊側欄" :disabled="sidePanelWidth >= 520" @click="studioSettings.resize(sidePanelWidth + 8)"><span class="ms" aria-hidden="true">add</span></button>
+                        </div>
+                        <p>280 至 520 px，手機版側欄固定為全闊。</p>
+                    </div>
+                    <div class="settings-row" role="radiogroup" aria-label="牌庫語言">
+                        <h3>牌庫語言</h3>
+                        <div class="settings-choices">
+                            <label v-for="(label,key) in {tw:'繁體中文', jp:'日文'}" :key="key">
+                                <input type="radio" name="settings-language" :value="key" v-model="currentLang">
+                                <span><span class="ms" aria-hidden="true">check</span>[[ label ]]</span>
+                            </label>
+                        </div>
+                    </div>
+                    <div v-if="searchError" role="alert" class="settings-warning">
+                        <span>未能搜尋卡牌，請稍後再試。</span><button class="btn outline" @click="searchCards">重新搜尋</button>
+                    </div>
+                    <p v-else role="status">[[ loading ? '正在搜尋卡牌…' : searched && !filteredCards.length ? '目前條件下找不到卡牌。' : '切換語言會重新搜尋，不會更換牌組內的卡牌。' ]]</p>
+                </section>
+
+                <section v-show="studioSettings.section === 'account'" role="tabpanel" id="settings-account" aria-labelledby="settings-tab-account">
+                    <div class="settings-identity">
+                        <span class="ms" aria-hidden="true">[[ isAuthenticated ? 'account_circle' : 'person_outline' ]]</span>
+                        <div>
+                            <h3><bdi>[[ !authGeneration ? '正在核對帳戶…' : authError ? '未能確認帳戶' : isAuthenticated ? user.username || '已登入' : '訪客模式' ]]</bdi></h3>
+                            <p v-if="sessionExpired" role="alert">登入已失效，請用同一帳戶重新登入。</p>
+                            <p v-else-if="authGeneration && !authError">[[ isAuthenticated ? '裝置偏好不會隨帳戶同步。' : '登入後可將本機牌組另存至雲端。' ]]</p>
+                        </div>
+                    </div>
+                    <p v-if="studioSettings.busy" role="status">正在核對帳戶…</p>
+                    <div v-if="authError || studioSettings.accountIssue" class="settings-warning" role="alert">
+                        <span>[[ studioSettings.accountIssue || authError ]]</span>
+                        <button v-if="authError" class="btn outline" :disabled="studioSettings.busy" @click="studioSettings.account('check')">重新核對</button>
+                    </div>
+                    <div v-if="authGeneration" class="settings-actions">
+                        <button v-if="!isAuthenticated || sessionExpired" :disabled="studioSettings.busy" @click="studioSettings.account('login')">
+                            <span class="ms" aria-hidden="true">login</span>[[ sessionExpired ? '重新登入' : '登入' ]]<span class="ms" aria-hidden="true">chevron_right</span>
+                        </button>
+                        <button v-if="!isAuthenticated" :disabled="studioSettings.busy" @click="studioSettings.account('register')">
+                            <span class="ms" aria-hidden="true">person_add</span>註冊帳戶<span class="ms" aria-hidden="true">chevron_right</span>
+                        </button>
+                        <button v-if="isWorkspaceAvailable && !authError" :disabled="studioSettings.busy || isSaving" @click="studioSettings.account('shares')">
+                            <span class="ms" aria-hidden="true">link</span>按碼管理我的分享<span class="ms" aria-hidden="true">chevron_right</span>
+                        </button>
+                        <button :disabled="studioSettings.busy" @click="studioSettings.account('forgot')">
+                            <span class="ms" aria-hidden="true">key</span>[[ isAuthenticated ? '透過電郵重設密碼' : '忘記密碼' ]]<span class="ms" aria-hidden="true">chevron_right</span>
+                        </button>
+                        <button v-if="isAuthenticated" :disabled="studioSettings.busy" @click="studioSettings.account('logout')">
+                            <span class="ms" aria-hidden="true">logout</span>登出<span class="ms" aria-hidden="true">chevron_right</span>
+                        </button>
+                    </div>
+                </section>
+            </div>
+            <div v-if="studioSettings.warning" role="alert" class="settings-warning settings-storage">
+                <span>[[ studioSettings.warning ]]</span>
+                <button class="btn outline" @click="studioSettings.retry">儲存目前設定</button>
+            </div>
+            <div class="settings-footer">
+                <button class="btn settings-reset" data-reset @click="studioSettings.confirmReset(true)"><span class="ms" aria-hidden="true">restart_alt</span>還原預設</button>
+                <span role="status">[[ studioSettings.warning ? '' : studioSettings.saved ]]</span>
+                <button class="btn primary" @click="studioSettings.dismiss">完成</button>
+            </div>
+        </template>
+    </div>
+</div>

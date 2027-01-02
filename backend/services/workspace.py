@@ -137,6 +137,11 @@ def _item(row, detail=False):
     if item['type'] == 'deck' and (detail or row['card_count'] is None):
         info = inspect_content(row['content'], legacy=row['card_count'] is None)
         if detail:
+            # Do not silently replace the stored count with the decoded count.
+            # readable() rejects that mismatch on write; expose the original
+            # bytes for inspection rather than offering an unsaveable editor.
+            if not info['read_only'] and row['card_count'] is not None and row['card_count'] != info['card_count']:
+                info.update(read_only=True, classification='revision_integrity', raw_content=row['content'], card_count=None)
             item.update(info)
         else:
             item.update({k: info[k] for k in ('read_only', 'classification', 'card_count')})
@@ -309,7 +314,18 @@ def tree(store):
 
 
 def get_item(store, item_id):
-    return dict(success=True, item=_item(store.target(item_id), True))
+    item = _item(store.target(item_id), True)
+    # Reopening a tab can precede (or outlive a failed) tree request. Give it
+    # exactly the same orphan semantics without disclosing a foreign parent ID.
+    if item['parent_id'] is not None:
+        try:
+            store.parent(item['parent_id'], item_id)
+        except Problem as error:
+            if error.body['error'] not in ('not_found', 'invalid_ancestry', 'parent_not_folder',
+                                           'invalid_parent_id', 'tree_too_deep'):
+                raise
+            item.update(invalid_parent=True, parent_id=None)
+    return dict(success=True, item=item)
 
 
 def _ack(row, snapshot, validation=None):

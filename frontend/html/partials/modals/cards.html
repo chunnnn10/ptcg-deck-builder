@@ -1,113 +1,112 @@
-    <div v-if="contextMenu.visible && contextMenu.card" @click.stop
-         class="fixed z-[100] bg-gray-800 border border-gray-600 rounded-xl shadow-2xl p-2 w-52 text-sm"
-         :style="{ left: contextMenu.x + 'px', top: contextMenu.y + 'px' }">
-        <p class="truncate font-bold px-2">[[ contextMenu.card.name ]]</p>
-        <p class="text-xs px-2 py-1 text-gray-300">[[ getCardLimitLabel(contextMenu.card) ]]</p>
-        <button class="block w-full text-left px-2 py-2 hover:bg-gray-700 rounded" @click="contextAction('copy')">加入一張</button>
-        <button class="block w-full text-left px-2 py-2 hover:bg-gray-700 rounded" @click="contextAction('detail')">查看印刷版本</button>
-        <button class="block w-full text-left px-2 py-2 hover:bg-gray-700 rounded" @click="contextAction('search')">搜尋同名卡</button>
-    </div>
+<div v-if="contextMenu.visible && contextMenu.card" @click.stop role="group" aria-label="卡牌操作"
+     class="card-options fixed z-[100]" :style="{ left: contextMenu.x + 'px', top: contextMenu.y + 'px' }">
+    <strong class="truncate block">[[ contextMenu.card.name ]]</strong>
+    <p>[[ getCardLimitLabel(contextMenu.card) ]]</p>
+    <button class="btn" @click="contextAction('copy')" :disabled="!!addLimit(contextMenu.card)" :title="addLimit(contextMenu.card)">加入一張</button>
+    <button class="btn" @click="contextAction('detail')">查看印刷版本</button>
+    <button class="btn" @click="contextAction('search')">搜尋同名卡</button>
+</div>
 
-<!-- === 詳情彈窗 === -->
-
-    <div v-if="showModal" class="fixed inset-0 z-50 flex items-center justify-center bg-black bg-opacity-80 backdrop-blur-sm p-4" @click.self="closeModal">
-        <div class="modal-panel bg-gray-800 rounded-2xl shadow-2xl w-full max-w-4xl overflow-hidden flex flex-col md:flex-row max-h-[90vh]">
-            <div class="md:w-1/2 bg-gray-900 p-6 flex items-center justify-center flex-col">
-                <img :src="selectedCard.image_url" class="max-h-[25vh] md:max-h-[65vh] rounded-lg shadow-lg object-contain" @load="checkResolution">
-                <div v-if="isLowResolution" class="mt-3 px-3 py-2 bg-yellow-900 text-yellow-200 text-xs rounded flex items-center border border-yellow-700">
-                    <span class="ms mr-2" aria-hidden="true">warning</span>注意：此圖片解析度較低 ([[ resolutionInfo ]])，打印可能會模糊。
+<div v-if="showModal" data-layer="卡牌詳情及印刷" class="print-layer fixed inset-0 z-50 flex items-center justify-center" @click.self="closeModal">
+    <div class="print-dialog modal-panel" role="dialog" aria-modal="true" aria-labelledby="print-name">
+        <button class="icon-btn" data-dismiss aria-label="關閉" @click="closeModal"><span class="ms" aria-hidden="true">close</span></button>
+        <div class="print-hero">
+            <img v-if="previewImageUrl && !imageFailed" :key="previewId + previewImageUrl" :src="previewImageUrl" :alt="selectedCard.name"
+                 @error="$event.target.isConnected && (imageFailed = true)" @load="checkResolution">
+            <div v-else class="print-no-art">
+                <span class="ms" aria-hidden="true">hide_image</span>暫無卡圖
+                <button class="btn outline" v-if="imageFailed" @click="imageFailed = false">重試載入卡圖</button>
+            </div>
+            <p v-if="isLowResolution && !imageFailed" class="print-note">圖片寬度只有 [[ resolutionInfo ]] 像素，列印時可能模糊。</p>
+        </div>
+        <div class="print-details custom-scroll">
+            <h2 id="print-name" :lang="selectedCard.language === 'jp' ? 'ja' : 'zh-Hant'">[[ selectedCard.name || previewId || '未能辨識卡牌' ]]
+                <span v-if="selectedCard.regulation_mark" class="mark">[[ selectedCard.regulation_mark ]]</span>
+            </h2>
+            <p v-if="selectedCard.japanese_name && selectedCard.japanese_name !== selectedCard.name" lang="ja" class="print-meta">[[ selectedCard.japanese_name ]]</p>
+            <p v-if="selectedCard.chinese_name && selectedCard.chinese_name !== selectedCard.name" class="print-meta">[[ selectedCard.chinese_name ]]</p>
+            <div class="print-line">
+                <span v-if="selectedCard.card_type">[[ filterNames[selectedCard.card_type] || selectedCard.card_type ]]</span>
+                <span v-if="selectedCard.element_type">[[ filterNames[selectedCard.element_type] || selectedCard.element_type ]]</span>
+                <b v-if="selectedCard.hp">HP [[ selectedCard.hp ]]</b>
+                <span v-if="selectedCard.rarity">[[ selectedCard.rarity ]]</span>
+                <span v-if="specialRule(selectedCard)">[[ specialRule(selectedCard) ]]</span>
+            </div>
+            <div class="print-line print-meta">
+                <span>[[ selectedCard.language === 'jp' ? '日文' : '繁中' ]] · [[ previewId ]]</span>
+                <span v-if="selectedCard.set_code">[[ selectedCard.set_code ]] [[ selectedCard.set_number ]]<template v-if="selectedCard.set_total && !String(selectedCard.set_number).includes('/')">/[[ selectedCard.set_total ]]</template></span>
+                <span v-if="selectedCard.set_name">[[ selectedCard.set_name ]]</span>
+            </div>
+            <div v-if="selectedCard.evolution_stage || selectedCard.evolves_from" class="print-line">
+                <span>[[ filterNames[selectedCard.evolution_stage] || selectedCard.evolution_stage ]]</span>
+                <button v-if="selectedCard.evolves_from" class="btn" @click="searchSameName(selectedCard.evolves_from)">由 [[ selectedCard.evolves_from ]] 進化<span class="ms" aria-hidden="true">search</span></button>
+            </div>
+            <div class="print-count" role="status">[[ getCardLimitLabel(selectedCard) ]]</div>
+            <div v-if="variantChoices.length > 1" class="print-choice">
+                <div class="print-line">
+                    <h3>預覽印刷 · [[ variantChoices.length ]] 款</h3>
+                    <button v-if="previewingVariant" class="btn" @click="switchCardVariant(originalId)"><span class="ms" aria-hidden="true">undo</span>返回原卡</button>
+                </div>
+                <div class="variants custom-scroll" role="group" aria-label="印刷版本">
+                    <button v-for="variant in variantChoices" :key="variant.printingId" @click="switchCardVariant(variant.printingId)"
+                            :aria-pressed="previewId === variant.printingId" :aria-busy="pendingPrint === variant.printingId">
+                        <img v-if="variant.image_url" :src="variant.image_url" alt="" loading="lazy" @error="cardArtFailed">
+                        <span>
+                            <b>[[ variant.language === 'jp' ? '日' : '中' ]] [[ variant.set_code ]] [[ variant.set_number ]]</b>
+                            <span>[[ variant.printingId === originalId ? '原卡 · ' : '' ]][[ variant.printingId ]]</span>
+                        </span>
+                        <span class="ms" aria-hidden="true" v-if="pendingPrint === variant.printingId">hourglass_top</span>
+                        <span class="ms" aria-hidden="true" v-else-if="previewId === variant.printingId">check</span>
+                    </button>
                 </div>
             </div>
-            <div class="md:w-1/2 p-4 md:p-6 flex flex-col overflow-y-auto">
-                <div class="flex justify-between items-start mb-4">
-                    <div>
-                        <h2 class="text-2xl font-bold text-white">[[ selectedCard.name ]]</h2>
-                        <div v-if="selectedCard.japanese_name" class="text-sm text-gray-400 font-mono mb-1">[[ selectedCard.japanese_name ]]</div>
-                        
-                        <div class="text-sm text-gray-400 mt-1 flex flex-wrap items-center gap-2">
-                            <span class="px-2 py-0.5 bg-gray-700 rounded border border-gray-600">[[ selectedCard.card_type ]]</span>
-                            <span v-if="selectedCard.hp" class="text-red-400 font-bold">HP [[ selectedCard.hp ]]</span>
-                            <img v-if="selectedCard.element_type" :src="getEnergyIcon(selectedCard.element_type)" class="w-5 h-5 inline-block">
-                            
-                            <!-- Set Info -->
-                            <span v-if="selectedCard.set_code" class="px-2 py-0.5 bg-gray-800 rounded text-xs text-gray-500 font-mono border border-gray-700" title="系列編號">
-                                [[ selectedCard.set_code ]] <span v-if="selectedCard.set_number">#[[ selectedCard.set_number ]]</span><span v-if="selectedCard.set_total">/[[ selectedCard.set_total ]]</span>
-                            </span>
-                            <span v-if="selectedCard.set_name" class="text-xs text-gray-500 truncate max-w-[200px] hidden sm:inline" :title="selectedCard.set_name">
-                                [[ selectedCard.set_name ]]
-                            </span>
+            <p v-if="variantsBusy" role="status" class="print-meta">正在查找其他印刷…</p>
+            <div v-else-if="variantError" role="alert" class="print-note">[[ variantError ]]
+                <button class="btn outline" @click="loadVariants">重試查找印刷</button>
+            </div>
+            <p v-else-if="variantChoices.length === 1" class="print-meta">暫時沒有其他印刷。</p>
+            <div class="print-effects">
+                <template v-if="Array.isArray(selectedCard.skills)">
+                    <section v-for="(skill, idx) in selectedCard.skills.filter(Boolean)" :key="idx">
+                        <div class="print-line">
+                            <strong v-if="skill.type === 'ability'">特性</strong>
+                            <span v-if="Array.isArray(skill.cost) && skill.cost.length" class="print-meta">[[ skill.cost.map(c => filterNames[c] || c).join(' ') ]]</span>
+                            <h3 v-if="skill.name">[[ skill.name ]]</h3>
+                            <b v-if="skill.damage">[[ skill.damage ]]</b>
                         </div>
-
-                        <!-- Evolution Info -->
-                        <div v-if="selectedCard.evolution_stage" class="mt-2 text-xs text-blue-300 flex items-center">
-                             <span class="mr-2 px-1.5 py-0.5 bg-blue-900/50 border border-blue-700/50 rounded">[[ selectedCard.evolution_stage ]]</span>
-                             <span v-if="selectedCard.evolves_from">
-                                從 <span class="font-bold underline cursor-pointer hover:text-white" @click="searchSameName(selectedCard.evolves_from)">[[ selectedCard.evolves_from ]]</span> 進化
-                             </span>
-                        </div>
-
-                        <div class="mt-2 text-sm text-blue-200 break-all">[[ previewId ]] · [[ getCardLimitLabel(selectedCard) ]]</div>
-                        <div v-if="variantChoices.length > 1" class="mt-3 text-xs">
-                            <p class="font-bold text-gray-200">預覽其他印刷 <span v-if="modalContext === 'deck'">（原卡：[[ originalId ]]）</span></p>
-                            <div class="mt-1 flex gap-2 flex-wrap max-h-32 overflow-y-auto">
-                                <button v-for="variant in variantChoices" :key="variant.printingId || variant.card_id"
-                                        @click="switchCardVariant(variant.printingId || variant.card_id)"
-                                        :aria-pressed="previewId === (variant.printingId || variant.card_id)"
-                                        :class="previewId === (variant.printingId || variant.card_id) ? 'border-blue-300 bg-blue-900' : 'border-gray-600 hover:bg-gray-700'"
-                                        class="border rounded p-1.5 flex gap-1 items-center text-left">
-                                    <img v-if="variant.image_url" :src="variant.image_url" class="w-8 rounded" alt="">
-                                    <span>[[ variant.language === 'jp' ? '日' : '中' ]] [[ variant.set_code ]] [[ variant.set_number ]]<br>[[ variant.printingId || variant.card_id ]]</span>
-                                </button>
-                            </div>
-                        </div>
-                        <div v-if="detailBusy" role="status" class="text-sm mt-2 text-gray-300">正在核對印刷…</div>
-                        <div v-if="detailError" role="alert" class="text-sm mt-2 text-amber-300">[[ detailError ]]</div>
-                    </div>
-                    <button @click="closeModal" class="text-gray-400 hover:text-white"><span class="ms ms-lg" aria-hidden="true">close</span></button>
-                </div>
-                <div class="space-y-4 mb-4 pr-2 custom-scroll">
-                    <div v-if="selectedCard.skills && selectedCard.skills.length > 0">
-                        <div v-for="(skill, idx) in selectedCard.skills" :key="idx" class="bg-gray-750 p-3 rounded border border-gray-700">
-                            <div class="flex justify-between items-baseline mb-1" v-if="skill.name || (skill.cost && skill.cost.length > 0) || skill.damage">
-                                <div class="flex items-center gap-1">
-                                    <div v-if="skill.cost" class="flex">
-                                        <img v-for="c in skill.cost" :src="getEnergyIcon(c)" class="w-4 h-4 mr-0.5">
-                                    </div>
-                                    <span v-if="skill.type === 'ability'" class="text-red-400 font-bold text-xs mr-1">【特性】</span>
-                                    <span v-if="skill.name" class="font-bold" :class="skill.type === 'ability' ? 'text-red-300' : 'text-yellow-100'">[[ skill.name ]]</span>
-                                </div>
-                                <span v-if="skill.damage" class="text-xl font-bold text-white">[[ skill.damage ]]</span>
-                            </div>
-                            <p class="text-sm text-gray-300 leading-relaxed whitespace-pre-wrap">[[ skill.text || skill.effect ]]</p>
-                        </div>
-                    </div>
-                    <!-- 訓練家卡 / 物品卡描述（可與技能並存） -->
-                    <div v-if="selectedCard.description && !(selectedCard.skills && selectedCard.skills.length > 0 && selectedCard.skills[0].effect === selectedCard.description)" class="bg-gray-750 p-4 rounded border border-gray-700 mt-3">
-                        <h4 class="text-gray-400 text-xs font-bold uppercase mb-2">效果説明</h4>
-                        <p class="text-sm text-gray-200 leading-relaxed whitespace-pre-wrap">[[ selectedCard.description ]]</p>
-                    </div>
-                    <div v-if="(!selectedCard.skills || selectedCard.skills.length === 0) && !selectedCard.description && !selectedCard.text && !selectedCard.effect" class="text-gray-500 italic text-sm text-center py-4">此卡片暫無詳細技能或效果説明文字。</div>
-                </div>
-                <div class="mt-auto space-y-3 border-t border-gray-700 pt-4">
-                    <p v-if="previewReadOnly" class="text-xs text-amber-200">目前分頁暫時不能編輯，只供預覽。</p>
-                    <p v-else-if="previewingVariant && modalContext === 'deck'" class="text-xs text-amber-200">
-                        [[ sameRules ? '同規則印刷' : '規則不同或未核實，請先核對卡面' ]]。只會更換原位的一張，張數不變。
-                    </p>
-                    <div class="flex gap-2">
-                        <button v-if="modalContext === 'deck' && !previewingVariant" @click="applyCardPreview('remove')" :disabled="detailBusy || previewReadOnly"
-                                class="flex-1 bg-red-700 hover:bg-red-600 disabled:opacity-50 py-3 rounded-lg font-bold">移除這張</button>
-                        <button v-if="modalContext === 'deck' && previewingVariant" @click="applyCardPreview('replace')" :disabled="detailBusy || previewReadOnly"
-                                class="flex-1 bg-blue-600 hover:bg-blue-500 disabled:opacity-50 py-3 rounded-lg font-bold">原位更換印刷</button>
-                        <button @click="applyCardPreview('add')" :disabled="detailBusy || previewReadOnly || !previewId || selectedCard.missing"
-                                class="flex-1 bg-green-700 hover:bg-green-600 disabled:opacity-50 py-3 rounded-lg font-bold">
-                            [[ modalContext === 'search' ? '加入牌組' : '再加一張' ]]
-                        </button>
-                    </div>
-                    <div class="grid grid-cols-2 gap-2">
-                        <button @click="searchSameName(selectedCard.name)" class="bg-gray-700 hover:bg-gray-600 text-gray-200 py-2 rounded-lg text-sm transition"><span class="ms mr-1" aria-hidden="true">search</span> 搜同名卡</button>
-                        <a :href="selectedCard.image_url" download target="_blank" class="bg-gray-700 hover:bg-gray-600 text-gray-200 py-2 rounded-lg text-sm transition text-center block decoration-0"><span class="ms mr-1" aria-hidden="true">download</span> 下載圖片</a>
-                    </div>
-                </div>
+                        <p>[[ skill.text || skill.effect ]]</p>
+                    </section>
+                </template>
+                <section v-if="(selectedCard.description || selectedCard.effect || selectedCard.text) && !(selectedCard.description && selectedCard.skills?.[0]?.effect === selectedCard.description)">
+                    <h3>效果說明</h3>
+                    <p>[[ selectedCard.description || selectedCard.effect || selectedCard.text ]]</p>
+                </section>
+                <p v-else-if="!selectedCard.skills?.length && !detailBusy && !detailError" class="print-meta">暫無招式或效果說明。</p>
+            </div>
+        </div>
+        <div class="print-actions">
+            <div v-if="targetChanged" class="print-note" role="alert">牌組已變更，請關閉後重新選取卡牌。</div>
+            <div v-else-if="detailBusy" role="status" class="print-meta">正在核對印刷 [[ pendingPrint ]]…</div>
+            <div v-else-if="detailError" role="alert" class="print-note">[[ detailError ]]
+                <button class="btn outline" v-if="failedPrint" @click="switchCardVariant(failedPrint)">重試</button>
+            </div>
+            <p v-else-if="previewReadOnly" class="print-note">目前分頁不能編輯，只供預覽。</p>
+            <p v-else-if="previewingVariant && modalContext === 'deck'" role="status" class="print-note">
+                <b>[[ originalId ]] → [[ previewId ]]</b> · [[ sameRules ? '同規則印刷' : '規則不同或未核實，請核對卡面' ]]。只換原位一張，張數不變。
+            </p>
+            <p v-else-if="addLimit(selectedCard)" class="print-note">[[ addLimit(selectedCard) ]]</p>
+            <div class="print-buttons">
+                <button v-if="modalContext === 'deck' && !previewingVariant" @click="applyCardPreview('remove')" :disabled="detailBusy || previewReadOnly || targetChanged || !!failedPrint" class="btn outline">移除這張</button>
+                <button v-if="modalContext === 'deck' && previewingVariant" @click="applyCardPreview('replace')" :disabled="previewBlocked" class="btn primary">原位更換印刷</button>
+                <button @click="applyCardPreview('add')" :disabled="previewBlocked || !!addLimit(selectedCard)" :title="addLimit(selectedCard)"
+                        class="btn" :class="modalContext === 'deck' && previewingVariant ? 'outline' : 'primary'">
+                    [[ modalContext === 'search' ? '加入牌組' : '再加一張' ]]
+                </button>
+            </div>
+            <div class="print-buttons">
+                <button class="btn" :disabled="!selectedCard.name" @click="searchSameName(selectedCard.name)"><span class="ms" aria-hidden="true">search</span>搜同名卡</button>
+                <a v-if="previewImageUrl && !imageFailed" class="btn" :href="previewImageUrl" download target="_blank" rel="noopener"><span class="ms" aria-hidden="true">download</span>下載圖片</a>
             </div>
         </div>
     </div>
+</div>

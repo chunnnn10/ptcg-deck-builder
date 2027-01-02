@@ -154,6 +154,8 @@ def require_configuration():
 
 app.register_blueprint(main_bp)
 app.register_blueprint(battle_bp)
+from studio_pwa import register as register_studio_pwa
+register_studio_pwa(app)
 if _configured:
     start_background_update_threads()
 

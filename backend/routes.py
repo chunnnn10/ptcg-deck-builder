@@ -32,6 +32,7 @@ from services.card_identity.hooks import try_hub
 from services.card_identity.keys import make_jp_pivot_key, parse_ptcgl_line
 from services.crawler import crawler
 from services.regulation import invalidate_standard_marks
+from services.studio_search import CatalogUnavailable, attach_printing_marks, search_local
 from models import User
 from services.tcgdex.bridge import find_chinese_card, find_japanese_card, get_bridge, record_tcgdex_card_to_hub
 from services.tcgdex.client import API_BASE as TCGDEX_API_BASE, get_client as get_tcgdex_client
@@ -334,9 +335,7 @@ def send_verification_email(user_email, token):
     """
     發送驗證信。
     支援 STARTTLS (587) 與 SSL (465)。
-    回傳值: (是否成功, 驗證連結)
-    - 如果發信成功，回傳 (True, None)
-    - 如果發信失敗(開發模式或錯誤)，回傳 (False, 驗證連結)
+    只回傳發送結果，驗證連結不寫入日誌或 API 回應。
     """
     try:
         verify_url = url_for('main.verify_email', token=token, _external=True)
@@ -347,17 +346,14 @@ def send_verification_email(user_email, token):
         <br>
         <p>如果連結無法點擊，請複製並貼上到瀏覽器。</p>
         """
-        
+
         # 開發模式判斷：如果沒有設定 SMTP Server 或沒有密碼，視為開發環境
         is_dev_mode = False
         if not config.MAIL_SERVER or (config.MAIL_SERVER == 'smtp.gmail.com' and not config.MAIL_PASSWORD):
             is_dev_mode = True
 
         if is_dev_mode:
-            print(f"============== DEV MODE (No SMTP Configured) ==============")
-            print(f"Verify Link for {user_email}: {verify_url}")
-            print(f"===========================================================")
-            return False, verify_url
+            return False, None
 
         msg = MIMEText(html_content, 'html')
         msg['Subject'] = "Chun Deck Builder - 帳號驗證"
@@ -379,18 +375,10 @@ def send_verification_email(user_email, token):
                 if config.MAIL_PASSWORD:
                     server.login(config.MAIL_USERNAME, config.MAIL_PASSWORD)
                 server.send_message(msg)
-                
-        print(f"Verification email sent to {user_email}")
+
         return True, None
-        
-    except Exception as e:
-        print(f"Failed to send email: {e}")
-        # 如果發信失敗，回傳連結供測試
-        if 'verify_url' in locals():
-            print(f"============== DEV MODE (Send Failed) ==============")
-            print(f"Verify Link: {verify_url}")
-            print(f"====================================================")
-            return False, verify_url
+    except Exception as exc:
+        logging.warning('Account mail failed: %s', type(exc).__name__)
         return False, None
 
 # ==========================================
@@ -522,6 +510,8 @@ def slim_card_payload_from_row(row, folder_prefix, language='tw'):
         'set_number': card_data.get('set_number'),
         'set_name': card_data.get('set_name'),
         'regulation_mark': card_data.get('regulation_mark'),
+        'regulation_marks': card_data.get('regulation_marks', []),
+        'legality_verified': card_data.get('legality_verified', False),
         'rarity': card_data.get('rarity'),
         'image_file': card_data.get('image_file'),
         'image_url': card_image_url_for(card_data, folder_prefix),
@@ -531,6 +521,8 @@ def slim_card_payload_from_row(row, folder_prefix, language='tw'):
         payload['japanese_name'] = card_data.get('japanese_name')
     if card_data.get('chinese_name'):
         payload['chinese_name'] = card_data.get('chinese_name')
+    if card_data.get('source'):
+        payload['source'] = card_data['source']
     return payload
 
 
@@ -788,6 +780,8 @@ def _cached_tcgdex_rows(conn, ids, lang):
         if row and not any(r['card_id'] == row['card_id'] for r in persisted):
             url = tcgdex_image_url(card.get('image'))
             persisted.append(dict(row, image_file=url, image_url=url, language=lang))
+    for row in persisted:
+        row.update(source='tcgdex', regulation_marks=[], legality_verified=False)
     return persisted
 
 
@@ -823,7 +817,7 @@ def fetch_variant_by_set(cursor, table_name, set_code, set_number):
     placeholders = ','.join(['%s'] * len(candidates))
     cursor.execute(
         f"""
-        SELECT card_id, name, image_file, set_code, set_number
+        SELECT card_id, name, image_file, set_code, set_number, regulation_mark{', source' if table_name == 'cards' else ''}
         FROM {table_name}
         WHERE set_code = %s
           AND (
@@ -881,7 +875,7 @@ def register():
         username = data.get('username')
         email = data.get('email')
         password = data.get('password')
-        
+
         if not username or not email or not password:
             return jsonify({'success': False, 'error': '請填寫完整資訊 (帳號、Email、密碼)'}), 400
 
@@ -897,53 +891,43 @@ def register():
             # 不揭露用戶名/Email 是否存在，避免用戶枚舉
             security.record_failure('register', ip)
             return jsonify({'success': False, 'error': '註冊失敗，請稍後再試。'}), 400
-        
+
         # 發送驗證信
         token = user.get_verification_token()
-        success, verify_link = send_verification_email(email, token)
-        
-        msg = '註冊成功！'
-        response_data = {'success': True}
-
-        if success:
-            msg += ' 請至信箱收取驗證信以啟用帳號。'
-        else:
-            if verify_link:
-                # 開發模式/發信失敗：驗證連結只寫入伺服器日誌，絕不回傳給呼叫方
-                msg += ' (開發模式/發信失敗) 驗證信未發送，請聯繫管理員查看伺服器日誌。'
-            else:
-                msg += ' 驗證信發送失敗，請聯繫管理員。'
-
-        response_data['message'] = msg
-        return jsonify(response_data)
-        
-    except Exception as e:
-        import traceback
-        traceback.print_exc()
+        sent, _ = send_verification_email(email, token)
+        message = ('註冊成功，請查閱電郵並驗證帳戶。' if sent else
+                   '帳戶已建立，但未能發送驗證電郵。請聯絡管理員協助驗證，毋須重新註冊。')
+        return jsonify({'success': True, 'message': message})
+    except Exception as exc:
+        logging.warning('Registration failed: %s', type(exc).__name__)
         return jsonify({'success': False, 'error': '伺服器內部錯誤，請稍後再試'}), 500
+
+
+def _account_result(title, message, status):
+    body = render_template('account_result.html', title=title, message=message, success=status == 200)
+    return body, status, {'Cache-Control': 'private, no-store', 'Referrer-Policy': 'no-referrer'}
+
 
 @main_bp.route('/verify/<token>')
 def verify_email(token):
     try:
         email = User.verify_token(token)
         if not email:
-            return "<h1>驗證連結無效或已過期</h1>", 400
-        
+            return _account_result('驗證連結已失效', '請確認已開啟最新的驗證電郵。如仍未能驗證，請聯絡管理員。', 400)
         if User.verify_user(email):
-            return "<h1>驗證成功！您現在可以關閉此頁面並登入了。</h1>"
-        else:
-            return "<h1>驗證失敗，請稍後再試。</h1>", 500
-    except Exception as e:
-        print(f"Verify Error: {e}")
-        return "<h1>驗證過程發生錯誤</h1>", 500
+            return _account_result('帳戶已驗證', '返回工作台，使用你的用戶名稱或電郵登入。', 200)
+    except Exception as exc:
+        logging.warning('Verification failed: %s', type(exc).__name__)
+    return _account_result('暫時未能驗證帳戶', '請稍後重開電郵中的連結再試。', 500)
+
 
 @main_bp.route('/api/auth/login', methods=['POST'])
 def login():
     try:
         data = request.json
-        identifier = data.get('username') 
+        identifier = data.get('username')
         password = data.get('password')
-        
+
         if not identifier or not password:
             return jsonify({'success': False, 'error': '請輸入帳號/Email與密碼'}), 400
 
@@ -973,7 +957,7 @@ def login():
         security.record_failure('login', ip)
         return jsonify({'success': False, 'error': '帳號或密碼錯誤'}), 401
     except Exception as e:
-        print(f"Login Error: {e}")
+        logging.warning('Login failed: %s', type(e).__name__)
         return jsonify({'success': False, 'error': '登入失敗，請稍後再試'}), 500
 
 @main_bp.route('/api/auth/logout', methods=['POST'])
@@ -992,7 +976,8 @@ def get_current_user():
                 'username': current_user.username,
                 'email': getattr(current_user, 'email', ''),
                 'role': current_user.role,
-                'is_admin': current_user.is_admin
+                'is_admin': current_user.is_admin,
+                'ai_enabled': getattr(current_user, 'ai_enabled', False) is True
             }
         })
     return jsonify({'is_authenticated': False})
@@ -1016,28 +1001,14 @@ def forgot_password():
             return jsonify({'success': False, 'error': '請求次數過多，請稍後再試。'}), 429
 
         user = User.find_by_email(email)
-        if not user:
-            # 不揭露用戶是否存在，統一回傳成功訊息
-            security.record_failure('forgot', ip)
-            return jsonify({'success': True, 'message': '如果此 Email 已註冊，您將會收到重設密碼的郵件。'})
-
-        token = user.get_password_reset_token()
-        success, verify_link = send_password_reset_email(email, token)
-
-        if success:
-            return jsonify({'success': True, 'message': '重設密碼郵件已發送，請檢查您的信箱。'})
-        elif verify_link:
-            return jsonify({
-                'success': True,
-                # 開發模式/發信失敗：重設連結只寫入伺服器日誌，絕不回傳給呼叫方
-                'message': '(開發模式) 重設密碼郵件未發送，請聯繫管理員查看伺服器日誌。'
-            })
+        if user:
+            send_password_reset_email(email, user.get_password_reset_token())
         else:
-            return jsonify({'success': False, 'error': '郵件發送失敗，請稍後再試。'}), 500
-
-    except Exception as e:
-        import traceback
-        traceback.print_exc()
+            security.record_failure('forgot', ip)
+        # Same response for a missing account, an SMTP failure or a successful send.
+        return jsonify({'success': True, 'message': '如電郵已登記，請查閱收件箱及垃圾郵件。如仍未收到，請聯絡管理員。'})
+    except Exception as exc:
+        logging.warning('Password request failed: %s', type(exc).__name__)
         return jsonify({'success': False, 'error': '伺服器內部錯誤，請稍後再試'}), 500
 
 
@@ -1056,10 +1027,7 @@ def send_password_reset_email(user_email, token):
         is_dev_mode = not config.MAIL_SERVER or (config.MAIL_SERVER == 'smtp.gmail.com' and not config.MAIL_PASSWORD)
 
         if is_dev_mode:
-            print(f"============== DEV MODE (Password Reset) ==============")
-            print(f"Reset Link for {user_email}: {reset_url}")
-            print(f"========================================================")
-            return False, reset_url
+            return False, None
 
         msg = MIMEText(html_content, 'html')
         msg['Subject'] = "Chun Deck Builder - 密碼重設"
@@ -1079,16 +1047,9 @@ def send_password_reset_email(user_email, token):
                     server.login(config.MAIL_USERNAME, config.MAIL_PASSWORD)
                 server.send_message(msg)
 
-        print(f"Password reset email sent to {user_email}")
         return True, None
-
-    except Exception as e:
-        print(f"Failed to send password reset email: {e}")
-        if 'reset_url' in locals():
-            print(f"============== DEV MODE (Reset Send Failed) ==============")
-            print(f"Reset Link: {reset_url}")
-            print(f"==========================================================")
-            return False, reset_url
+    except Exception as exc:
+        logging.warning('Account mail failed: %s', type(exc).__name__)
         return False, None
 
 
@@ -1097,9 +1058,8 @@ def reset_password_page(token):
     """密碼重設頁面"""
     email = User.verify_password_reset_token(token)
     if not email:
-        return "<h1>重設連結無效或已過期（30 分鐘內有效）</h1>", 400
-    # 回傳帶有 token 的頁面，前端會自動處理
-    return render_template('index.html')
+        return _account_result('重設連結已失效', '連結有效期為 30 分鐘。請返回工作台，選擇「登入」再按「忘記密碼」索取新連結。', 400)
+    return render_template('index.html'), 200, {'Cache-Control': 'private, no-store', 'Referrer-Policy': 'no-referrer'}
 
 
 @main_bp.route('/api/auth/reset-password', methods=['POST'])
@@ -1466,88 +1426,12 @@ def search_cards():
     if not query_raw and not filter_type and not filter_element and not filter_stage and filter_regulation not in ('standard', 'expanded'):
         return jsonify([])
 
-    conn = database.get_db_connection()
-    if not conn: return jsonify([])
-    cursor = conn.cursor()
-
-    # 基礎 SQL。預設搜尋只回列表需要欄位，詳情由 batch/detail API 補取。
-    # 排除進化鏈佔位假卡（card_id 以 'placeholder::' 開頭），避免污染搜尋結果。
-    # 注意：SQL 以參數化執行，字面 % 必須寫成 %% 否則 psycopg2 會拋 IndexError。
-    if full_payload:
-        sql = "SELECT * FROM cards WHERE COALESCE(source, 'official') <> 'replaced' AND card_id NOT LIKE 'placeholder::%%'"
-    else:
-        sql = (
-            "SELECT card_id, image_file, card_type, name, sub_type, hp, element_type, "
-            "rarity, japanese_name, set_code, set_number, set_name, regulation_mark "
-            "FROM cards WHERE COALESCE(source, 'official') <> 'replaced' AND card_id NOT LIKE 'placeholder::%%'"
-        )
-    params = []
-
-    # 跨語言搜尋：含日文假名時也查 jp_cards，用 set_code+set_number 映射回 cards
-    tw_extra_conditions = ""
-    tw_extra_params = []
-    has_kana = hub_match = False
-
-    # 1. 關鍵字搜尋
-    if query_raw:
-        has_kana = any(('\u3040' <= ch <= '\u309f') or ('\u30a0' <= ch <= '\u30ff') for ch in query_raw)
-        if has_kana:
-            tw_extra_conditions, tw_extra_params, hub_match = _cross_language_filter(conn, query_raw, 'tw')
-
-        sql += " AND (name LIKE %s OR REPLACE(REPLACE(name, '<', ''), '>', '') LIKE %s OR image_file LIKE %s OR card_id LIKE %s"
-        search_param = '%' + query_raw + '%'
-        params.extend([search_param, search_param, search_param, search_param])
-        sql += tw_extra_conditions
-        params.extend(tw_extra_params)
-        sql += ")"
-
-    # 2. 類型過濾 (處理 Trainer 的細分類)
-    if filter_type:
-        if filter_type in ['Item', 'Pokémon Tool', 'Supporter', 'Stadium']:
-            sql += " AND card_type = 'Trainer' AND sub_type = %s"
-            params.append(filter_type)
-        else:
-            # Pokémon, Trainer, Energy
-            sql += " AND card_type = %s"
-            params.append(filter_type)
-
-    # 3. 屬性過濾
-    if filter_element:
-        sql += " AND element_type = %s"
-        params.append(filter_element)
-
-    # 4. 進化階段過濾
-    if filter_stage:
-        sql += " AND sub_type LIKE %s"
-        params.append(f'%{filter_stage}%')
-
-    # 5. 標準/開放賽季過濾
-    standard_marks = []
-    if filter_regulation in ('standard', 'expanded'):
-        conn2 = database.get_db_connection()
-        if conn2:
-            try:
-                c2 = conn2.cursor()
-                c2.execute("SELECT mark FROM regulation_settings WHERE is_standard = TRUE")
-                standard_marks = [r['mark'] for r in c2.fetchall()]
-                conn2.close()
-            except:
-                conn2.close()
-                standard_marks = ['F', 'G', 'H', 'I', 'J']
-
-            if standard_marks:
-                placeholders = ','.join(['%s'] * len(standard_marks))
-                if filter_regulation == 'standard':
-                    sql += f" AND regulation_mark IN ({placeholders})"
-                else:  # expanded
-                    sql += f" AND (regulation_mark NOT IN ({placeholders}) OR regulation_mark IS NULL OR regulation_mark = '')"
-                params.extend(standard_marks)
-
-    sql += " LIMIT 50"
-
-    cursor.execute(sql, params)
-    rows = cursor.fetchall()
-    conn.close()
+    try:
+        rows, standard_marks, fallback = search_local(
+            database.get_db_connection, _cross_language_filter, 'tw', query_raw,
+            full_payload, filter_type, filter_element, filter_stage, filter_regulation)
+    except CatalogUnavailable:
+        return jsonify({'success': False, 'error': '卡庫或賽制資料暫時無法使用，請稍後再試。'}), 503
 
     results = []
     for row in rows:
@@ -1559,7 +1443,7 @@ def search_cards():
         results.append(card_data)
 
     # ── TCGDex fallback：本地搜尋結果太少，嘗試用 TCGDex 跨語言搜尋 ──
-    if query_raw and len(results) < 3 and has_kana and not hub_match:
+    if fallback and len(results) < 3:
         tcgdex_cards = _tcgdex_search_cross_lang(query_raw, 'ja', 'zh-tw')
         # 合併結果（去重：以 card_id 判斷，並重套相同篩選條件）
         existing_ids = {c.get('card_id', '') for c in results}
@@ -1567,7 +1451,7 @@ def search_cards():
             if tc.get('card_id', '') not in existing_ids and _matches_search_filters(
                 tc, filter_type, filter_element, filter_stage, filter_regulation, standard_marks
             ):
-                results.append(tc)
+                results.append(dict(tc, regulation_marks=[], legality_verified=False))
                 existing_ids.add(tc.get('card_id', ''))
 
     return jsonify(results)
@@ -1597,6 +1481,7 @@ def get_cards_batch():
                 rows = cursor.fetchall()
              except: pass
         logic_by_id = batch_logic_payloads(cursor, rows)
+        attach_printing_marks(conn, rows, 'tw')
         for row in rows:
             card_data = card_payload_from_row(row, 'images')
             c_id = card_data.get('card_id') or card_data.get('id')
@@ -1628,79 +1513,12 @@ def search_jp_cards():
     if not query_raw and not filter_type and not filter_element and not filter_stage and filter_regulation not in ('standard', 'expanded'):
         return jsonify([])
 
-    conn = database.get_db_connection()
-    if not conn: return jsonify([])
-    cursor = conn.cursor()
-
-    if full_payload:
-        sql = "SELECT * FROM jp_cards WHERE 1=1"
-    else:
-        sql = (
-            "SELECT card_id, image_file, card_type, name, sub_type, hp, element_type, "
-            "rarity, chinese_name, set_code, set_number, set_name, regulation_mark "
-            "FROM jp_cards WHERE 1=1"
-        )
-    params = []
-
-    # 跨語言搜尋：含中文時也搜 cards 表，用 set_code+set_number 映射回 jp_cards
-    jp_extra_conditions = ""
-    jp_extra_params = []
-    has_cjk = hub_match = False
-
-    if query_raw:
-        has_cjk = any('\u4e00' <= ch <= '\u9fff' or '\u3400' <= ch <= '\u4dbf' for ch in query_raw)
-        if has_cjk:
-            jp_extra_conditions, jp_extra_params, hub_match = _cross_language_filter(conn, query_raw, 'jp')
-
-        sql += " AND (name LIKE %s OR image_file LIKE %s OR card_id LIKE %s"
-        search_param = '%' + query_raw + '%'
-        params.extend([search_param, search_param, search_param])
-        sql += jp_extra_conditions
-        params.extend(jp_extra_params)
-        sql += ")"
-
-    if filter_type:
-        if filter_type in ['Item', 'Pokémon Tool', 'Supporter', 'Stadium']:
-            sql += " AND card_type = 'Trainer' AND sub_type = %s"
-            params.append(filter_type)
-        else:
-            sql += " AND card_type = %s"
-            params.append(filter_type)
-
-    if filter_element:
-        sql += " AND element_type = %s"
-        params.append(filter_element)
-
-    if filter_stage:
-        sql += " AND sub_type LIKE %s"
-        params.append(f'%{filter_stage}%')
-
-    standard_marks = []
-    if filter_regulation in ('standard', 'expanded'):
-        conn2 = database.get_db_connection()
-        if conn2:
-            try:
-                c2 = conn2.cursor()
-                c2.execute("SELECT mark FROM regulation_settings WHERE is_standard = TRUE")
-                standard_marks = [r['mark'] for r in c2.fetchall()]
-                conn2.close()
-            except:
-                conn2.close()
-                standard_marks = ['F', 'G', 'H', 'I', 'J']
-
-            if standard_marks:
-                placeholders = ','.join(['%s'] * len(standard_marks))
-                if filter_regulation == 'standard':
-                    sql += f" AND regulation_mark IN ({placeholders})"
-                else:
-                    sql += f" AND (regulation_mark NOT IN ({placeholders}) OR regulation_mark IS NULL OR regulation_mark = '')"
-                params.extend(standard_marks)
-
-    sql += " LIMIT 50"
-
-    cursor.execute(sql, params)
-    rows = cursor.fetchall()
-    conn.close()
+    try:
+        rows, standard_marks, fallback = search_local(
+            database.get_db_connection, _cross_language_filter, 'jp', query_raw,
+            full_payload, filter_type, filter_element, filter_stage, filter_regulation)
+    except CatalogUnavailable:
+        return jsonify({'success': False, 'error': '卡庫或賽制資料暫時無法使用，請稍後再試。'}), 503
 
     results = []
     for row in rows:
@@ -1712,15 +1530,14 @@ def search_jp_cards():
         results.append(card_data)
 
     # ── TCGDex fallback：本地搜尋結果太少，嘗試用 TCGDex 跨語言搜尋 ──
-    if query_raw and len(results) < 3 and has_cjk and not hub_match:
+    if fallback and len(results) < 3:
         tcgdex_cards = _tcgdex_search_cross_lang(query_raw, 'zh-tw', 'ja')
         existing_ids = {c.get('card_id', '') for c in results}
         for tc in tcgdex_cards:
             if tc.get('card_id', '') not in existing_ids and _matches_search_filters(
                 tc, filter_type, filter_element, filter_stage, filter_regulation, standard_marks
             ):
-                tc['language'] = 'jp'
-                results.append(tc)
+                results.append(dict(tc, language='jp', regulation_marks=[], legality_verified=False))
                 existing_ids.add(tc.get('card_id', ''))
 
     return jsonify(results)
@@ -1756,6 +1573,7 @@ def get_jp_cards_batch():
                 rows = cursor.fetchall()
             except:
                 pass
+        attach_printing_marks(conn, rows, 'jp')
         for row in rows:
             card_data = card_payload_from_row(row, 'images_jp')
             card_data['language'] = 'jp'
@@ -1801,8 +1619,9 @@ def _hub_variant_row(conn, source_row, target):
             return None
         table = 'cards' if target == 'tw' else 'jp_cards'
         ph = ','.join(['%s'] * len(ids))
-        rows = {r['card_id']: r for r in _db.rows(conn, f'''SELECT card_id, name, image_file FROM {table}
-                                                            WHERE card_id IN ({ph})''', *ids)}
+        rows = {r['card_id']: r for r in _db.rows(conn, f'''
+            SELECT card_id, name, image_file, regulation_mark{', source' if target == 'tw' else ''}
+              FROM {table} WHERE card_id IN ({ph})''', *ids)}
         for cid in ids:
             if cid in rows:
                 return rows[cid]
@@ -1810,6 +1629,18 @@ def _hub_variant_row(conn, source_row, target):
         return cached[0] if cached else None
 
     return try_hub(conn, lookup)
+
+
+def _variant_face(row, language, extended):
+    """Keep the old three-field language switcher separate from Studio printings."""
+    prefix = 'images_jp' if language == 'jp' else 'images'
+    face = {'card_id': row['card_id'], 'name': row['name'], 'image_url': card_image_url_for(row, prefix)}
+    if extended:
+        face.update(language=language, regulation_mark=row.get('regulation_mark') or '',
+                    regulation_marks=[], legality_verified=False)
+        if row.get('source'):
+            face['source'] = row['source']
+    return face
 
 
 def _hub_all_variants(conn, source_row, src_lang):
@@ -1840,7 +1671,7 @@ def _hub_all_variants(conn, source_row, src_lang):
         cols = 'card_id, name, image_file, set_code, set_number, set_name, rarity, regulation_mark'
         if tw_ids:
             ph = ','.join(['%s'] * len(tw_ids))
-            for r in _db.rows(conn, f"""SELECT {cols} FROM cards
+            for r in _db.rows(conn, f"""SELECT {cols}, source FROM cards
                                         WHERE card_id IN ({ph})
                                           AND COALESCE(source, 'official') <> 'replaced'
                                           AND replaced_by IS NULL""", *tw_ids):
@@ -1849,26 +1680,22 @@ def _hub_all_variants(conn, source_row, src_lang):
             ph = ','.join(['%s'] * len(jp_ids))
             for r in _db.rows(conn, f"SELECT {cols} FROM jp_cards WHERE card_id IN ({ph})", *jp_ids):
                 rows_by_key[('jp', r['card_id'])] = r
+        for reg, ids in (('tw', tw_ids), ('jp', jp_ids)):
+            missing = [cid for cid in ids if (reg, cid) not in rows_by_key]
+            for r in _cached_tcgdex_rows(conn, missing, reg):
+                rows_by_key.setdefault((reg, r['card_id']), r)
         items = []
         for reg, cid in ordered:
             r = rows_by_key.get((reg, cid))
             if not r:
-                cached = _cached_tcgdex_rows(conn, [cid], reg)
-                r = cached[0] if cached else None
-            if not r:
                 continue
-            prefix = 'images_jp' if reg == 'jp' else 'images'
             items.append({
-                'card_id': r['card_id'],
+                **_variant_face(r, reg, True),
                 'printingId': r['card_id'],
-                'language': reg,
-                'name': r['name'],
-                'image_url': card_image_url_for(r, prefix),
                 'set_code': r.get('set_code') or '',
                 'set_number': r.get('set_number') or '',
                 'set_name': r.get('set_name') or '',
                 'rarity': r.get('rarity') or '',
-                'regulation_mark': r.get('regulation_mark') or '',
                 'logical_card_key': key,
                 'same_rules': True,
             })
@@ -1918,7 +1745,6 @@ def get_card_variants(card_id):
         sc = source_row['set_code']
         sn = source_row['set_number']
         other_lang = 'tw' if src_lang == 'jp' else 'jp'
-        other_img_prefix = 'images' if other_lang == 'tw' else 'images_jp'
 
         rejected_cross = False
         if src_lang == 'jp':
@@ -1934,42 +1760,21 @@ def get_card_variants(card_id):
                 hub_variants = [v for v in hub_variants if v['language'] != 'tw']
             result['logical_card_key'] = logical_key
 
-        img_prefix = 'images_jp' if src_lang == 'jp' else 'images'
-        result[src_lang] = {
-            'card_id': source_row['card_id'],
-            'name': source_row['name'],
-            'image_url': card_image_url_for(source_row, img_prefix),
-        }
-        source_entry = {
-            **result[src_lang],
-            'printingId': source_row['card_id'],
-            'language': src_lang,
-            'set_code': sc or '',
-            'set_number': sn or '',
-            'set_name': source_row.get('set_name') or '',
-            'rarity': source_row.get('rarity') or '',
-            'regulation_mark': source_row.get('regulation_mark') or '',
-            'logical_card_key': logical_key,
-            'same_rules': True if logical_key else False,
-        }
-
-        if rejected_cross:
-            if include_variants and logical_key:
-                if not any(v['card_id'] == source_entry['card_id'] and v['language'] == src_lang for v in hub_variants):
-                    hub_variants.insert(0, source_entry)
-                result['variants'] = hub_variants
-            conn.close()
-            return jsonify(result)
-
-        other_row = _hub_variant_row(conn, source_row, other_lang)
+        result[src_lang] = _variant_face(source_row, src_lang, include_variants)
+        other_row = None if rejected_cross else _hub_variant_row(conn, source_row, other_lang)
         other_same_rules = bool(other_row and logical_key)
-        if not other_row and sc and sn:
+        if not rejected_cross and not other_row and sc and sn:
             other_table = 'cards' if other_lang == 'tw' else 'jp_cards'
             other_row = fetch_variant_by_set(cursor, other_table, sc, sn)
+        if other_row:
+            result[other_lang] = _variant_face(other_row, other_lang, include_variants)
+        if include_variants:
+            faces = [result[lang] for lang in ('tw', 'jp') if result[lang]]
+            attach_printing_marks(conn, faces + hub_variants)
         # Release the read transaction before HTTP or reading the ephemeral cache.
         conn.close()
         conn = None
-        if not other_row and sc and sn:
+        if not rejected_cross and not other_row and sc and sn:
             if other_lang == 'jp':
                 cached = [c for c in _dex_hits() if make_jp_pivot_key((c.get('set') or {}).get('id'), c.get('localId')) == make_jp_pivot_key(sc, sn)]
                 card = cached[0] if len(cached) == 1 else find_japanese_card(sc, sn) or fetch_tcgdex_card_by_set('ja', sc, sn)
@@ -1981,25 +1786,27 @@ def get_card_variants(card_id):
                 if card:
                     _cache_dex([card], 'zh-tw')
                     other_row = {'card_id': card.get('id', ''), 'name': card.get('name', ''),
+                                 'regulation_mark': card.get('regulationMark'),
                                  'image_file': tcgdex_image_url(card.get('image'))}
-        if other_row:
-            result[other_lang] = {
-                'card_id': other_row['card_id'],
-                'name': other_row['name'],
-                'image_url': card_image_url_for(other_row, other_img_prefix),
-            }
-            if include_variants and logical_key and not any(v['card_id'] == other_row['card_id'] and v['language'] == other_lang for v in hub_variants):
+            if other_row:
+                other_row['source'] = 'tcgdex'
+                result[other_lang] = _variant_face(other_row, other_lang, include_variants)
+
+        if include_variants and logical_key:
+            if other_row and not any(v['card_id'] == other_row['card_id'] and v['language'] == other_lang for v in hub_variants):
                 hub_variants.append({
                     **result[other_lang],
                     'printingId': other_row['card_id'],
-                    'language': other_lang,
                     'logical_card_key': logical_key if other_same_rules else None,
                     'same_rules': other_same_rules,
                 })
-
-        if include_variants and logical_key:
-            if not any(v['card_id'] == source_entry['card_id'] and v['language'] == src_lang for v in hub_variants):
-                hub_variants.insert(0, source_entry)
+            if not any(v['card_id'] == source_row['card_id'] and v['language'] == src_lang for v in hub_variants):
+                hub_variants.insert(0, {
+                    **result[src_lang], 'printingId': source_row['card_id'],
+                    'set_code': sc or '', 'set_number': sn or '',
+                    'set_name': source_row.get('set_name') or '', 'rarity': source_row.get('rarity') or '',
+                    'logical_card_key': logical_key, 'same_rules': True,
+                })
             result['variants'] = hub_variants
 
         return jsonify(result)
@@ -2539,7 +2346,10 @@ def get_expansions():
     ttl = config.EXPANSION_META_RESYNC_INTERVAL_SECONDS
     stale = not synced or (datetime.now(timezone.utc).replace(tzinfo=None) - synced).total_seconds() >= ttl
     refresh = None
-    if force or not rows or stale:
+    # Studio uses a pure read, including the empty-install case. The explicit POST
+    # handles refreshes. Keep the existing lazy-sync contract for older clients.
+    snapshot_only = _parse_bool_flag(request.args.get('snapshot'))
+    if not snapshot_only and (force or not rows or stale):
         async_refresh = bool(rows) and not force
         try:
             refresh = jobs.run('cards.expansions', 'cards:tw', _refresh_tw, background=async_refresh,
@@ -3305,11 +3115,39 @@ def get_limitless_meta_field():
     return jsonify(result), 200 if result.get('success') else 500
 
 
+_BRIEF_FIELDS = ('combo_key', 'label', 'label_zh', 'first_month', 'last_seen_month',
+                 'last_rank', 'last_share', 'last_n', 'revision', 'verified', 'updated_at')
+_BRIEF_TEXT = ('gameplan', 'pokemon_roles', 'advantages', 'weaknesses', 'kill_lines',
+               'tempo_note', 'quirks', 'note', 'combo_lines')
+
+
+def _brief_text(value):
+    # Keep only fields shown in the published reader, even in structured lines.
+    if isinstance(value, list):
+        return [_brief_text(line) for line in value]
+    if isinstance(value, dict):
+        return {k: _brief_text(value[k]) for k in ('name', 'role', 'rule', 'text', 'description',
+                'card', 'skill', 'damage', 'effect', 'title', 'count', 'condition', 'detail') if k in value}
+    return value
+
+
+def _brief_for_reader(row):
+    if getattr(current_user, 'is_authenticated', False) and getattr(current_user, 'is_admin', False) is True:
+        return row
+    result = {key: row[key] for key in _BRIEF_FIELDS if key in row}
+    analysis = row.get('analysis')
+    result['analysis'] = ({key: _brief_text(analysis[key]) for key in _BRIEF_TEXT if key in analysis}
+                          if isinstance(analysis, dict) else {})
+    return result
+
+
 @main_bp.route('/api/limitless-meta/briefs')
 def get_limitless_meta_briefs():
     from services.limitless_decks.meta_field import list_briefs
 
     result = list_briefs()
+    if result.get('success'):
+        result = dict(result, briefs=[_brief_for_reader(item) for item in result['briefs']])
     return jsonify(result), 200 if result.get('success') else 500
 
 
@@ -3318,6 +3156,8 @@ def get_limitless_meta_brief(combo_key):
     from services.limitless_decks.meta_field import get_brief
 
     result = get_brief(combo_key)
+    if result.get('success'):
+        result = dict(result, brief=_brief_for_reader(result['brief']))
     return jsonify(result), 200 if result.get('success') else 404
 
 
@@ -3471,17 +3311,23 @@ def get_limitless_deck_cards(deck_id):
 def import_limitless_deck(deck_id):
     from services.limitless_decks.repository import import_deck
 
-    data = request.json or {}
+    data = request.json
+    if data is None:
+        data = {}
+    if not isinstance(data, dict):
+        return jsonify({'success': False, 'error': '無法讀取所選牌表。'}), 400
     try:
         result = import_deck(
             deck_id,
             language=data.get('language', 'tw'),
             mode=data.get('mode', 'normal'),
+            entry_id=data.get('entry_id'),
             use_tcgdex=_parse_bool_flag(data.get('use_tcgdex'), default=True),
         )
-    except Exception as exc:
-        print(f"Error: {exc}")
+    except Exception:
         return jsonify({'success': False, 'error': '導入失敗，請稍後再試'}), 500
+    if result.get('code') == 'entry_changed':
+        return jsonify(result), 409
     return jsonify(result), 200 if result.get('success') else 400
 
 
@@ -3688,6 +3534,26 @@ def _build_jp_search_term_specs(conn, cursor, safe_terms, *, is_pg):
     return specs
 
 
+def _shop_entries(rows):
+    """A partial card list is not an importable deck. Old zero placeholders are non-cards."""
+    entries, total = [], 0
+    for row in rows:
+        if not isinstance(row, dict):
+            return None
+        raw = row.get('c')
+        if type(raw) not in (str, int) or not re.fullmatch(r'[0-9]{1,5}', str(raw)):
+            return None
+        count = int(raw)
+        if count == 0:
+            continue
+        vid = _normalize_variant_int(row.get('id'))
+        total += count
+        if not vid or total > 10000:
+            return None
+        entries.append((vid, count))
+    return entries
+
+
 @main_bp.route('/api/decks/japanese/list')
 def get_japanese_decks():
     """
@@ -3698,6 +3564,9 @@ def get_japanese_decks():
     """
     search_query = request.args.get('q', '').strip()
     sort_mode = request.args.get('sort', 'match_count')
+    region = request.args.get('source', '')
+    if region not in ('', 'jp', 'en'):
+        return jsonify({'success': False, 'error': '請選擇日本、國際或所有地區。'}), 400
     try:
         page = max(1, int(request.args.get('page', 1)))
     except (TypeError, ValueError):
@@ -3711,12 +3580,30 @@ def get_japanese_decks():
     try:
         cursor = conn.cursor()
         is_pg = isinstance(getattr(conn, 'server_version', None), int)
+        # A region is a whole-library filter, not a filter of an arbitrary
+        # 20-row page. Keep support for the old offline schema without source.
+        columns = _db.columns(conn, 'imported_decks')
+        has_source = 'source' in columns
+        link_column = 'source_url' if 'source_url' in columns else 'NULL AS source_url'
+        latest_dates = {}
+        if is_pg and has_source:
+            # The importer normalizes stored dates. Ignore invalid/future legacy
+            # dates rather than using a crawl timestamp as an event date.
+            cursor.execute("""SELECT source, MAX(deck_date) AS newest FROM imported_decks
+                WHERE source IN ('jp','en') AND deck_date ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}$'
+                AND pg_input_is_valid(deck_date,'date')
+                AND deck_date <= to_char(CURRENT_TIMESTAMP AT TIME ZONE 'Asia/Hong_Kong','YYYY-MM-DD')
+                GROUP BY source""")
+            latest_dates = {row['source']: row['newest'] for row in cursor.fetchall()}
+        region_column = 'source' if has_source else 'NULL AS source'
+        region_filter = ' WHERE source = %s' if region and has_source else (' WHERE 1=0' if region else '')
+        region_params = [region] if region and has_source else []
         search_terms = [t for t in re.split(r'[\s\u3000]+', search_query) if t] if search_query else []
 
         if search_terms:
             safe_terms = [t.replace("%", "").replace("_", "") for t in search_terms if t.replace("%", "").replace("_", "")]
             if not safe_terms:
-                return jsonify({'success': True, 'decks': [], 'total': 0, 'page': page, 'pages': 1, 'suggestion': None})
+                return jsonify({'success': True, 'decks': [], 'total': 0, 'source': region, 'latest_dates': latest_dates, 'page': page, 'pages': 1, 'suggestion': None})
 
             specs = _build_jp_search_term_specs(conn, cursor, safe_terms, is_pg=is_pg)
 
@@ -3785,17 +3672,20 @@ def get_japanese_decks():
 
                     term_wheres.append("(" + " OR ".join(branches) + ")")
 
+                if region:
+                    term_wheres.append('d.source = %s')
+                    where_params.append(region)
                 combined_where = " AND ".join(term_wheres)
                 cursor.execute(f"SELECT COUNT(*) AS cnt FROM imported_decks d WHERE {combined_where}", where_params)
                 total_count = int(cursor.fetchone()['cnt'])
 
                 unique_patterns = sorted(set(all_patterns))
-                order_clause = "matched_card_count DESC, d.deck_date DESC, d.id DESC"
+                order_clause = "matched_card_count DESC, d.deck_date DESC NULLS LAST, d.id DESC"
                 if sort_mode == 'date':
-                    order_clause = "d.deck_date DESC, matched_card_count DESC, d.id DESC"
+                    order_clause = "d.deck_date DESC NULLS LAST, matched_card_count DESC, d.id DESC"
 
                 list_sql = f"""
-                    SELECT d.id, d.deck_code, d.title, d.deck_date, d.image_url, d.card_list, d.tags,
+                    SELECT d.id, d.deck_code, d.title, d.deck_date, d.image_url, d.card_list, d.tags, d.source, {"d.source_url" if "source_url" in columns else "NULL AS source_url"},
                            %s AS match_count,
                            GREATEST(
                                COALESCE((
@@ -3816,7 +3706,8 @@ def get_japanese_decks():
                 deck_rows = cursor.fetchall()
             else:
                 # SQLite fallback with identical per-term AND + exact variant_id semantics.
-                cursor.execute("SELECT id, deck_code, title, deck_date, image_url, card_list, tags FROM imported_decks")
+                cursor.execute(f"SELECT id, deck_code, title, deck_date, image_url, card_list, tags, {region_column}, {link_column} "
+                               f"FROM imported_decks{region_filter}", region_params)
                 all_decks = cursor.fetchall()
                 index_by_deck = {}
                 if _db.has_table(conn, 'deck_search_index'):
@@ -3902,12 +3793,12 @@ def get_japanese_decks():
             has_full_match = total_count > 0
         else:
             # 無搜索：顯示最新牌組
-            cursor.execute("SELECT COUNT(*) as cnt FROM imported_decks")
+            cursor.execute("SELECT COUNT(*) as cnt FROM imported_decks" + region_filter, region_params)
             total_count = cursor.fetchone()['cnt']
-            cursor.execute("""
-                SELECT id, deck_code, title, deck_date, image_url, card_list, tags
-                FROM imported_decks ORDER BY deck_date DESC, id DESC LIMIT %s OFFSET %s
-            """, (per_page, (page - 1) * per_page))
+            cursor.execute(f"""
+                SELECT id, deck_code, title, deck_date, image_url, card_list, tags, {region_column}, {link_column}
+                FROM imported_decks{region_filter} ORDER BY deck_date DESC NULLS LAST, id DESC LIMIT %s OFFSET %s
+            """, [*region_params, per_page, (page - 1) * per_page])
             deck_rows = cursor.fetchall()
             has_full_match = True
 
@@ -3988,10 +3879,14 @@ def get_japanese_decks():
                 except Exception:
                     dynamic_tags = []
 
+            checked = _shop_entries(cl)
             results.append({
                 'code': row['deck_code'],
+                'card_count': sum(n for _, n in checked) if checked else None,
+                'source_url': row.get('source_url'),
                 'title': row['title'],
                 'date': row['deck_date'],
+                'source': row.get('source') if row.get('source') in ('jp', 'en') else None,
                 'image': row.get('image_url', ''),
                 'tags': dynamic_tags,
                 'match_count': row.get('match_count', 0),
@@ -4009,6 +3904,8 @@ def get_japanese_decks():
             'success': True,
             'decks': results,
             'total': total_count,
+            'source': region,
+            'latest_dates': latest_dates,
             'page': page,
             'pages': max(1, (total_count + per_page - 1) // per_page),
             'suggestion': suggestion,
@@ -4032,8 +3929,10 @@ def get_japanese_deck_content(deck_code):
         cursor = conn.cursor()
 
         # 取得牌組 metadata + card_list
+        columns = _db.columns(conn, 'imported_decks')
+        extra = ''.join(', ' + name for name in ('source', 'deck_date', 'source_url') if name in columns)
         cursor.execute(
-            "SELECT title, card_list FROM imported_decks WHERE deck_code = %s",
+            f"SELECT title, card_list{extra} FROM imported_decks WHERE deck_code = %s",
             (deck_code,)
         )
         row = cursor.fetchone()
@@ -4055,23 +3954,10 @@ def get_japanese_deck_content(deck_code):
         else:
             card_list = []
 
-        valid_entries = []
-        for item in card_list:
-            if not isinstance(item, dict):
-                continue
-            variant_id = _normalize_variant_int(item.get('id'))
-            if variant_id is None:
-                continue
-            raw_count = item.get('c')
-            if raw_count is None or isinstance(raw_count, bool):
-                continue
-            try:
-                count = int(raw_count)
-            except (TypeError, ValueError):
-                continue
-            if count <= 0:
-                continue
-            valid_entries.append((variant_id, count))
+        valid_entries = _shop_entries(card_list)
+        if valid_entries is None:
+            conn.close()
+            return jsonify({'success': False, 'error': '牌表有無效編號或張數，無法完整匯入。'}), 422
 
         output_cards = []
         missing_cards = []
@@ -4105,6 +3991,12 @@ def get_japanese_deck_content(deck_code):
         return jsonify({
             'success': True,
             'name': deck_title,
+            'code': deck_code,
+            'source': row.get('source') if row.get('source') in ('jp', 'en') else None,
+            'date': row.get('deck_date'),
+            'source_url': row.get('source_url'),
+            'total_count': sum(n for _, n in valid_entries),
+            'imported_count': len(output_cards),
             'deck': output_cards,
             'missing_cards': missing_cards,
             'fallback_count': fallback_count,
@@ -4441,64 +4333,15 @@ def get_all_users():
 @admin_required
 def update_user_role():
     """更新用戶角色"""
-    try:
-        data = request.json
-        user_id = data.get('user_id')
-        new_role = data.get('role')
-        
-        if not user_id or not new_role:
-            return jsonify({'success': False, 'error': '缺少必要參數'}), 400
-        
-        if new_role not in ['admin', 'user']:
-            return jsonify({'success': False, 'error': '無效的角色'}), 400
-        
-        # 不能修改自己的角色
-        if user_id == current_user.id:
-            return jsonify({'success': False, 'error': '無法修改自己的角色'}), 400
-        
-        conn = User._get_db()
-        cursor = conn.cursor()
-
-        # [安全] 最後一位管理員保護：不可將最後一位 admin 降級
-        if new_role != 'admin':
-            cursor.execute("SELECT role FROM users WHERE id = %s", (user_id,))
-            _target = cursor.fetchone()
-            if _target and _target['role'] == 'admin':
-                cursor.execute("SELECT COUNT(*) AS c FROM users WHERE role = 'admin'")
-                if cursor.fetchone()['c'] <= 1:
-                    conn.close()
-                    return jsonify({'success': False, 'error': '無法移除最後一位管理員'}), 400
-
-        cursor.execute("UPDATE users SET role = %s WHERE id = %s", (new_role, user_id))
-        conn.commit()
-        conn.close()
-        
-        return jsonify({'success': True, 'message': f'用戶角色已更新為 {new_role}'})
-    except Exception as e:
-        print(f"Update role error: {e}")
-        return jsonify({'success': False, 'error': '伺服器內部錯誤，請稍後再試'}), 500
+    from services import admin_members
+    return admin_members.respond(admin_members.change_role, current_user.id, request)
 
 @main_bp.route('/api/admin/users/verify', methods=['POST'])
 @admin_required
 def admin_verify_user():
     """手動驗證用戶"""
-    try:
-        data = request.json
-        user_id = data.get('user_id')
-        
-        if not user_id:
-            return jsonify({'success': False, 'error': '缺少用戶 ID'}), 400
-        
-        conn = User._get_db()
-        cursor = conn.cursor()
-        cursor.execute("UPDATE users SET is_verified = 1 WHERE id = %s", (user_id,))
-        conn.commit()
-        conn.close()
-        
-        return jsonify({'success': True, 'message': '用戶已驗證'})
-    except Exception as e:
-        print(f"Verify user error: {e}")
-        return jsonify({'success': False, 'error': '伺服器內部錯誤，請稍後再試'}), 500
+    from services import admin_members
+    return admin_members.respond(admin_members.verify, current_user.id, request)
 
 @main_bp.route('/api/admin/users/delete', methods=['POST'])
 @admin_required
@@ -4536,32 +4379,8 @@ def delete_user():
 @admin_required
 def admin_update_user(user_id):
     """管理員編輯用戶資料（用戶名、Email、密碼）"""
-    try:
-        data = request.json
-
-        # 不能編輯自己
-        if user_id == current_user.id:
-            return jsonify({'success': False, 'error': '無法編輯自己的帳號，請至個人設定修改。'}), 400
-
-        kwargs = {}
-        if 'username' in data and data['username']:
-            kwargs['username'] = data['username'].strip()
-        if 'email' in data and data['email']:
-            kwargs['email'] = data['email'].strip()
-        if 'password' in data and data['password']:
-            kwargs['password'] = data['password'].strip()
-        if 'ai_enabled' in data:
-            kwargs['ai_enabled'] = bool(data['ai_enabled'])
-
-        success, message = User.update_profile(user_id, **kwargs)
-        if success:
-            return jsonify({'success': True, 'message': message})
-        else:
-            return jsonify({'success': False, 'error': message}), 400
-
-    except Exception as e:
-        print(f"Admin update user error: {e}")
-        return jsonify({'success': False, 'error': '伺服器內部錯誤，請稍後再試'}), 500
+    from services import admin_members
+    return admin_members.respond(admin_members.update, current_user.id, request, user_id)
 
 
 # ==========================================
@@ -4581,15 +4400,12 @@ _AI_SETTING_KEYS = [
 @main_bp.route('/api/admin/ai-settings', methods=['GET'])
 @admin_required
 def get_ai_settings():
-    """回傳目前生效的 AI 設定（API key 只顯示尾 4 碼）"""
+    """回傳非憑證設定；不讀取、不傳送金鑰或尾碼。"""
     import os as _os
     result = {}
     for key in _AI_SETTING_KEYS:
-        value = ai_settings.get_ai_setting(key) or _os.environ.get(key) or ''
-        if 'KEY' in key and value:
-            result[key] = ('*' * (len(value) - 4)) + value[-4:]
-        else:
-            result[key] = value
+        if not key.endswith('_API_KEY'):
+            result[key] = ai_settings.get_ai_setting(key) or _os.environ.get(key) or ''
     return jsonify({'success': True, 'settings': result})
 
 

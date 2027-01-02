@@ -40,7 +40,9 @@ def publish(store, item_id, data):
     row = store.target(item_id, data, deck=True)
     store.parent(row['parent_id'], item_id)
     if mode == 'update':
-        code = _key(text(data.get('share_id'), 'share_id'))
+        # Use the same exact-key/unique-fold rule as reads and revocation. An
+        # exact lowercase legacy key must never update a different modern link.
+        code = _link(store, text(data.get('share_id'), 'share_id'), owned=True)['id']
         previous = store.one('''SELECT * FROM decks WHERE id=%s AND user_id=%s AND source_item_id=%s
                                 AND revoked_at IS NULL FOR UPDATE''', code, store.owner, item_id)
         require(previous, 'not_found', 404)
@@ -107,14 +109,33 @@ def links(store, item_id):
 
 def history(store, code):
     link = _link(store, code, owned=True, include_revoked=True)
+    # Visibility belongs to the live code, NOT each historical release. Older
+    # versions do not store visibility, and are never individually addressable.
+    result = dict(success=True, share_id=link['id'], share_revision=link['share_revision'],
+                  is_public=link['is_public'] == 1 and link['revoked_at'] is None,
+                  revoked=link['revoked_at'] is not None, release_id=link['current_release_id'],
+                  legacy=link['current_release_id'] is None, releases=[])
+    if result['legacy']:
+        # Owner preview only. Don't invent a release, expose arbitrary fields
+        # from a legacy payload, or prevent revocation of a damaged deck.
+        info = inspect_content(link['content'])
+        result['name'] = link['name']
+        if not info['read_only']:
+            rows = contract.normalize_deck_entries(info['content'])['entries']
+            if all(row['printingId'] for row in rows):
+                result['legacy_deck'] = [dict(printingId=row['printingId'], qty=row['qty'],
+                                              name=row['card'].get('name') or row['card'].get('card_name'))
+                                         for row in rows]
+        return result
     store.cur.execute('''SELECT id AS release_id,item_id,source_revision,share_revision,created_at,name,
                            content,document,validation FROM deck_releases
-                         WHERE user_id=%s AND share_id=%s ORDER BY share_revision DESC''', (store.owner, link['id']))
+                         WHERE user_id=%s AND share_id=%s AND item_id=%s ORDER BY share_revision DESC''',
+                      (store.owner, link['id'], link['source_item_id']))
     releases = store.cur.fetchall()
     for row in releases:
         row['deck'] = inspect_content(row.pop('content'), legacy=False)['content']
-    return dict(success=True, share_id=link['id'], share_revision=link['share_revision'], releases=releases,
-                revoked=link['revoked_at'] is not None, legacy=link['current_release_id'] is None)
+    result['releases'] = releases
+    return result
 
 
 # Never fall back to a mutable projection for a dangling or mismatched pointer.
@@ -124,6 +145,9 @@ _VISIBLE = '''FROM decks d LEFT JOIN deck_releases r ON r.id=d.current_release_i
 _COLUMNS = '''SELECT d.id,d.is_public,d.user_id,d.share_revision,d.current_release_id AS release_id,
               COALESCE(r.name,d.name) AS name,COALESCE(r.content,d.content) AS content,
               COALESCE(r.created_at,d.created_at) AS created_at'''
+# Even a valid foreign key can point back to an older, private revision of
+# this same code. Never present that snapshot under a newer public decision.
+_CURRENT = ' AND (d.current_release_id IS NULL OR r.share_revision=d.share_revision)'
 
 
 def _link(store, code, *, owned=False, include_revoked=False, admin=False):
@@ -136,7 +160,7 @@ def _link(store, code, *, owned=False, include_revoked=False, admin=False):
         query = _COLUMNS + ', r.document,r.validation,r.source_revision ' + _VISIBLE
         params = []
         if not admin:
-            query += ' AND (d.is_public=1 OR d.user_id=%s)'
+            query += _CURRENT + ' AND (d.is_public=1 OR d.user_id=%s)'
             params.append(store.owner)
     if re.fullmatch('[a-zA-Z0-9]{6}', code):
         # An exact old key always wins. Only case-fold if the entire namespace
@@ -172,11 +196,19 @@ def detail(store, code, policy='original', admin=False):
 
 def listing(store, query, admin=False, show_all=False):
     sql = _COLUMNS + ' ' + _VISIBLE
+    if not admin:
+        sql += _CURRENT
     if not (admin and show_all):
         sql += ' AND d.is_public=1'
     args = ()
     if query:
-        sql += ' AND (d.name LIKE %s OR d.content LIKE %s OR d.content LIKE %s)'
+        # Search exactly what a player can read. A stale projection must not
+        # let a public search match text belonging to an earlier private deck.
+        if admin:
+            sql += ' AND (d.name LIKE %s OR d.content LIKE %s OR d.content LIKE %s)'
+        else:
+            sql += ''' AND (COALESCE(r.name,d.name) LIKE %s OR COALESCE(r.content,d.content) LIKE %s
+                            OR COALESCE(r.content,d.content) LIKE %s)'''
         args = build_public_deck_search_params(query)
     sql += ' ORDER BY COALESCE(r.created_at,d.created_at) DESC, d.id LIMIT %s'
     store.cur.execute(sql, (*args, 100 if admin else 50 if query else 20))

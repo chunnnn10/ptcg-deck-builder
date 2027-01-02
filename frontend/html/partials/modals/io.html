@@ -1,633 +1,170 @@
-<!-- 推薦牌組 -->
-
-    <div v-if="showDeckLibrary" class="fixed inset-0 z-[60] flex items-center justify-center bg-black bg-opacity-95 backdrop-blur p-6">
-        <div class="modal-panel bg-gray-900 rounded-2xl w-full max-w-6xl h-full flex flex-col border border-gray-700 shadow-2xl relative overflow-hidden">
-            <div class="p-6 border-b border-gray-700 flex justify-between items-center bg-gray-800 gap-4">
-                <h2 class="text-2xl font-bold text-white whitespace-nowrap"><span class="ms mr-2 text-blue-400" aria-hidden="true">public</span><span class="hidden md:inline">推薦牌組</span></h2>
-                <div class="flex-1 max-w-md relative">
-                    <input v-model="publicDeckSearchQuery" @keyup.enter="searchPublicDecks" type="text" class="w-full bg-gray-700 text-white border border-gray-600 rounded-full py-2 pl-10 pr-4 focus:outline-none focus:ring-2 focus:ring-blue-500 transition" placeholder="搜尋牌組名稱或內容...">
-                    <span class="absolute inset-y-0 left-0 flex items-center pl-3 text-gray-400"><span class="ms" aria-hidden="true">search</span></span>
-                </div>
-                <button @click="showDeckLibrary = false" class="text-gray-400 hover:text-white"><span class="ms ms-2x" aria-hidden="true">close</span></button>
-            </div>
-            <div class="flex-1 overflow-y-auto p-3 sm:p-6 bg-grid custom-scroll">
-                <div v-if="publicDecksLoading" class="text-center mt-20 text-blue-400"><span class="ms animate-spin ms-3x" aria-hidden="true">progress_activity</span><p class="mt-4">載入中...</p></div>
-                <div v-else-if="publicError" role="alert" class="mt-12 text-center text-red-300">[[ publicError ]] <button @click="searchPublicDecks" class="underline">重試</button></div>
-                <div v-else-if="publicDecks.length === 0" class="text-center mt-20 text-gray-500"><p class="text-xl">沒有找到相關牌組</p></div>
-                <div v-else class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-3 sm:gap-6">
-                    <div v-for="d in publicDecks" :key="d.id" class="bg-gray-800 rounded-lg border border-gray-700 hover:border-blue-500 transition-all hover:shadow-xl group flex flex-col overflow-hidden">
-                        <div class="grid grid-cols-2 gap-0.5 bg-gray-900 aspect-video w-full">
-                            <div v-for="(img, idx) in (d.preview_images || []).slice(0, 4)" :key="idx" class="relative overflow-hidden">
-                                <img :src="img" class="object-cover w-full h-full opacity-80 group-hover:opacity-100 transition" @error="handleImageError">
-                            </div>
-                            <div v-if="(d.preview_images || []).length < 4" class="bg-gray-800 flex items-center justify-center text-gray-600"><span class="ms" aria-hidden="true">image</span></div>
-                        </div>
-                        <div class="p-4 flex-1 flex flex-col">
-                            <h3 class="font-bold text-lg text-white mb-1 truncate">[[ d.name ]]</h3>
-                            <div class="text-xs text-gray-400 mb-4 flex justify-between">
-                                <span><span class="ms mr-1" aria-hidden="true">layers</span>[[ d.count ]] 張</span>
-                                <span>[[ new Date(d.created_at).toLocaleDateString() ]]</span>
-                            </div>
-                            <button @click="loadListedPublicDeck(d)" class="mt-auto w-full bg-blue-600 hover:bg-blue-500 text-white py-2 rounded font-bold transition">
-                                <span class="ms mr-2" aria-hidden="true">download</span> [[ d.read_only ? '內容待核對' : '複製此牌組' ]]
-                            </button>
-                        </div>
-                    </div>
-                </div>
-            </div>
-        </div>
-    </div>
-
-
-<!-- Limitless -->
-    <div v-if="showLimitlessDeckLibrary" class="fixed inset-0 z-[65] flex items-center justify-center bg-black bg-opacity-95 backdrop-blur p-0 sm:p-3">
-        <div class="modal-panel relative bg-gray-900 rounded-none sm:rounded-2xl w-full max-w-7xl h-full flex flex-col border-0 sm:border border-gray-700 shadow-2xl overflow-hidden">
-            <div class="p-4 border-b border-gray-700 bg-gray-800 flex flex-col lg:flex-row gap-3 lg:items-center">
-                <div class="flex items-center justify-between gap-3">
-                    <h2 class="text-xl font-bold text-white whitespace-nowrap"><span class="ms mr-2 text-yellow-400" aria-hidden="true">emoji_events</span>LimitLess DeckList</h2>
-                    <button @click="showLimitlessDeckLibrary = false" class="lg:hidden text-gray-400 hover:text-white"><span class="ms ms-lg" aria-hidden="true">close</span></button>
-                </div>
-                <div class="flex-1 grid grid-cols-1 md:grid-cols-[1fr_auto_auto_auto_auto] gap-2">
-                    <div class="relative">
-                        <input v-model="limitlessDeckSearchQuery" @keyup.enter="searchLimitlessDecks(1)" type="text" class="w-full bg-gray-700 text-white border border-gray-600 rounded-lg py-2 pl-9 pr-3 focus:outline-none focus:ring-2 focus:ring-yellow-500 text-sm" placeholder="搜尋玩家、牌型、卡名、系列、比賽">
-                        <span class="absolute inset-y-0 left-0 flex items-center pl-3 text-gray-400"><span class="ms" aria-hidden="true">search</span></span>
-                    </div>
-                    <select v-model="limitlessDeckRegion" @change="searchLimitlessDecks(1)" class="bg-gray-700 text-white border border-gray-600 rounded-lg px-3 text-sm">
-                        <option value="">全部地區</option>
-                        <option value="global">國際賽事</option>
-                        <option value="jp">日本城市聯賽</option>
-                    </select>
-                    <select v-model="limitlessDeckSortMode" @change="searchLimitlessDecks(1)" class="bg-gray-700 text-white border border-gray-600 rounded-lg px-3 text-sm">
-                        <option value="date">日期</option>
-                        <option value="placement">名次</option>
-                        <option value="fetched">已同步</option>
-                        <option value="player">玩家</option>
-                    </select>
-                    <button @click="searchLimitlessDecks(1)" class="bg-yellow-600 hover:bg-yellow-500 text-white px-4 py-2 rounded-lg font-bold text-sm"><span class="ms mr-1" aria-hidden="true">refresh</span>搜尋</button>
-                    <button @click="setLimitlessMobileTab('field'); loadLimitlessField()" class="bg-gray-700 hover:bg-gray-600 text-white px-4 py-2 rounded-lg font-bold text-sm" :class="limitlessMobileTab === 'field' ? 'ring-2 ring-yellow-500' : ''"><span class="ms mr-1" aria-hidden="true">pie_chart</span>30日 Meta</button>
-                </div>
-                <button @click="showLimitlessDeckLibrary = false" class="hidden lg:block text-gray-400 hover:text-white"><span class="ms ms-lg" aria-hidden="true">close</span></button>
-            </div>
-
-            <div v-if="limitlessError && limitlessMobileTab !== 'field'" role="alert" class="bg-red-950 p-3 text-red-200 text-sm">[[ limitlessError ]] <button @click="searchLimitlessTournaments(limitlessTournamentPage)" class="underline">重新載入</button></div>
-            <div v-if="fieldError && limitlessMobileTab === 'field'" role="alert" class="bg-red-950 p-3 text-red-200 text-sm">[[ fieldError ]] <button @click="loadLimitlessField" class="underline">重試</button></div>
-            <div class="flex-1 overflow-hidden" :class="limitlessMobileTab === 'field' ? 'flex flex-col' : 'flex flex-col xl:grid xl:grid-cols-[300px_360px_1fr]'">
-                <!-- 手機版分步瀏覽 tab（桌面 xl 以上隱藏，三欄並排） -->
-                <div class="xl:hidden flex border-b border-gray-700 bg-gray-800 shrink-0">
-                    <button @click="setLimitlessMobileTab('field'); loadLimitlessField()" class="flex-1 py-3 text-xs font-bold transition" :class="limitlessMobileTab === 'field' ? 'bg-yellow-600 text-white' : 'text-gray-400'">
-                        <span class="ms mr-1" aria-hidden="true">pie_chart</span>Meta
-                    </button>
-                    <button @click="setLimitlessMobileTab('tournaments')" class="flex-1 py-3 text-xs font-bold transition" :class="limitlessMobileTab === 'tournaments' ? 'bg-yellow-600 text-white' : 'text-gray-400'">
-                        <span class="ms mr-1" aria-hidden="true">emoji_events</span>比賽<span v-if="limitlessTournaments.length" class="ml-1 opacity-80">([[ limitlessTournaments.length ]])</span>
-                    </button>
-                    <button @click="setLimitlessMobileTab('decks')" class="flex-1 py-3 text-xs font-bold transition" :class="limitlessMobileTab === 'decks' ? 'bg-yellow-600 text-white' : 'text-gray-400'">
-                        <span class="ms mr-1" aria-hidden="true">list</span>牌組<span v-if="limitlessDecks.length" class="ml-1 opacity-80">([[ limitlessDecks.length ]])</span>
-                    </button>
-                    <button @click="setLimitlessMobileTab('detail')" class="flex-1 py-3 text-xs font-bold transition" :class="limitlessMobileTab === 'detail' ? 'bg-yellow-600 text-white' : 'text-gray-400'">
-                        <span class="ms mr-1" aria-hidden="true">checklist</span>牌表
-                    </button>
-                </div>
-                <div class="overflow-y-auto custom-scroll p-4 lg:p-6 flex-1 min-h-0" :class="limitlessMobileTab === 'field' ? 'flex flex-col' : 'hidden'">
-                    <div v-if="limitlessFieldLoading" class="text-center mt-16 text-yellow-400"><span class="ms animate-spin ms-3x" aria-hidden="true">progress_activity</span><p class="mt-4">正在統計近 30 日 Limitless...</p></div>
-                    <div v-else-if="!limitlessField" class="text-center mt-16 text-gray-500">未有 Meta 資料</div>
-                    <div v-else class="space-y-6">
-                        <div class="flex flex-wrap items-end justify-between gap-3">
-                            <div>
-                                <h3 class="text-xl font-bold text-white">近 [[ limitlessField.window.days ]] 日 Standard 場地</h3>
-                                <p class="text-xs text-gray-400 mt-1">[[ limitlessField.window.from ]] → [[ limitlessField.window.to ]] · 標題用牌表組合修正，唔再盲信 Limitless 名</p>
-                            </div>
-                            <button @click="loadLimitlessField()" class="text-sm text-yellow-400 hover:text-yellow-300">重新統計</button>
-                        </div>
-                        <div class="grid grid-cols-2 lg:grid-cols-4 gap-3">
-                            <div class="bg-gray-800 border border-gray-700 rounded-xl p-4"><div class="text-xs text-gray-500">比賽</div><div class="text-2xl font-bold text-white">[[ limitlessField.tournaments.count ]]</div></div>
-                            <div class="bg-gray-800 border border-gray-700 rounded-xl p-4"><div class="text-xs text-gray-500">已索引牌組</div><div class="text-2xl font-bold text-white">[[ limitlessField.decks ]]</div></div>
-                            <div class="bg-gray-800 border border-gray-700 rounded-xl p-4"><div class="text-xs text-gray-500">賽事人次加總</div><div class="text-2xl font-bold text-white">[[ limitlessField.tournaments.total_players ]]</div></div>
-                            <div class="bg-gray-800 border border-gray-700 rounded-xl p-4"><div class="text-xs text-gray-500">中位人數</div><div class="text-2xl font-bold text-white">[[ limitlessField.tournaments.median_players ]]</div></div>
-                        </div>
-                        <div class="grid grid-cols-1 lg:grid-cols-[280px_1fr] gap-4 lg:gap-6">
-                            <div class="bg-gray-800 border border-gray-700 rounded-xl p-4 flex flex-col items-center">
-                                <div class="w-40 h-40 sm:w-52 sm:h-52 rounded-full border-4 border-gray-900" :style="{ background: limitlessPieGradient }"></div>
-                                <p class="text-xs text-gray-500 mt-3">組合佔比（前 8 + 其他）</p>
-                            </div>
-                            <div class="space-y-2">
-                                <div v-for="slice in limitlessPieSlices" :key="slice.key" class="flex items-center justify-between bg-gray-800 border border-gray-700 rounded-lg px-3 py-2">
-                                    <div class="flex items-center gap-2 min-w-0"><span class="w-3 h-3 rounded-sm shrink-0" :style="{ background: slice.color }"></span><span class="text-sm text-white truncate">[[ slice.label ]]</span></div>
-                                    <div class="text-sm font-mono text-yellow-400 shrink-0">[[ slice.share_pct ]] · [[ slice.n ]]</div>
-                                </div>
-                            </div>
-                        </div>
-                        <div>
-                            <h4 class="text-sm font-bold text-gray-300 mb-2">比賽人數</h4>
-                            <div class="space-y-1 max-h-56 overflow-y-auto custom-scroll">
-                                <div v-for="t in limitlessField.tournaments.items" :key="t.tournament_id" class="flex justify-between gap-3 text-sm bg-gray-800/70 rounded px-3 py-2">
-                                    <div class="min-w-0"><div class="text-white truncate">[[ t.title ]]</div><div class="text-[11px] text-gray-500">[[ t.date ]] · [[ t.location || t.source_region ]]</div></div>
-                                    <div class="text-yellow-400 font-bold shrink-0">[[ t.players ]]人 / [[ t.decks ]]套</div>
-                                </div>
-                            </div>
-                        </div>
-                        <div>
-                            <h4 class="text-sm font-bold text-gray-300 mb-2">組合明細（牌表推斷）</h4>
-                            <div class="space-y-1 max-h-80 overflow-y-auto custom-scroll">
-                                <button v-for="row in limitlessField.combinations.slice(0, 30)" :key="row.combo_key" @click="openBriefEditor(row.combo_key, row)" class="w-full text-left grid grid-cols-1 sm:grid-cols-[1fr_auto_auto] gap-1 sm:gap-3 items-start sm:items-center bg-gray-800 border border-gray-700 hover:border-yellow-500 rounded-lg px-3 py-2">
-                                    <div class="min-w-0">
-                                        <div class="text-white truncate">[[ row.label_zh ]]</div>
-                                        <div class="text-[11px] text-gray-500 truncate">官方標題常見：[[ (row.official_titles || []).map(t => t.name).join(' / ') ]]</div>
-                                    </div>
-                                    <div class="text-yellow-400 font-mono text-sm">[[ row.share_pct ]]</div>
-                                    <div class="text-[11px]" :class="row.has_brief ? 'text-emerald-400' : 'text-gray-500'">[[ row.has_brief ? '已有 brief · 點擊編輯' : '未分析 · 點擊建立' ]]</div>
-                                </button>
-                            </div>
-                        </div>
-                    </div>
-                </div>
-                <div class="border-r border-gray-700 overflow-y-auto custom-scroll p-4 flex-1 min-h-0" :class="limitlessMobileTab === 'tournaments' ? 'flex flex-col' : (limitlessMobileTab === 'field' ? 'hidden' : 'hidden xl:flex')">
-                    <div v-if="limitlessTournamentsLoading" class="text-center mt-20 text-yellow-400"><span class="ms animate-spin ms-3x" aria-hidden="true">progress_activity</span><p class="mt-4">正在載入比賽...</p></div>
-                    <div v-else-if="limitlessTournaments.length === 0" class="text-center mt-20 text-gray-500"><span class="ms ms-3x mb-4 opacity-30" aria-hidden="true">emoji_events</span><p>沒有找到比賽</p></div>
-                    <div v-else class="space-y-2">
-                        <button v-for="t in limitlessTournaments" :key="t.tournament_id" @click="openLimitlessTournament(t.tournament_id)" class="w-full text-left bg-gray-800 hover:bg-gray-750 border border-gray-700 hover:border-yellow-500 rounded-lg p-3 transition" :class="selectedLimitlessTournament && selectedLimitlessTournament.tournament_id === t.tournament_id ? 'border-yellow-500 bg-yellow-900/10' : ''">
-                            <div class="flex justify-between gap-3">
-                                <div class="min-w-0"><div class="font-bold text-white truncate">[[ t.title || '未命名比賽' ]]</div><div class="text-xs text-gray-400 truncate">[[ t.location || '-' ]]</div></div>
-                                <div class="text-right shrink-0"><div class="text-yellow-400 font-bold text-sm">[[ t.fetched_deck_count || 0 ]]/[[ t.deck_count || 0 ]]</div><div class="text-[10px] text-gray-500 uppercase">[[ t.source_region ]]</div></div>
-                            </div>
-                            <div class="mt-2 flex flex-wrap gap-2 text-xs text-gray-400"><span><span class="ms mr-1" aria-hidden="true">calendar_month</span>[[ t.date || '-' ]]</span><span v-if="t.format"><span class="ms mr-1" aria-hidden="true">layers</span>[[ t.format ]]</span></div>
-                            <div v-if="!t.detail_synced" class="mt-2 text-[10px] text-amber-300">此比賽詳情尚未同步</div>
-                        </button>
-                    </div>
-                </div>
-
-                <div class="border-r border-gray-700 overflow-y-auto custom-scroll p-4 flex-1 min-h-0" :class="limitlessMobileTab === 'decks' ? 'flex flex-col' : (limitlessMobileTab === 'field' ? 'hidden' : 'hidden xl:flex')">
-                    <div v-if="limitlessDecksLoading" class="text-center mt-20 text-yellow-400"><span class="ms animate-spin ms-3x" aria-hidden="true">progress_activity</span><p class="mt-4">正在載入牌組...</p></div>
-                    <div v-else-if="limitlessDecks.length === 0" class="text-center mt-20 text-gray-500"><span class="ms ms-3x mb-4 opacity-30" aria-hidden="true">list</span><p>[[ selectedLimitlessTournament && !selectedLimitlessTournament.detail_synced ? '此比賽詳情尚未同步' : '此比賽沒有牌組' ]]</p></div>
-                    <div v-else class="space-y-2">
-                        <button v-for="d in limitlessDecks" :key="d.entry_id || d.deck_id" @click="openLimitlessDeck(d)" class="w-full text-left bg-gray-800 hover:bg-gray-750 border border-gray-700 hover:border-yellow-500 rounded-lg p-3 transition" :class="(selectedLimitlessEntry && d.entry_id ? selectedLimitlessEntry.entry_id === d.entry_id : (selectedLimitlessDeck && selectedLimitlessDeck.deck.deck_id === d.deck_id)) ? 'border-yellow-500 bg-yellow-900/10' : ''">
-                            <div class="flex justify-between gap-3">
-                                <div class="min-w-0"><div class="font-bold text-white truncate">[[ getLimitlessDeckName(d) ]]</div><div v-if="d.archetype_zh && d.archetype" class="text-[10px] text-gray-500 truncate">[[ d.archetype ]]</div><div class="text-xs text-gray-400 truncate">[[ d.player_name || '-' ]]</div></div>
-                                <div class="text-right shrink-0"><div class="text-yellow-400 font-bold text-sm"># [[ d.placement || '-' ]]</div><div class="text-[10px] text-gray-500 uppercase">[[ d.source_region ]]</div></div>
-                            </div>
-                            <div class="mt-2 flex flex-wrap gap-1"><span v-for="(tag, idx) in (d.tags || []).slice(0, 4)" :key="tag" class="text-[10px] px-1.5 py-0.5 bg-gray-700 text-gray-300 rounded">#[[ getLimitlessTagName(d, tag, idx) ]]</span></div>
-                        </button>
-                    </div>
-                </div>
-
-                <div class="overflow-y-auto custom-scroll p-4 lg:p-6 flex-1 min-h-0" :class="limitlessMobileTab === 'detail' ? 'flex flex-col' : (limitlessMobileTab === 'field' ? 'hidden' : 'hidden xl:flex')">
-                    <div v-if="limitlessDetailLoading" class="text-center mt-20 text-yellow-400"><span class="ms animate-spin ms-3x" aria-hidden="true">progress_activity</span><p class="mt-4">正在載入牌表...</p></div>
-                    <div v-else-if="!selectedLimitlessDeck" class="text-center mt-20 text-gray-500"><span class="ms ms-3x mb-4 opacity-30" aria-hidden="true">touch_app</span><p>請選擇一副 Limitless 牌組</p></div>
-                    <div v-else>
-                        <div class="flex flex-col md:flex-row md:items-start md:justify-between gap-4 mb-5">
-                            <div>
-                                <h3 class="text-2xl font-bold text-white">[[ getLimitlessDeckName(selectedLimitlessDeck.deck) ]]</h3>
-                                <div v-if="selectedLimitlessCombo" class="text-xs text-emerald-400 mt-1">組合推斷：[[ selectedLimitlessCombo.label_zh ]]（Limitless 原標題：[[ selectedLimitlessDeck.deck.archetype || selectedLimitlessDeck.deck.title || '-' ]]）
-                                    <button v-if="user && user.is_admin" class="ml-2 underline text-yellow-400" @click="openBriefEditor(selectedLimitlessCombo.combo_key, selectedLimitlessCombo)">編輯分析</button>
-                                </div>
-                                <div v-else-if="selectedLimitlessDeck.deck.archetype_zh && selectedLimitlessDeck.deck.archetype" class="text-xs text-gray-500 mt-1">[[ selectedLimitlessDeck.deck.archetype ]]</div>
-                                <div class="text-sm text-gray-400 mt-1">[[ selectedLimitlessDeck.deck.player_name || '-' ]] / # [[ selectedLimitlessDeck.deck.placement || '-' ]] / [[ selectedLimitlessDeck.deck.tournament_title || '-' ]]</div>
-                                <div class="text-xs text-gray-500 mt-1">[[ selectedLimitlessDeck.deck.date || '-' ]] / [[ selectedLimitlessDeck.deck.location || '-' ]]</div>
-                            </div>
-                            <div class="flex flex-wrap gap-2">
-                                <button @click="importLimitlessDeck" :disabled="limitlessImporting || limitlessCardsLoading || !!limitlessError || !isLimitlessModeAvailable(limitlessMode)" class="bg-emerald-600 hover:bg-emerald-500 disabled:opacity-60 disabled:cursor-not-allowed text-white px-3 py-2 rounded-lg font-bold text-sm"><span class="ms mr-1" aria-hidden="true">input</span>[[ limitlessImporting ? '匯入中...' : (isLimitlessModeAvailable(limitlessMode) ? '匯入中文牌組' : '沒有日文來源，無法匯入') ]]</button>
-                                <div class="flex bg-gray-800 rounded-lg border border-gray-700 p-1">
-                                    <button v-for="(label, lang) in { tw: '中文', jp: 'JP', en: 'EN' }" :key="lang"
-                                            @click="setLimitlessLang(lang)" :disabled="!hasLimitlessVersion(lang)"
-                                            class="px-3 py-1 rounded text-sm font-bold disabled:opacity-40"
-                                            :class="limitlessLang === lang ? 'bg-emerald-600 text-white' : 'text-gray-400'">[[ label ]]</button>
-                                </div>
-                                <div class="flex bg-gray-800 rounded-lg border border-gray-700 p-1">
-                                    <button v-for="(label, mode) in { normal: '一般', bling: '最高稀有度' }" :key="mode"
-                                            @click="setLimitlessMode(mode)" :disabled="!hasLimitlessPreview(mode)"
-                                            class="px-3 py-1 rounded text-sm font-bold disabled:opacity-40"
-                                            :class="limitlessMode === mode ? 'bg-yellow-600 text-white' : 'text-gray-400'">[[ label ]]</button>
-                                </div>
-                                <p class="w-full text-xs text-gray-400">語言只供預覽；匯入時會重新核對所選版本的中文印刷。</p>
-                            </div>
-                        </div>
-
-                        <div v-if="limitlessCardsLoading" class="bg-gray-800 border border-gray-700 rounded-lg p-8 text-center text-yellow-400"><span class="ms animate-spin mr-2" aria-hidden="true">progress_activity</span>正在載入卡牌...</div>
-                        <div v-else-if="getLimitlessCards().length === 0" class="bg-gray-800 border border-gray-700 rounded-lg p-8 text-center text-gray-500">這個版本的牌表尚未同步。</div>
-                        <div v-else class="space-y-6">
-                            <div v-for="section in ['pokemon','trainer','energy','unknown']" :key="section" v-show="getLimitlessSectionCards(section).length">
-                                <h4 class="text-xs uppercase tracking-wider text-gray-500 font-bold mb-3 border-b border-gray-700 pb-1">[[ getLimitlessSectionName(section) ]] ([[ getLimitlessSectionCount(section) ]])</h4>
-                                <div class="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-2">
-                                    <div v-for="card in getLimitlessSectionCards(section)" :key="card.id || (card.line_order + card.card_name)" class="bg-gray-800 border border-gray-700 rounded-lg p-2 flex gap-3 min-h-[76px]">
-                                        <div class="w-12 h-[67px] bg-gray-900 rounded overflow-hidden shrink-0 flex items-center justify-center"><img v-if="card.image_url || card.limitless_image_url" :src="card.image_url || card.limitless_image_url" class="w-full h-full object-cover" @error="$event.target.style.display='none'"><span v-else class="text-xs text-gray-600">Text</span></div>
-                                        <div class="min-w-0 flex-1"><div class="flex items-start justify-between gap-2"><div class="font-bold text-white text-sm leading-tight truncate">[[ card.card_name || card.name ]]</div><div class="text-yellow-400 font-bold">x[[ card.count ]]</div></div><div class="text-xs text-gray-400 mt-1 font-mono">[[ card.set_code ]] [[ card.set_number ]]</div><div v-if="card.jp_set_code" class="text-[10px] text-gray-500 mt-1 font-mono">JP [[ card.jp_set_code ]] [[ card.jp_set_number ]]</div><div v-if="card.missing" class="text-[10px] text-red-400 mt-1">中文牌庫缺卡</div></div>
-                                    </div>
-                                </div>
-                            </div>
-                        </div>
-                    </div>
-                </div>
-            </div>
-
-            <div class="p-3 border-t border-gray-700 bg-gray-800 flex justify-center items-center gap-3 text-sm" v-show="limitlessMobileTab !== 'field'"><button @click="prevLimitlessPage" :disabled="limitlessTournamentPage <= 1" class="px-3 py-2 bg-gray-700 rounded text-white disabled:opacity-50 hover:bg-gray-600">上一頁</button><span class="text-gray-300">[[ limitlessTournamentPage ]] / [[ limitlessTournamentTotalPages ]]</span><button @click="nextLimitlessPage" :disabled="limitlessTournamentPage >= limitlessTournamentTotalPages" class="px-3 py-2 bg-gray-700 rounded text-white disabled:opacity-50 hover:bg-gray-600">下一頁</button></div>
-
-            <div v-if="showBriefEditor" class="absolute inset-0 z-20 bg-black/80 flex items-end sm:items-center justify-center p-0 sm:p-6">
-                <div class="bg-gray-900 border border-gray-700 rounded-t-2xl sm:rounded-2xl w-full max-w-3xl max-h-[92vh] flex flex-col overflow-hidden">
-                    <div class="p-3 sm:p-4 border-b border-gray-700 flex items-center justify-between gap-3">
-                        <div class="min-w-0">
-                            <h3 class="text-lg font-bold text-white truncate">分析編輯 · [[ (editingBrief && editingBrief.label_zh) || '' ]]</h3>
-                            <p class="text-[11px] text-gray-500 truncate">[[ editingBrief && editingBrief.combo_key ]]</p>
-                        </div>
-                        <button @click="closeBriefEditor" class="text-gray-400 hover:text-white p-2"><span class="ms" aria-hidden="true">close</span></button>
-                    </div>
-                    <div class="flex-1 overflow-y-auto p-3 sm:p-4 space-y-3 custom-scroll">
-                        <label class="block text-xs text-gray-400">顯示名稱
-                            <input v-model="briefDraft.label_zh" class="mt-1 w-full bg-gray-800 text-white border border-gray-600 rounded-lg px-3 py-2">
-                        </label>
-                        <label class="block text-xs text-gray-400">角色分類（主打手／工具寵／引擎／tech）
-                            <textarea v-model="briefDraft.roles_text" rows="4" class="mt-1 w-full bg-gray-800 text-white border border-gray-600 rounded-lg px-3 py-2 text-sm"></textarea>
-                        </label>
-                        <label class="block text-xs text-gray-400">牌組打法
-                            <textarea v-model="briefDraft.gameplan" rows="4" class="mt-1 w-full bg-gray-800 text-white border border-gray-600 rounded-lg px-3 py-2 text-sm"></textarea>
-                        </label>
-                        <label class="block text-xs text-gray-400">牌組優勢（一行一點）
-                            <textarea v-model="briefDraft.advantages_text" rows="3" class="mt-1 w-full bg-gray-800 text-white border border-gray-600 rounded-lg px-3 py-2 text-sm"></textarea>
-                        </label>
-                        <label class="block text-xs text-gray-400">牌組弱點（一行一點）
-                            <textarea v-model="briefDraft.weaknesses_text" rows="3" class="mt-1 w-full bg-gray-800 text-white border border-gray-600 rounded-lg px-3 py-2 text-sm"></textarea>
-                        </label>
-                        <label class="block text-xs text-gray-400">各怪物斬殺線
-                            <textarea v-model="briefDraft.kill_lines_text" rows="5" class="mt-1 w-full bg-gray-800 text-white border border-gray-600 rounded-lg px-3 py-2 text-sm font-mono"></textarea>
-                        </label>
-                        <label class="block text-xs text-gray-400">節奏／展開（tempo）
-                            <textarea v-model="briefDraft.tempo_note" rows="2" class="mt-1 w-full bg-gray-800 text-white border border-gray-600 rounded-lg px-3 py-2 text-sm"></textarea>
-                        </label>
-                        <label class="block text-xs text-gray-400">寶可夢特性／招式目錄
-                            <textarea v-model="briefDraft.combo_lines_text" rows="12" class="mt-1 w-full bg-gray-800 text-white border border-gray-600 rounded-lg px-3 py-2 text-sm font-mono" placeholder="多龍巴魯托　HP180&#10;  招式1 … 傷害70&#10;  招式2 … 傷害200：穿備戰60"></textarea>
-                        </label>
-                        <label class="block text-xs text-gray-400">規則盒／quirks
-                            <textarea v-model="briefDraft.quirks_text" rows="3" class="mt-1 w-full bg-gray-800 text-white border border-gray-600 rounded-lg px-3 py-2 text-sm"></textarea>
-                        </label>
-                        <label class="block text-xs text-gray-400">備註
-                            <textarea v-model="briefDraft.note" rows="2" class="mt-1 w-full bg-gray-800 text-white border border-gray-600 rounded-lg px-3 py-2 text-sm"></textarea>
-                        </label>
-                        <div class="bg-gray-800 border border-gray-700 rounded-xl p-3">
-                            <div class="text-xs font-bold text-gray-300 mb-2">同 AI 對話修正</div>
-                            <div class="space-y-2 max-h-56 overflow-y-auto custom-scroll mb-2">
-                                <div v-if="!briefChatLog.length" class="text-xs text-gray-500">例如：「330 唔應該算入夜巡靈，改返印刷 200」</div>
-                                <div v-for="(msg, idx) in briefChatLog" :key="idx" class="text-xs sm:text-sm whitespace-pre-wrap break-words" :class="msg.role === 'user' ? 'text-yellow-300' : (msg.error ? 'text-red-300' : 'text-gray-200')">
-                                    [[ msg.role === 'user' ? '你：' : 'AI：' ]][[ msg.text ]]
-                                    <pre v-if="msg.raw" class="mt-1 text-[10px] leading-snug text-gray-500 bg-black/40 rounded p-2 overflow-x-auto custom-scroll">[[ msg.raw ]]</pre>
-                                </div>
-                            </div>
-                            <div class="flex gap-2">
-                                <input v-model="briefChatInput" @keyup.enter="sendBriefRevision" class="flex-1 bg-gray-900 text-white border border-gray-600 rounded-lg px-3 py-2 text-sm" placeholder="話俾 AI 知要改咩">
-                                <button @click="sendBriefRevision" :disabled="briefRevising" class="bg-yellow-600 hover:bg-yellow-500 disabled:opacity-60 text-white px-3 py-2 rounded-lg text-sm font-bold">[[ briefRevising ? '…' : '修正' ]]</button>
-                            </div>
-                            <button type="button" @click="annotateOpenBrief" :disabled="briefRevising" class="mt-2 bg-sky-700 hover:bg-sky-600 disabled:opacity-60 text-white px-3 py-2 rounded-lg text-sm font-bold">[[ briefRevising ? '整理中…' : '用目錄重新 AI 整理打法／優缺／斬殺線' ]]</button>
-                            <p class="text-[11px] text-gray-500 mt-2">跑 brief 之後 AI 會自動整理呢四欄。唔滿意可以再撳上面或者人手改完儲存。</p>
-                        </div>
-                    </div>
-                    <div class="p-3 sm:p-4 border-t border-gray-700 flex flex-col-reverse sm:flex-row gap-2 sm:justify-end">
-                        <button @click="closeBriefEditor" class="px-4 py-2 rounded-lg bg-gray-700 text-white">關閉</button>
-                        <button v-if="user && user.is_admin" @click="saveBriefEditor" :disabled="briefSaving" class="px-4 py-2 rounded-lg bg-emerald-600 text-white font-bold">[[ briefSaving ? '儲存中…' : '儲存人手修改' ]]</button>
-                        <p v-else class="text-xs text-gray-500 self-center">登入管理員先可以儲存。</p>
-                    </div>
-                </div>
-            </div>
-
-        </div>
-    </div>
-
-
-
-    <div v-if="showJpDeckLibrary" class="fixed inset-0 z-[60] flex items-center justify-center bg-black bg-opacity-95 backdrop-blur p-0 sm:p-4">
-        <div class="modal-panel bg-gray-900 rounded-none sm:rounded-2xl w-full max-w-6xl h-full flex flex-col border-0 sm:border border-gray-700 shadow-2xl relative overflow-hidden">
-            <div class="p-3 sm:p-4 border-b border-gray-700 flex flex-col sm:flex-row sm:justify-between sm:items-center bg-gray-800 gap-2 sm:gap-4">
-                <div class="flex items-center justify-between gap-3">
-                <h2 class="text-lg sm:text-2xl font-bold text-white whitespace-nowrap">
-                    <span class="ms mr-2 text-red-400" aria-hidden="true">temple_buddhist</span>日本大賽牌組
-                </h2>
-                <button @click="showJpDeckLibrary = false" class="sm:hidden text-gray-400 hover:text-white p-2"><span class="ms ms-lg" aria-hidden="true">close</span></button>
-                </div>
-                <div class="flex-1 max-w-xl flex gap-2">
-                    <div class="relative flex-1">
-                        <input v-model="jpDeckSearchQuery"
-                               type="search"
-                               enterkeyhint="search"
-                               inputmode="search"
-                               @keydown.enter.prevent="searchJpDecks(1)"
-                               class="w-full bg-gray-700 text-white border border-gray-600 rounded-full py-2 pl-10 pr-4 focus:outline-none focus:ring-2 focus:ring-red-500 transition"
-                               placeholder="多詞搜索：長耳兔 雪妖女">
-                        <span class="absolute inset-y-0 left-0 flex items-center pl-3 text-gray-400">
-                            <span class="ms" aria-hidden="true">search</span>
-                        </span>
-                    </div>
-                    <button type="button" @click="searchJpDecks(1)" class="shrink-0 bg-red-600 hover:bg-red-500 text-white px-3 sm:px-4 py-2 rounded-lg font-bold text-sm">
-                        <span class="ms mr-1" aria-hidden="true">search</span>搜尋
-                    </button>
-                    <select v-model="jpDeckSortMode" @change="searchJpDecks(1)" class="bg-gray-700 text-white border border-gray-600 rounded-lg px-2 text-xs md:text-sm focus:outline-none focus:border-red-500">
-                        <option value="match_count">關聯度優先</option>
-                        <option value="date">日期優先</option>
-                    </select>
-                </div>
-                <button @click="showJpDeckLibrary = false" class="hidden sm:block text-gray-400 hover:text-white">
-                    <span class="ms ms-2x" aria-hidden="true">close</span>
-                </button>
-            </div>
-
-            <div class="flex-1 overflow-y-auto p-3 sm:p-6 bg-grid custom-scroll">
-                <div v-if="jpDecksLoading" class="text-center mt-20 text-red-400">
-                    <span class="ms animate-spin ms-3x" aria-hidden="true">progress_activity</span>
-                    <p class="mt-4">正在從日本數據庫載入...</p>
-                </div>
-                <div v-else-if="jpError" role="alert" class="mt-12 text-center text-red-300">[[ jpError ]] <button @click="searchJpDecks(jpDeckPage)" class="underline">重試</button></div>
-                <div v-else-if="jpDecks.length === 0" class="text-center mt-20 text-gray-500">
-                    <p class="text-xl">[[ jpSuggestion ? jpSuggestion.message : '沒有找到相關牌組' ]]</p>
-                    <div v-if="jpSuggestion" class="mt-4 flex flex-wrap gap-2 justify-center">
-                        <button v-for="t in jpSuggestion.terms" :key="t"
-                                @click="jpDeckSearchQuery = t; searchJpDecks(1)"
-                                class="px-4 py-2 bg-gray-700 hover:bg-red-600 text-gray-300 hover:text-white rounded-full text-sm transition">
-                            <span class="ms mr-1" aria-hidden="true">search</span> 試試「[[ t ]]」
-                        </button>
-                    </div>
-                </div>
-                <div v-else class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-3 sm:gap-6">
-                    <div v-for="d in jpDecks" :key="d.code"
-                         class="bg-gray-800 rounded-lg border border-gray-700 hover:border-red-500 transition-all hover:shadow-xl group flex flex-col overflow-hidden">
-
-                        <div class="aspect-[16/9] sm:aspect-video w-full bg-gray-900 relative overflow-hidden cursor-pointer group/img"
-                            @click="openJpPreview(d.image)">
-                            <img v-if="d.image" :src="d.image" class="object-cover w-full h-full opacity-80 group-hover/img:opacity-100 transition">
-                            <div v-else class="flex items-center justify-center w-full h-full text-gray-600">
-                                <span class="ms ms-2x" aria-hidden="true">image</span>
-                            </div>
-                            <div class="absolute top-2 right-2 bg-black/70 px-2 py-1 rounded text-xs text-white font-mono">
-                                [[ d.code ]]
-                            </div>
-                        </div>
-
-                        <div class="p-4 flex-1 flex flex-col">
-                            <h3 class="font-bold text-sm text-white mb-2 line-clamp-2 min-h-[2.5em]" :title="d.title">[[ d.title ]]</h3>
-
-                            <div class="flex flex-wrap gap-1 mb-3">
-                                <span v-for="tag in (d.tags || []).slice(0, 3)" :key="tag"
-                                    @click.stop="searchTag(tag)"
-                                    class="text-[10px] px-1.5 py-0.5 bg-gray-700 text-gray-300 rounded cursor-pointer hover:bg-blue-600 hover:text-white transition select-none">
-                                    #[[ tag ]]
-                                </span>
-                            </div>
-
-                            <div class="text-xs text-gray-500 mb-4 mt-auto">
-                                <span class="ms mr-1" aria-hidden="true">calendar_month</span> [[ d.date ]]
-                            </div>
-
-                            <button @click="loadJpDeck(d.code)"
-                                    class="w-full bg-red-600 hover:bg-red-500 text-white py-3 sm:py-2 rounded font-bold transition text-base">
-                                <span class="ms mr-2" aria-hidden="true">download</span> 載入牌組
-                            </button>
-                        </div>
-                    </div>
-                </div>
-            </div>
-
-            <div class="p-3 sm:p-4 border-t border-gray-700 bg-gray-800 flex justify-center items-center gap-3">
-                <button @click="prevJpPage" :disabled="jpDeckPage <= 1"
-                        class="px-3 sm:px-4 py-2 bg-gray-700 rounded text-white disabled:opacity-50 disabled:cursor-not-allowed hover:bg-gray-600">
-                    上一頁
-                </button>
-                <span class="text-gray-300 text-sm">[[ jpDeckPage ]] / [[ jpDeckTotalPages ]]</span>
-                <button @click="nextJpPage" :disabled="jpDeckPage >= jpDeckTotalPages"
-                        class="px-3 sm:px-4 py-2 bg-gray-700 rounded text-white disabled:opacity-50 disabled:cursor-not-allowed hover:bg-gray-600">
-                    下一頁
-                </button>
-            </div>
-        </div>
-    </div>
-
-
-
-    <div v-if="showJpPreviewModal"
-         class="fixed inset-0 z-[100] flex items-center justify-center bg-black bg-opacity-95 backdrop-blur p-4"
-         @click="showJpPreviewModal = false">
-        <div class="modal-panel relative max-w-full max-h-full flex justify-center items-center">
-            <img :src="currentJpPreviewImage"
-                 class="max-w-full max-h-[90vh] object-contain rounded-lg shadow-2xl border border-gray-700"
-                 @click.stop> <button class="absolute top-4 right-4 text-gray-400 hover:text-white bg-gray-800/50 rounded-full p-2 transition"
-                    @click="showJpPreviewModal = false">
-                <span class="ms ms-lg" aria-hidden="true">close</span>
-            </button>
-        </div>
-    </div>
-
-<!-- 全部來源共用暫存、選圖、確認及取消。取消後可返回原本的選手或搜尋結果。 -->
-<div v-if="showImportModal" class="fixed inset-0 z-[105] flex items-center justify-center bg-black/90 backdrop-blur p-3"
-     role="dialog" aria-modal="true" aria-labelledby="io-import-title" @keydown.esc.stop="cancelImport">
-    <div class="modal-panel bg-gray-900 rounded-xl w-full max-w-2xl border border-gray-700 max-h-[92vh] flex flex-col overflow-hidden text-gray-200">
-        <div class="px-5 py-4 border-b border-gray-700 bg-gray-800 flex justify-between items-center gap-3">
-            <h2 id="io-import-title" class="text-xl font-bold text-white">
-                <span class="ms mr-2 text-emerald-400" aria-hidden="true">input</span>
-                [[ importMissingNotice ? '確認匯入' : conflictQueue.length ? '請選擇卡片版本' : '匯入牌組' ]]
+<!-- 各來源共用同一暫存及確認步驟。關閉只會撤銷本次匯入。 -->
+<div v-if="showImportModal" data-layer="匯入牌組" class="transfer fixed inset-0 z-[105] flex items-center justify-center"
+     :style="importViewport" role="dialog" aria-modal="true" aria-labelledby="io-import-title"
+     @keydown.esc.stop="!$event.isComposing && cancelImport()">
+    <div class="modal-panel flex flex-col overflow-hidden">
+        <div class="transfer-head">
+            <h2 id="io-import-title" tabindex="-1"><span class="ms" aria-hidden="true">login</span>
+                [[ importMissingNotice ? '確認匯入' : conflictQueue.length ? '選擇卡圖' : '匯入牌組' ]]
             </h2>
-            <button type="button" @click="cancelImport" aria-label="取消匯入" class="p-1 text-gray-400 hover:text-white"><span class="ms" aria-hidden="true">close</span></button>
+            <button data-dismiss type="button" @click="cancelImport" aria-label="取消匯入" class="icon-btn"><span class="ms" aria-hidden="true">close</span></button>
         </div>
-        <div class="overflow-y-auto custom-scroll p-4 sm:p-5 space-y-4 min-h-0">
-            <div v-if="isImporting" role="status" class="py-8 text-amber-300 text-center break-words">
-                <span class="ms animate-spin mr-2" aria-hidden="true">progress_activity</span>[[ importStatus ]]
+        <ol class="import-progress" aria-label="匯入步驟">
+            <li v-for="(name, step) in ['選擇來源','核對印刷','確認匯入']" :key="name"
+                :aria-current="(importMissingNotice ? 2 : isImporting || conflictQueue.length ? 1 : 0) === step ? 'step' : null">
+                <b>[[ step + 1 ]]</b> [[ name ]]
+            </li>
+        </ol>
+        <div class="transfer-body overflow-y-auto min-h-0">
+            <p v-if="importError" role="alert" tabindex="-1" class="transfer-issue">
+                <span class="ms" aria-hidden="true">error</span><span>[[ importError ]]</span>
+            </p>
+            <dl v-if="importView && (!importFromForm || !importView.failed)" class="transfer-route">
+                <dt>來源</dt>
+                <dd><bdi>[[ importView.origin || '外部牌表' ]]</bdi><span v-if="importMissingNotice && importMode !== 'new'"> · [[ importMissingNotice.title ]]</span></dd>
+                <dt>匯入至</dt>
+                <dd><strong>[[ importView.target ]]<template v-if="importMissingNotice && importMode === 'new'">「[[ importMissingNotice.title ]]」</template></strong>
+                    <span v-if="importMissingNotice && importMode !== 'new'"> · [[ importMissingNotice.previous ]] → [[ (importMode === 'append' ? importMissingNotice.previous : 0) + importMissingNotice.total ]] 張</span>
+                </dd>
+            </dl>
+            <div v-if="isImporting" class="transfer-loading" role="status">
+                <span class="ms animate-spin" aria-hidden="true">progress_activity</span>
+                <p>[[ importStatus ]]</p>
+                <p class="transfer-hint">[[ importView.slow ? '回應較慢，仍在等候。可以停止後重試。' : '確認前不會改動任何分頁。' ]]</p>
             </div>
             <template v-else-if="conflictQueue.length">
-                <div class="text-sm">
-                    <p class="text-gray-400 mb-1">還有 [[ conflictQueue.length ]] 行待核對。相近名稱未必是同一張卡。</p>
-                    <p class="font-bold text-white break-words">[[ conflictQueue[0].name ]] × [[ conflictQueue[0].count ]]</p>
+                <div class="transfer-question" aria-live="polite" :key="conflictQueue[0].index">
+                    <p class="transfer-hint">第 [[ conflictQueue[0].lineNumber ]] 行 · 尚有 [[ conflictQueue.length ]] 行待選</p>
+                    <h3>[[ conflictQueue[0].name ]] × [[ conflictQueue[0].count ]]</h3>
+                    <p v-if="conflictQueue[0].similar" class="transfer-caution">只有相近卡名。請核對卡名及編號，不確定可保留為未解。</p>
+                    <p v-else>請選擇這一行的印刷版本。[[ conflictQueue[0].count > 1 ? '這行的卡會用同一款卡圖。' : '' ]]</p>
+                    <p v-if="conflictQueue[0].limited" class="transfer-caution">搜尋結果可能不齊全。找不到原圖時，可返回輸入精確 ID。</p>
                 </div>
-                <div class="grid grid-cols-2 sm:grid-cols-3 gap-3">
+                <div class="transfer-options">
                     <button v-for="match in conflictQueue[0].matches" :key="conflictQueue[0].index + ':' + importPrintingId(match)"
-                            @click="resolveConflict(conflictQueue[0], match)" class="rounded-lg bg-gray-800 p-2 hover:ring-2 ring-blue-500">
-                        <img v-if="match.image_url" :src="match.image_url" class="w-full object-contain" style="aspect-ratio: 2.5 / 3.5;" loading="lazy" @error="handleImageError">
-                        <div class="mt-1 text-sm break-words">[[ match.name || match.card_name ]]</div>
-                        <div class="text-xs font-mono text-blue-300 break-all">[[ match.set_code ]] [[ match.set_number ]] · [[ importPrintingId(match) ]]</div>
+                            type="button" @click="resolveConflict(conflictQueue[0], match)">
+                        <span class="transfer-art">
+                            <img v-if="importArt(match, true)" :src="importArt(match, true)" loading="lazy" alt="" @error="$event.target.hidden = true">
+                            <span>暫無卡圖</span>
+                        </span>
+                        <strong>[[ match.name || match.card_name ]]</strong>
+                        <span v-if="match.set_code || match.set_number">[[ match.set_code ]] [[ match.set_number ]]</span>
+                        <span class="transfer-id">[[ importPrintingId(match) ]]</span>
                     </button>
                 </div>
             </template>
             <template v-else-if="importMissingNotice">
-                <div>
-                    <p class="font-bold text-white break-words">[[ importMissingNotice.title ]]</p>
-                    <p v-if="importMissingNotice.origin" class="text-xs text-gray-400 break-words mt-1">[[ importMissingNotice.origin ]]</p>
-                    <p class="text-sm text-blue-300 mt-1 break-words">目標：[[ importMissingNotice.target ]]</p>
-                </div>
-                <div class="grid grid-cols-3 gap-2 text-xs">
-                    <div class="rounded-lg bg-gray-800 p-3">原表<span class="block mt-1 font-mono text-lg">[[ importMissingNotice.total ]] 張</span></div>
-                    <div class="rounded-lg bg-gray-800 p-3">有印刷 ID<span class="block mt-1 font-mono text-lg text-emerald-300">[[ importMissingNotice.importedCount ]] 張</span></div>
-                    <div class="rounded-lg bg-gray-800 p-3">未解<span class="block mt-1 font-mono text-lg text-amber-300">[[ importMissingNotice.missingCount ]] 張</span></div>
-                </div>
-                <div v-if="importMissingNotice.missingCount" class="rounded-lg bg-amber-950/40 border border-amber-800 p-3 text-sm text-amber-200">
-                    <p class="font-bold mb-1">未解行會隨草稿保留，不會當作已配對卡片。</p>
-                    <p v-for="(row, i) in importMissingNotice.missing" :key="i" class="break-words">[[ row.name ]] × [[ row.qty ]]　[[ row.code ]] [[ row.reason ]]</p>
-                </div>
-                <div v-if="importMissingNotice.warnings.length" class="rounded-lg bg-gray-800 px-3 py-2 text-xs text-amber-200 space-y-1">
-                    <p v-for="(message, i) in importMissingNotice.warnings" :key="i" class="break-words">[[ message ]]</p>
-                </div>
-                <p class="text-xs text-gray-400">只匯入為草稿。上述牌表[[ importMissingNotice.valid ? '通過標準賽核對' : '未通過標準賽核對或仍待核實' ]]，追加時會再檢查目標分頁的張數限制。</p>
-                <ol class="divide-y divide-gray-800 text-sm">
-                    <li v-for="(row, i) in importMissingNotice.lines" :key="i" class="flex items-center gap-3 py-1.5">
-                        <div class="min-w-0 flex-1 break-words">[[ row.name ]] <span class="font-mono text-xs text-gray-400 break-all">[[ row.printingId ]]</span></div>
-                        <span class="font-mono shrink-0 text-emerald-300">× [[ row.qty ]]</span>
-                    </li>
-                </ol>
+                <dl class="transfer-totals" aria-label="來源張數">
+                    <div><dt>原表</dt><dd>[[ importMissingNotice.total ]] 張</dd></div>
+                    <div><dt>有印刷 ID</dt><dd>[[ importMissingNotice.importedCount ]] 張</dd></div>
+                    <div><dt>未配對</dt><dd :class="{ 'transfer-caution': importMissingNotice.missingCount }">[[ importMissingNotice.missingCount ]] 張</dd></div>
+                </dl>
+                <p v-if="importMode !== 'new'" :class="importMode === 'replace' ? 'transfer-caution' : 'transfer-hint'">
+                    [[ importMode === 'replace' ? '會取代原有卡片及未解行，保留分頁名稱及賽制。' : '保留原有卡片，按原表次序加入。' ]]可一次復原。<template v-if="activeDeckTab?.workspaceItemId">變更會同步至工作區。</template>
+                    <template v-if="importMode === 'replace' && importMissingNotice.needsClear">編輯器會再問是否清空原牌組，取消就不會替換。</template>
+                </p>
+                <p v-else-if="importMissingNotice.source === 'public'" class="transfer-hint">只會建立獨立草稿，不會沿用原有分享設定。</p>
+                <section v-if="importMissingNotice.missingCount" class="transfer-missing">
+                    <h3>保留未解行</h3>
+                    <p>會連同原文及張數一併匯入，不會代選卡圖。</p>
+                    <ul>
+                        <li v-for="(row, i) in importMissingNotice.missing.slice(0, importMissingNotice.visibleMissing)" :key="i">
+                            <div>[[ row.name ]] <span class="transfer-hint">[[ row.code ]] [[ row.reason === 'not_found' ? '找不到相符的印刷' : row.reason ]]</span></div>
+                            <strong>× [[ row.qty ]]</strong>
+                        </li>
+                    </ul>
+                    <button type="button" v-if="importMissingNotice.visibleMissing < importMissingNotice.missing.length" class="btn" @click="importMissingNotice.visibleMissing += 60">顯示更多未解行</button>
+                </section>
+                <section class="transfer-check">
+                    <h3>[[ importMissingNotice.valid ? '原表通過標準賽核對' : '原表未通過標準賽核對或仍待核實' ]]</h3>
+                    <p class="transfer-hint" v-if="!importMissingNotice.valid">仍可匯入為草稿，並非發佈牌組。</p>
+                    <p v-for="(message, i) in importMissingNotice.warnings.slice(0, importMissingNotice.visibleWarnings)" :key="i">[[ message ]]</p>
+                    <button type="button" v-if="importMissingNotice.visibleWarnings < importMissingNotice.warnings.length" class="btn" @click="importMissingNotice.visibleWarnings += 30">顯示更多提示</button>
+                    <button type="button" v-if="importMissingNotice.retryCheck" class="btn outline" @click="retryImport"><span class="ms" aria-hidden="true">refresh</span>重新核對</button>
+                </section>
+                <section v-if="importMissingNotice.lines.length" class="transfer-lines">
+                    <h3>印刷明細</h3>
+                    <ol>
+                        <li v-for="(row, i) in importMissingNotice.lines.slice(0, importMissingNotice.visibleLines)" :key="i">
+                            <span class="transfer-art" aria-hidden="true">
+                                <img v-if="row.image" :src="row.image" loading="lazy" alt="" @error="$event.target.hidden = true">
+                                <span class="ms">image_not_supported</span>
+                            </span>
+                            <div>[[ row.name ]] <span v-if="row.unverified" class="transfer-caution">待核</span><span class="transfer-id">[[ row.printingId ]]</span></div>
+                            <strong>× [[ row.qty ]]</strong>
+                        </li>
+                    </ol>
+                    <button type="button" v-if="importMissingNotice.visibleLines < importMissingNotice.lines.length" class="btn" @click="importMissingNotice.visibleLines += 60">顯示更多印刷</button>
+                </section>
             </template>
             <template v-else-if="importFromForm">
-                <label class="block text-sm">來源
-                    <select v-model="importFormat" @change="importError = ''; importText = ''; importIntoNewTab = true" class="block w-full mt-1 bg-gray-800 border border-gray-600 rounded-lg px-3 py-2">
-                        <option value="text">文字列表 / 精確 ID</option>
-                        <option value="json">JSON 檔案或文字</option>
-                        <option value="share">六位分享碼</option>
-                        <option value="japanese">日本牌組碼</option>
-                    </select>
-                </label>
+                <div>
+                    <label for="transfer-source" class="transfer-label">來源</label>
+                    <div class="transfer-source">
+                        <select id="transfer-source" :value="importFormat" @change="changeImportFormat($event.target.value)">
+                            <option value="text">文字列表 / 精確 ID</option>
+                            <option value="json">JSON 檔案或文字</option>
+                            <option value="japanese">日本牌組碼</option>
+                            <option value="share">六位分享碼</option>
+                        </select>
+                        <label v-if="['text', 'json'].includes(importFormat)" class="btn outline transfer-file">
+                            <span class="ms" aria-hidden="true">upload_file</span>選擇檔案
+                            <input type="file" :accept="importFormat === 'text' ? '.txt,.json,text/plain,application/json' : '.json,application/json'" @change="importJSONFile">
+                        </label>
+                    </div>
+                    <p v-if="importFileLabel" class="transfer-filename"><span class="ms" aria-hidden="true">description</span><bdi>[[ importFileLabel ]]</bdi></p>
+                </div>
                 <div v-if="importFormat === 'share' || importFormat === 'japanese'">
-                    <input type="text" v-model.trim="importText" @keydown.enter.prevent="startImport()" autocomplete="off" autocapitalize="off" spellcheck="false"
-                           :aria-label="importFormat === 'share' ? '分享碼' : '日本牌組碼'" :placeholder="importFormat === 'share' ? '六位英文字母或數字' : '請輸入完整日本牌組碼'"
-                           class="w-full bg-gray-950 border border-gray-600 rounded-lg p-3 text-white font-mono">
-                    <p v-if="importFormat === 'share'" class="mt-2 text-xs text-gray-400">分享內容會在新分頁開啟，不會連接原稿或沿用分享設定。</p>
+                    <label for="transfer-code" class="transfer-label">[[ importFormat === 'share' ? '分享碼' : '日本牌組碼' ]]</label>
+                    <input id="transfer-code" type="text" v-model="importText" @input="updateImportText" autocapitalize="off" autocomplete="off" autocorrect="off" spellcheck="false" enterkeyhint="go"
+                           @keydown.enter="if (!$event.isComposing && !$event.repeat) { $event.preventDefault(); startImport() }" aria-describedby="transfer-tip"
+                           :placeholder="importFormat === 'share' ? '六位英文字母或數字' : '請輸入完整日本牌組碼'">
+                    <p id="transfer-tip" class="transfer-hint">[[ importFormat === 'share' ? '只會在新分頁建立副本，不會改動原稿或沿用分享設定。' : '輸入日本賽事庫的牌組碼，不要貼上網址。會配對中文卡圖。' ]]</p>
                 </div>
                 <div v-else>
-                    <p v-if="importFormat === 'text'" class="mb-2 text-xs text-gray-400">每行「卡名 2張」，或貼上包含印刷 ID 的精確文字。暫不支援 PTCG Live 文字。</p>
-                    <label v-else class="block mb-3 text-sm">選擇檔案以預覽，或貼上 DeckV2 / 舊版陣列
-                        <input type="file" accept=".json,application/json" class="block w-full mt-2 text-gray-300" @change="importJSONFile">
-                    </label>
-                    <textarea v-model="importText" aria-label="牌表內容" rows="6" spellcheck="false" class="w-full bg-gray-950 text-gray-200 p-3 rounded-lg border border-gray-600 focus:border-blue-500 outline-none font-mono text-sm"
-                              :placeholder="importFormat === 'json' ? '貼上 JSON' : '皮卡丘 3張\n基本雷能量 5張'"></textarea>
+                    <label for="transfer-text" class="transfer-label">牌表內容</label>
+                    <textarea id="transfer-text" v-model="importText" rows="5" spellcheck="false" autocapitalize="off" aria-describedby="transfer-tip" @input="updateImportText"
+                              :placeholder="importFormat === 'json' ? '貼上 DeckV2 文件或舊版牌表陣列' : '皮卡丘 3張\n基本雷能量 5張'"></textarea>
+                    <p id="transfer-tip" class="transfer-hint">[[ importFormat === 'json' ? '支援 DeckV2 及舊版陣列。' : '每行一款，省略張數當 1 張。可貼上含印刷 ID 的文字，暫不支援 PTCG Live。' ]]上限 4 MB、10,000 張。</p>
                 </div>
-                <fieldset v-if="importFormat !== 'share'" class="grid sm:grid-cols-2 gap-2 text-sm">
-                    <legend class="text-xs text-gray-400 mb-2">目標分頁</legend>
-                    <label class="flex items-center gap-2 cursor-pointer rounded-lg border p-3" :class="importIntoNewTab ? 'border-green-500 text-green-200' : 'border-gray-700'">
-                        <input type="radio" v-model="importIntoNewTab" :value="true">匯入到新分頁
-                    </label>
-                    <label class="flex items-center gap-2 cursor-pointer rounded-lg border p-3" :class="!importIntoNewTab ? 'border-blue-500 text-blue-200' : 'border-gray-700'">
-                        <input type="radio" v-model="importIntoNewTab" :value="false"><span class="truncate" :title="importTargetName">加入目前分頁：[[ importTargetName ]]</span>
-                    </label>
+                <fieldset v-if="importFormat !== 'share'">
+                    <legend class="transfer-label">目標分頁</legend>
+                    <div class="transfer-modes">
+                        <label v-for="(label, mode) in { new: '新分頁', append: '加入目前', replace: '替換目前' }" :key="mode">
+                            <input type="radio" name="transfer-mode" :value="mode" :checked="importMode === mode" @change="setImportMode(mode)"
+                                   :disabled="mode !== 'new' && !!importTabIssue" :aria-label="mode === 'new' ? '匯入到新分頁' : label + '分頁：' + importTargetName">
+                            [[ label ]]
+                        </label>
+                    </div>
+                    <p class="transfer-hint" :class="{ 'transfer-caution': importMode === 'replace' }">
+                        <template v-if="importTabIssue">[[ importTabIssue ]]，請匯入到新分頁。</template>
+                        <template v-else-if="importMode === 'new'">另開草稿，不會改動「[[ importTargetName ]]」。</template>
+                        <template v-else-if="importMode === 'append'">加入「[[ importTargetName ]]」，保留原有 [[ importTabCount ]] 張。</template>
+                        <template v-else>會替換「[[ importTargetName ]]」的 [[ importTabCount ]] 張，包括未解行。可一次復原。</template>
+                    </p>
                 </fieldset>
             </template>
-            <p v-if="importError" role="alert" class="rounded-lg bg-red-950/40 border border-red-800 p-3 text-sm text-red-200 break-words">[[ importError ]]</p>
         </div>
-        <div class="px-4 py-3 bg-gray-800 flex flex-wrap items-center justify-end gap-2 text-sm border-t border-gray-700">
-            <button @click="cancelImport" class="px-3 py-2 hover:text-white">取消</button>
-            <button v-if="conflictQueue.length" @click="skipConflict" class="px-3 py-2 bg-gray-700 hover:bg-gray-600 rounded-lg">保留為未解</button>
+        <div class="transfer-actions">
+            <button type="button" class="btn" @click="cancelImport">取消</button>
+            <template v-if="isImporting">
+                <button v-if="importFromForm" type="button" class="btn outline" @click="editImport">停止並返回</button>
+            </template>
+            <template v-else-if="conflictQueue.length">
+                <button v-if="importView.answered" type="button" class="btn outline" @click="previousConflict">上一行</button>
+                <button v-else type="button" class="btn outline" @click="editImport">返回修改</button>
+                <button type="button" class="btn outline" @click="skipConflict">保留為未解</button>
+            </template>
             <template v-else-if="importMissingNotice">
-                <button v-if="importFromForm" @click="editImport" class="px-3 py-2 rounded-lg bg-gray-700 hover:bg-gray-600">返回修改</button>
-                <button @click="confirmImport" class="px-4 py-2 rounded-lg font-bold bg-emerald-700 hover:bg-emerald-600 text-white">[[ importMissingNotice.missingCount ? '確認匯入並保留未解行' : '確認匯入' ]]</button>
+                <button v-if="importFromForm" type="button" class="btn outline" @click="editImport">返回修改</button>
+                <button v-if="importView.answered" type="button" class="btn outline" @click="previousConflict">重選卡圖</button>
+                <button v-if="importError && importMode !== 'new'" type="button" class="btn outline" @click="useNewImportTab">改用新分頁</button>
+                <button v-if="!importMissingNotice.blocked" type="button" class="btn primary" @click="confirmImport">
+                    [[ importMode === 'replace' ? '確認替換' : importMissingNotice.missingCount ? '確認匯入並保留未解行' : '確認匯入' ]]
+                </button>
             </template>
-            <button v-else-if="!isImporting && importFromForm" @click="startImport()" class="px-4 py-2 rounded-lg font-bold bg-emerald-700 hover:bg-emerald-600 text-white">預覽匯入</button>
-        </div>
-    </div>
-</div>
-
-<!-- 每次開啟只使用一份快照：純文字 / 精確 ID / JSON、Live、列印 -->
-<div v-if="showExportModal || showPrintModal || showLiveModal" role="dialog" aria-modal="true" aria-labelledby="io-output-title"
-     @keydown.esc.stop="closeOutput" class="fixed inset-0 z-[90] flex items-center justify-center bg-black/90 backdrop-blur p-3">
-    <div class="modal-panel bg-gray-900 rounded-xl w-full max-w-2xl border border-gray-700 max-h-[92vh] flex flex-col overflow-hidden text-gray-200">
-        <div class="px-5 py-4 border-b border-gray-700 bg-gray-800 flex justify-between items-center gap-3">
-            <h2 id="io-output-title" class="text-xl font-bold text-white">
-                <span class="ms mr-2 text-blue-400" aria-hidden="true">[[ showPrintModal ? 'print' : 'output' ]]</span>
-                [[ showLiveModal ? 'PTCG Live 轉換器' : showPrintModal ? '牌表 PNG / 列印' : '匯出牌組' ]]
-            </h2>
-            <button type="button" @click="closeOutput" aria-label="關閉匯出" class="p-1 text-gray-400 hover:text-white"><span class="ms" aria-hidden="true">close</span></button>
-        </div>
-        <div class="overflow-y-auto custom-scroll p-4 sm:p-5 space-y-4 min-h-0 text-sm">
-            <template v-if="ioOutput">
-                <div class="rounded-lg bg-gray-800 p-3">
-                    <p class="font-bold text-white break-words mb-1">[[ ioOutput.title ]]</p>
-                    <p class="text-xs text-gray-300">快照共 [[ ioOutput.total ]] 張（包括 [[ ioOutput.missing ]] 張未解） · [[ ioOutput.checking ? '正在核對…' : ioOutput.valid ? '通過標準賽核對' : '標準賽未通過或待核對' ]]</p>
-                    <details v-if="ioOutput.warnings.length" class="text-amber-200 text-xs mt-2">
-                        <summary class="cursor-pointer">核對及轉換提示（[[ ioOutput.warnings.length ]]）</summary>
-                        <p v-for="(row, i) in ioOutput.warnings" :key="i" class="mt-1 break-words">[[ row ]]</p>
-                    </details>
-                </div>
-                <template v-if="showExportModal">
-                    <div class="flex flex-wrap gap-2 justify-between items-center">
-                        <label class="flex items-center gap-2 cursor-pointer"><input type="checkbox" v-model="exportWithId" @change="regenerateExportText">包含卡片 ID</label>
-                        <button @click="downloadDeckJSON" class="rounded-lg px-3 py-2 bg-gray-700 hover:bg-gray-600 text-white">下載 DeckV2 JSON</button>
-                    </div>
-                    <p class="text-xs" :class="exportWithId ? 'text-blue-200' : 'text-amber-200'">
-                        [[ exportWithId ? '精確文字保留印刷 ID、順序、張數及未解卡名。' : '人讀摘要會合併同名異圖，無法還原原圖或次序。' ]]
-                        備份標題、賽制、來源和未解詳情請下載 JSON。
-                    </p>
-                    <textarea readonly aria-label="匯出文字" :value="exportTextContent" @click="$event.target.select()" rows="10"
-                              class="block w-full bg-gray-950 font-mono p-3 rounded-lg border border-gray-600 text-gray-100 custom-scroll"></textarea>
-                </template>
-                <template v-else-if="showLiveModal">
-                    <div v-if="isConverting" role="status" class="py-8 text-blue-300 text-center"><span class="ms animate-spin mr-2" aria-hidden="true">progress_activity</span>正在轉換成 Live 牌表…</div>
-                    <template v-else-if="liveStats">
-                        <p class="font-bold" :class="liveStats.missing ? 'text-amber-200' : 'text-green-300'">輸入 [[ liveStats.total ]] 張　已轉換 [[ liveStats.exported ]] 張　未解 [[ liveStats.missing ]] 張</p>
-                        <div v-if="liveNotFound.length" class="rounded-lg bg-amber-950/40 border border-amber-800 p-3 text-amber-200">
-                            <p class="font-bold mb-1">未能轉換</p>
-                            <p v-for="(row, i) in liveNotFound" :key="i" class="text-xs break-words">[[ row ]]</p>
-                        </div>
-                        <details v-if="liveMappings.length" class="text-xs text-gray-300">
-                            <summary class="cursor-pointer">原印刷 → Live 代碼及對照依據（替代印刷可能不是原圖）</summary>
-                            <p v-for="(row, i) in liveMappings" :key="i" class="mt-1 break-words">[[ row ]]</p>
-                        </details>
-                        <p v-else-if="liveStats.exported" class="text-xs text-amber-200">伺服器未提供逐張對照，無法確認是否使用替代印刷。</p>
-                        <label v-if="liveStats.missing && liveStats.exported" class="flex items-center gap-2 cursor-pointer text-amber-200">
-                            <input type="checkbox" v-model="livePartialConfirmed">我明白牌表不完整，仍要匯出已轉換的 [[ liveStats.exported ]] 張
-                        </label>
-                        <textarea v-if="canCopyLive" readonly aria-label="Live 牌表" :value="liveDeckString" @click="$event.target.select()" rows="9"
-                                  class="block w-full bg-gray-950 font-mono p-3 rounded-lg border border-gray-600 text-green-300 custom-scroll"></textarea>
-                    </template>
-                </template>
-                <template v-else-if="showPrintModal">
-                    <section v-if="deckSheet" aria-label="單張高清牌表" class="space-y-3">
-                        <div class="flex flex-wrap items-center justify-between gap-1">
-                            <h3 class="font-bold text-white text-base">單張高清牌表</h3>
-                            <span class="text-blue-200">[[ deckSheet.lines.length ]] 款 · [[ ioOutput.total - ioOutput.missing ]] 張</span>
-                        </div>
-                        <p class="text-xs text-gray-300">每行 9 款，同一印刷合計，異畫分開。各類按首次出現次序排列。</p>
-                        <details v-if="deckSheet.lines.length" class="text-xs">
-                            <summary class="cursor-pointer text-blue-200 py-1">[[ deckSheet.summary ]] · 核對明細</summary>
-                            <ol class="mt-1 max-h-44 overflow-y-auto custom-scroll space-y-1">
-                                <li v-for="(row, i) in deckSheet.lines" :key="row.printingId" class="flex justify-between gap-2">
-                                    <span class="min-w-0 break-words">[[ i + 1 ]]. [[ row.category ]] · [[ row.name ]] <span class="text-gray-400">[[ row.printingId ]]</span></span>
-                                    <strong class="shrink-0">× [[ row.qty ]]</strong>
-                                </li>
-                            </ol>
-                        </details>
-                        <div v-if="ioOutput.missing" role="alert" class="rounded-lg bg-amber-950/40 border border-amber-800 p-3 text-amber-200">
-                            <p class="font-bold">尚有 [[ ioOutput.missing ]] 張未解，請先核對印刷再產生完整牌表。</p>
-                            <p v-for="(row, i) in deckSheet.unresolved" :key="i" class="break-words">[[ row.name ]] [[ row.code ]] × [[ row.qty ]]</p>
-                        </div>
-                        <div v-else-if="deckSheet.missing.length" role="alert" class="rounded-lg bg-amber-950/40 border border-amber-800 p-3 text-amber-200">
-                            <p class="font-bold">缺圖 [[ deckSheet.missing.length ]] 款（[[ deckSheet.missingCount ]] 張），未有產生牌表。</p>
-                            <p class="text-xs my-1">可重試載入。若已修改牌組或補回卡面，請關閉後重新開啟以更新快照。</p>
-                            <p v-for="row in deckSheet.missing" :key="row.printingId" class="break-words">[[ row.name ]] [[ row.printingId ]] × [[ row.qty ]] · [[ row.reason ]]</p>
-                        </div>
-                        <template v-if="deckSheet.url">
-                            <a :href="deckSheet.url" target="_blank" rel="noopener" class="block cursor-zoom-in">
-                                <img :src="deckSheet.url" alt="完整牌表預覽，按圖放大" class="w-full max-h-[40vh] object-contain rounded-lg">
-                            </a>
-                            <p class="text-xs text-gray-300" role="status">PNG · [[ deckSheet.width ]] × [[ deckSheet.height ]] 像素。按圖放大，手機亦可長按圖片儲存。</p>
-                        </template>
-                        <p v-else-if="deckSheet.done != null" role="status" class="text-blue-200 text-center py-3">
-                            [[ deckSheet.done === deckSheet.lines.length ? '正在核對 PNG…' : `正在合成牌表 · ${deckSheet.done} / ${deckSheet.lines.length} 款` ]]
-                        </p>
-                        <button v-else @click="generateDeckImage('sheet')" :disabled="generating || ioOutput.checking || !!ioOutput.missing"
-                                class="w-full bg-emerald-700 hover:bg-emerald-600 disabled:opacity-50 py-3 rounded-lg font-bold text-white">
-                            <span class="ms mr-1" aria-hidden="true">image</span>[[ deckSheet.missing.length ? '重試產生牌表 PNG' : '產生牌表 PNG' ]]
-                        </button>
-                    </section>
-                    <div class="border-t border-gray-700 pt-4">
-                        <h3 class="font-bold text-white text-base mb-1">逐張列印</h3>
-                        <p class="text-xs text-gray-400">保留每張卡，逐頁下載 PNG。缺圖時不會自動下載。</p>
-                    </div>
-                    <div class="grid grid-cols-2 gap-3">
-                        <button @click="generateDeckImage('A4')" :disabled="generating || ioOutput.checking" class="bg-blue-600 hover:bg-blue-500 disabled:opacity-50 py-3 rounded-lg font-bold text-white">A4 · 9 張 / 頁</button>
-                        <button @click="generateDeckImage('A3')" :disabled="generating || ioOutput.checking" class="bg-purple-600 hover:bg-purple-500 disabled:opacity-50 py-3 rounded-lg font-bold text-white">A3 · 18 張 / 頁</button>
-                    </div>
-                    <p v-if="generating && deckSheet.done == null" role="status" class="text-center text-amber-300"><span class="ms animate-spin mr-2" aria-hidden="true">progress_activity</span>[[ currentGenPage ? `正在合成第 ${currentGenPage} / ${totalGenPages} 頁…` : '正在載入圖片…' ]]</p>
-                    <div v-else-if="printMissing.length" class="rounded-lg bg-amber-950/40 border border-amber-800 p-3 text-amber-200">
-                        <p class="font-bold mb-1">缺圖或未解 [[ ioOutput.total - printAvailable ]] 張，以下卡片不會列印：</p>
-                        <p v-for="(row, i) in printMissing" :key="i" class="break-words">[[ row.name ]] [[ row.printingId ]] × [[ row.qty ]]</p>
-                    </div>
-                </template>
-            </template>
-            <p v-if="outputMessage" role="status" class="text-blue-200">[[ outputMessage ]]</p>
-            <p v-if="outputError" role="alert" class="text-red-200 rounded-lg bg-red-950/40 border border-red-800 p-3 break-words">[[ outputError ]]</p>
-        </div>
-        <div class="px-4 py-3 bg-gray-800 border-t border-gray-700 flex flex-wrap shrink-0 items-center justify-end gap-2 text-sm">
-            <button @click="closeOutput" class="px-3 py-2 hover:text-white">[[ isConverting || generating ? '取消' : '關閉' ]]</button>
-            <a v-if="showPrintModal && deckSheet?.url" :href="deckSheet.url" :download="deckSheet.filename"
-               class="rounded-lg px-4 py-3 font-bold bg-emerald-700 hover:bg-emerald-600 text-white"><span class="ms mr-1" aria-hidden="true">download</span>下載牌表 PNG</a>
-            <button v-if="showExportModal" @click="copyExportText" :disabled="!exportTextContent || !ioOutput" class="bg-blue-600 hover:bg-blue-500 disabled:opacity-50 px-4 py-2 rounded-lg text-white font-bold">複製到剪貼簿</button>
-            <button v-if="showLiveModal" @click="copyLiveString" :disabled="!canCopyLive" class="bg-blue-600 hover:bg-blue-500 disabled:opacity-50 px-4 py-2 rounded-lg text-white font-bold">複製 Live 牌表</button>
-            <button v-if="showPrintModal && printMissing.length && printAvailable && !generating" @click="confirmPartialImage" class="rounded-lg px-4 py-2 font-bold bg-amber-700 hover:bg-amber-600 text-white">只下載有圖片的 [[ printAvailable ]] 張</button>
+            <button v-else-if="importView?.failed" type="button" class="btn primary" @click="retryImport">重試</button>
+            <button v-else-if="importFromForm" type="button" :disabled="!importText.trim()" class="btn primary" @click="startImport()">預覽匯入<span class="ms" aria-hidden="true">arrow_forward</span></button>
         </div>
     </div>
 </div>

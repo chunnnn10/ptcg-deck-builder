@@ -1,259 +1,184 @@
-<!-- === 模擬測試彈窗 === -->
-
-    <div v-if="showSimModal" class="fixed inset-0 z-[60] flex items-center justify-center bg-black bg-opacity-95 backdrop-blur p-4">
-        <!-- ... (這裡是原本 modals.html 中關於模擬測試的完整程式碼) ... -->
-        <div class="modal-panel bg-gray-900 rounded-2xl w-full max-w-7xl h-full max-h-[95vh] flex flex-col border border-gray-700 shadow-2xl overflow-hidden">
-            <!-- Header -->
-            <div class="p-4 border-b border-gray-700 bg-gray-800 flex justify-between items-center flex-wrap gap-2">
-                <div class="flex items-center space-x-2 md:space-x-4 flex-1">
-                    <h2 class="text-xl font-bold text-white whitespace-nowrap"><span class="ms mr-2 text-teal-300" aria-hidden="true">science</span><span class="hidden md:inline">起手模擬測試</span><span class="md:hidden">模擬</span></h2>
-                    
-                    <!-- 桌面版頁籤切換 (Hand/Prize) -->
-                    <div class="hidden md:flex bg-gray-700 rounded-lg p-1">
-                        <button @click="simTab = 'hand'" :class="{'bg-teal-500 text-gray-950': simTab === 'hand', 'text-gray-400': simTab !== 'hand'}" class="px-4 py-1.5 rounded font-bold text-sm transition"><span class="ms mr-2" aria-hidden="true">pan_tool</span>起手模擬</button>
-                        <button @click="simTab = 'prize'" :class="{'bg-teal-500 text-gray-950': simTab === 'prize', 'text-gray-400': simTab !== 'prize'}" class="px-4 py-1.5 rounded font-bold text-sm transition"><span class="ms mr-2" aria-hidden="true">emoji_events</span>獎賞分析</button>
-                    </div>
-
-                    <!-- 手機版頁籤切換 (設定/結果) -->
-                    <div class="md:hidden flex bg-gray-700 rounded-lg p-1">
-                         <button @click="simMobileView = 'settings'" :class="simMobileView === 'settings' ? 'bg-teal-500 text-gray-950' : 'text-gray-400'" class="px-3 py-1 rounded text-xs font-bold transition">設定</button>
-                         <button @click="simMobileView = 'results'" :class="simMobileView === 'results' ? 'bg-teal-500 text-gray-950' : 'text-gray-400'" class="px-3 py-1 rounded text-xs font-bold transition">結果</button>
-                    </div>
-                </div>
-                <button @click="showSimModal = false" class="text-gray-400 hover:text-white"><span class="ms ms-2x" aria-hidden="true">close</span></button>
-            </div>
-
-            <div class="flex flex-1 overflow-hidden flex-col md:flex-row">
-                <!-- 左側：設定面板 (手機版：simMobileView === 'settings') -->
-                <div class="w-full md:w-80 bg-gray-850 border-r border-gray-700 p-5 flex flex-col overflow-y-auto"
-                     v-show="isDesktop || simMobileView === 'settings'">
-                    <div class="mb-6">
-                        <h3 class="text-xs font-bold text-gray-500 uppercase tracking-wider mb-3">模擬次數</h3>
-                        <select v-model.number="simSettings.iterations" class="w-full bg-gray-700 border border-gray-600 rounded px-3 py-2 text-white focus:outline-none focus:border-teal-500">
-                            <option value="1">1 次 (單次測試)</option>
-                            <option value="100">100 次</option>
-                            <option value="1000">1,000 次</option>
-                            <option value="10000">10,000 次</option>
-                            <option value="100000">100,000 次</option>
-                        </select>
-                    </div>
-                    <div class="mb-6">
-                        <h3 class="text-xs font-bold text-gray-500 uppercase tracking-wider mb-3">洗牌設定</h3>
-                        <div class="bg-gray-800 p-3 rounded border border-gray-700 mb-3">
-                            <div class="text-sm text-gray-400 mb-2">初始狀態</div>
-                            <div class="flex space-x-2">
-                                <button @click="simSettings.initialState = 'random'" :class="{'bg-teal-500 text-gray-950': simSettings.initialState === 'random', 'bg-gray-700 text-gray-400': simSettings.initialState !== 'random'}" class="flex-1 py-1 rounded text-xs font-bold">完全隨機</button>
-                                <button @click="simSettings.initialState = 'sorted'" :class="{'bg-teal-500 text-gray-950': simSettings.initialState === 'sorted', 'bg-gray-700 text-gray-400': simSettings.initialState !== 'sorted'}" class="flex-1 py-1 rounded text-xs font-bold">分類排序</button>
-                            </div>
-                        </div>
-                        <div class="space-y-2 mb-4">
-                            <label class="flex items-center space-x-2 cursor-pointer bg-gray-800 p-2 rounded border border-gray-700 hover:bg-gray-700 transition">
-                                <input type="checkbox" v-model="simSettings.methods.hindu" class="w-4 h-4 rounded text-teal-500 bg-gray-700 border-gray-500">
-                                <span class="text-sm">印度洗牌 (Hindu)</span>
-                            </label>
-                            <label class="flex items-center space-x-2 cursor-pointer bg-gray-800 p-2 rounded border border-gray-700 hover:bg-gray-700 transition">
-                                <input type="checkbox" v-model="simSettings.methods.mash" class="w-4 h-4 rounded text-teal-500 bg-gray-700 border-gray-500">
-                                <span class="text-sm">交錯洗牌 (Mash)</span>
-                            </label>
-                        </div>
-                        <div class="mb-2">
-                            <div class="flex justify-between text-sm text-gray-400 mb-1">
-                                <span>動作次數</span>
-                                <span class="text-white font-bold">[[ simSettings.shuffleCount ]] 次</span>
-                            </div>
-                            <input type="range" v-model.number="simSettings.shuffleCount" min="1" max="20" class="w-full h-2 bg-gray-700 rounded-lg appearance-none cursor-pointer accent-teal-500">
-                        </div>
-                    </div>
-                    <button @click="runSimulation" :disabled="isSimulating" class="mt-auto w-full bg-teal-500 hover:bg-teal-400 disabled:bg-gray-600 text-gray-950 py-3 rounded-lg font-bold shadow-lg transition flex justify-center items-center">
-                        <span v-if="!isSimulating"><span class="ms mr-2" aria-hidden="true">play_arrow</span> 開始模擬</span>
-                        <span v-else><span class="ms animate-spin mr-2" aria-hidden="true">progress_activity</span> 計算中 [[ simProgress ]]%</span>
-                    </button>
-                </div>
-                <!-- 右側：結果展示 (手機版：simMobileView === 'results') -->
-                <div class="flex-1 bg-gray-900 p-6 overflow-y-auto custom-scroll relative w-full md:w-auto"
-                     v-show="isDesktop || simMobileView === 'results'">
-                    
-                    <!-- 手機版內部頁籤 (Hand/Prize) -->
-                    <div class="md:hidden flex mb-4 bg-gray-800 rounded p-1 mx-auto max-w-[200px]">
-                        <button @click="simTab = 'hand'" :class="simTab === 'hand' ? 'bg-teal-500 text-gray-950' : 'text-gray-400'" class="flex-1 py-1 text-xs font-bold rounded transition">起手</button>
-                        <button @click="simTab = 'prize'" :class="simTab === 'prize' ? 'bg-teal-500 text-gray-950' : 'text-gray-400'" class="flex-1 py-1 text-xs font-bold rounded transition">獎賞</button>
-                    </div>
-
-                    <div class="absolute top-4 right-6 bg-gray-800 border border-gray-600 px-3 py-1 rounded text-xs text-gray-300 shadow hidden md:block">
-                        <span class="ms mr-1" aria-hidden="true">tune</span>
-                        [[ simSettings.initialState === 'random' ? '隨機' : '排序' ]] | 
-                        <span v-if="simSettings.methods.hindu">印度</span><span v-if="simSettings.methods.hindu && simSettings.methods.mash">+</span><span v-if="simSettings.methods.mash">交錯</span> x[[ simSettings.shuffleCount ]]
-                    </div>
-                    <div v-if="simTab === 'hand'">
-                        <div class="mb-8">
-                            <h3 class="text-lg font-bold text-white mb-4 border-l-4 border-teal-500 pl-3">起手手牌 (Hand)
-                                <span v-if="simResults.isMulligan" class="ml-2 text-red-500 bg-red-900/30 px-2 py-0.5 rounded text-sm border border-red-500 animate-pulse">⚠️ Mulligan (無基礎)</span>
-                                <span v-else class="ml-2 text-green-500 text-sm"><span class="ms" aria-hidden="true">check</span> OK</span>
-                            </h3>
-                            <div class="flex justify-center space-x-[-30px] md:space-x-[-40px] hover:space-x-2 transition-all duration-300 py-4 min-h-[160px] md:min-h-[200px]">
-                                <div v-for="(card, idx) in simResults.lastHand" :key="idx" class="relative transition-transform hover:-translate-y-4 z-0 hover:z-10 w-24 md:w-40 flex-shrink-0 cursor-pointer shadow-xl rounded-lg">
-                                    <img :src="card.image_url" class="rounded-lg w-full border border-gray-700 bg-gray-800">
-                                    <div v-if="isBasicPokemon(card)" class="absolute -bottom-2 -right-2 bg-green-600 text-white text-[10px] md:text-xs font-bold px-1.5 md:px-2 py-0.5 md:py-1 rounded-full shadow border border-white">Basic</div>
-                                </div>
-                                <div v-if="!simResults.lastHand.length" class="text-gray-500 flex items-center justify-center w-full h-32 md:h-40 border-2 border-dashed border-gray-700 rounded-lg text-sm">尚未執行模擬</div>
-                            </div>
-                        </div>
-                        <div class="mb-8">
-                            <h3 class="text-lg font-bold text-white mb-4 border-l-4 border-yellow-500 pl-3">獎賞卡 (Prize Cards) <span class="text-sm text-gray-400 font-normal ml-2 hidden md:inline">(滑鼠懸停查看)</span></h3>
-                            <div class="flex justify-center gap-2 md:gap-4 flex-wrap">
-                                <div v-for="(card, idx) in simResults.lastPrizes" :key="idx" class="relative group w-16 h-24 md:w-28 md:h-40 perspective cursor-pointer md:cursor-help touch-manipulation">
-                                    <div class="absolute inset-0 backface-hidden transition-transform duration-500 transform group-hover:rotate-y-180 group-active:rotate-y-180 bg-gray-800 rounded-lg border border-gray-700 shadow-md flex items-center justify-center bg-prize-pattern">
-                                        <span class="ms text-yellow-600 text-lg md:text-2xl opacity-50" aria-hidden="true">emoji_events</span>
-                                    </div>
-                                    <div class="absolute inset-0 backface-hidden rotate-y-180 transition-transform duration-500 transform group-hover:rotate-y-0 group-active:rotate-y-0 rounded-lg overflow-hidden border border-yellow-500/50 shadow-lg shadow-yellow-500/20">
-                                        <img :src="card.image_url" class="w-full h-full object-cover bg-gray-800">
-                                    </div>
-                                </div>
-                                <div v-if="!simResults.lastPrizes.length" class="text-gray-500 w-full text-center py-6 md:py-10 text-sm">等待模擬數據...</div>
-                            </div>
-                        </div>
-                        <div v-if="simResults.stats.totalRuns > 0" class="grid grid-cols-1 md:grid-cols-2 gap-6">
-                            <div class="bg-gray-800 rounded-xl p-5 border border-gray-700 flex flex-col items-center justify-center text-center">
-                                <div class="text-gray-400 text-sm mb-2">重洗率 (Mulligan Rate)</div>
-                                <div class="text-4xl font-bold mb-1" :class="simResults.stats.mulliganRate > 20 ? 'text-red-400' : 'text-green-400'">
-                                    [[ simResults.stats.mulliganRate ]]%
-                                </div>
-                                <div class="text-xs text-gray-500">模擬 [[ simResults.stats.totalRuns ]] 次，發生 [[ simResults.stats.mulliganCount ]] 次</div>
-                            </div>
-                            <div class="bg-gray-800 rounded-xl border border-gray-700 flex flex-col max-h-80">
-                                <div class="p-3 border-b border-gray-700 font-bold text-gray-300 text-sm bg-gray-750">單卡機率統計</div>
-                                <div class="overflow-y-auto overflow-x-auto flex-1 p-0 custom-scroll">
-                                    <table class="w-full text-sm text-left min-w-[300px]">
-                                        <thead class="text-xs text-gray-500 uppercase bg-gray-900 sticky top-0">
-                                            <tr>
-                                                <th class="px-4 py-2">卡片名稱</th>
-                                                <th class="px-4 py-2 text-right">上手率 (7張)</th>
-                                                <th class="px-4 py-2 text-right">入獎率 (6張)</th>
-                                            </tr>
-                                        </thead>
-                                        <tbody>
-                                            <tr v-for="stat in sortedCardStats" :key="stat.name" class="border-b border-gray-700 hover:bg-gray-700">
-                                                <td class="px-4 py-2 font-medium text-white truncate max-w-[120px]" :title="stat.name">[[ stat.name ]]</td>
-                                                <td class="px-4 py-2 text-right font-mono" :class="getProbColor(stat.handProb)">[[ stat.handProb ]]%</td>
-                                                <td class="px-4 py-2 text-right font-mono" :class="getProbColor(stat.prizeProb)">[[ stat.prizeProb ]]%</td>
-                                            </tr>
-                                        </tbody>
-                                    </table>
-                                </div>
-                            </div>
-                        </div>
-                    </div>
-                    <div v-else-if="simTab === 'prize'" class="flex flex-col h-full">
-                        <div class="bg-blue-900/20 border border-blue-800 rounded p-4 mb-4 text-sm text-blue-200">
-                            <span class="ms mr-2" aria-hidden="true">info</span> 請勾選要監測的關鍵卡片，系統將計算它們「同時」掉入獎賞卡的機率。
-                        </div>
-                        <div class="flex flex-1 overflow-hidden gap-4">
-                            <div class="w-1/2 bg-gray-800 rounded border border-gray-700 flex flex-col">
-                                <div class="p-3 border-b border-gray-700 font-bold text-gray-300 bg-gray-750">監測目標 (牌組清單)</div>
-                                <div class="overflow-y-auto p-2 custom-scroll space-y-1">
-                                    <div v-for="card in uniqueDeckList" :key="card.name" 
-                                         class="flex items-center p-2 rounded hover:bg-gray-700 cursor-pointer"
-                                         @click="togglePrizeTarget(card.name)">
-                                        <div class="w-5 h-5 border rounded mr-3 flex items-center justify-center transition-colors"
-                                             :class="simResults.prizeTargets.has(card.name) ? 'bg-teal-500 border-teal-400' : 'border-gray-500'">
-                                            <span v-if="simResults.prizeTargets.has(card.name)" class="ms text-gray-950 text-xs" aria-hidden="true">check</span>
-                                        </div>
-                                        <span class="text-sm text-gray-200">[[ card.name ]]</span>
-                                        <span class="ml-auto text-xs text-gray-500">x[[ getCardCountById(card.card_id) ]]</span>
-                                    </div>
-                                </div>
-                            </div>
-                            <div class="w-1/2 bg-gray-800 rounded border border-gray-700 flex flex-col">
-                                <div class="p-3 border-b border-gray-700 font-bold text-gray-300 bg-gray-750">組合卡獎機率</div>
-                                <div class="overflow-y-auto p-4 custom-scroll">
-                                    <div v-if="simResults.prizeStats.length === 0" class="text-center text-gray-500 mt-10">
-                                        <p>勾選卡片並執行模擬<br>以查看結果</p>
-                                    </div>
-                                    <div v-else class="space-y-2">
-                                        <div v-for="(res, idx) in simResults.prizeStats" :key="idx" 
-                                             class="bg-gray-700/50 p-3 rounded border border-gray-600 flex justify-between items-center">
-                                            <div class="text-sm text-white">
-                                                <div v-for="(count, name) in res.combo" :key="name">
-                                                    [[ name ]] <span class="text-yellow-400 font-bold">x[[ count ]]</span>
-                                                </div>
-                                            </div>
-                                            <div class="text-right">
-                                                <div class="text-xl font-bold" :class="res.prob > 10 ? 'text-red-400' : 'text-gray-200'">[[ res.prob ]]%</div>
-                                                <div class="text-xs text-gray-500">發生率</div>
-                                            </div>
-                                        </div>
-                                    </div>
-                                </div>
-                            </div>
-                        </div>
-                    </div>
-                    <div v-else-if="simTab === 'math'" class="flex flex-col h-full">
-                        <div class="bg-teal-900/20 border border-teal-800 rounded p-4 mb-4 text-sm text-teal-200">
-                            <span class="ms mr-2" aria-hidden="true">info</span>
-                            這是基於<strong>超幾何分佈</strong>的數學期望值計算 (60張牌堆)。<br>
-                            數值代表「至少抽到 1 張」的機率。起手抽 7 張，獎賞卡放 6 張。
-                        </div>
-                        
-                        <div class="flex flex-1 overflow-hidden gap-4">
-                            <div class="w-1/3 bg-gray-800 rounded border border-gray-700 flex flex-col">
-                                <div class="p-3 border-b border-gray-700 font-bold text-gray-300 bg-gray-750 flex justify-between items-center">
-                                    <span>選擇卡片</span>
-                                    <span class="text-xs text-gray-500 font-normal">未勾選則顯示全部</span>
-                                </div>
-                                <div class="overflow-y-auto p-2 custom-scroll space-y-1">
-                                    <div v-for="card in uniqueDeckList" :key="card.name" 
-                                            class="flex items-center p-2 rounded hover:bg-gray-700 cursor-pointer"
-                                            @click="toggleMathTarget(card.name)">
-                                        <div class="w-5 h-5 border rounded mr-3 flex items-center justify-center transition-colors"
-                                                :class="mathTargets.has(card.name) ? 'bg-teal-500 border-teal-400' : 'border-gray-500'">
-                                            <span v-if="mathTargets.has(card.name)" class="ms text-gray-950 text-xs" aria-hidden="true">check</span>
-                                        </div>
-                                        <span class="text-sm text-gray-200 truncate">[[ card.name ]]</span>
-                                        <span class="ml-auto text-xs text-gray-500">x[[ getCardCountById(card.card_id) ]]</span>
-                                    </div>
-                                </div>
-                            </div>
-
-                            <div class="w-2/3 bg-gray-800 rounded border border-gray-700 flex flex-col">
-                                <div class="p-3 border-b border-gray-700 font-bold text-gray-300 bg-gray-750">
-                                    機率統計表
-                                </div>
-                                <div class="overflow-y-auto custom-scroll">
-                                    <table class="w-full text-sm text-left">
-                                        <thead class="text-xs text-gray-500 uppercase bg-gray-900 sticky top-0">
-                                            <tr>
-                                                <th class="px-4 py-3">卡片名稱 (投入數)</th>
-                                                <th class="px-4 py-3 text-right text-blue-400">起手率 (7張)</th>
-                                                <th class="px-4 py-3 text-right text-yellow-500">入獎率 (6張)</th>
-                                                <th class="px-4 py-3 text-right text-red-400">卡2張獎賞率</th>
-                                            </tr>
-                                        </thead>
-                                        <tbody class="divide-y divide-gray-700">
-                                            <tr v-for="res in mathCalcResults" :key="res.name" class="hover:bg-gray-700/50">
-                                                <td class="px-4 py-3 font-medium text-white">
-                                                    [[ res.name ]] <span class="text-gray-500 text-xs ml-1">x[[ res.count ]]</span>
-                                                </td>
-                                                <td class="px-4 py-3 text-right font-mono text-blue-300">
-                                                    [[ res.handProb ]]%
-                                                </td>
-                                                <td class="px-4 py-3 text-right font-mono text-yellow-300">
-                                                    [[ res.prizeProb ]]%
-                                                </td>
-                                                <td class="px-4 py-3 text-right font-mono text-red-300">
-                                                    <span v-if="res.count >= 2">[[ res.prizeProb2 ]]%</span>
-                                                    <span v-else class="text-gray-600">-</span>
-                                                </td>
-                                            </tr>
-                                        </tbody>
-                                    </table>
-                                    <div v-if="mathCalcResults.length === 0" class="text-center text-gray-500 py-10">
-                                        請加入卡片到牌組以進行計算
-                                    </div>
-                                </div>
-                            </div>
-                        </div>
-                    </div>
-                </div>
-            </div>
+<div v-if="showSimModal" data-layer="起手模擬" class="sim-layer fixed inset-0 z-[60] flex items-center justify-center" @click.self="showSimModal = false">
+    <section class="modal-panel simulator" role="dialog" aria-labelledby="sim-title" :class="{'sim-blocked': simBlock}">
+        <header class="panel-title">
+            <h2 id="sim-title"><span class="ms" aria-hidden="true">science</span>起手模擬</h2>
+            <span v-if="!simBlock && isDesktop" class="sim-deck">[[ currentDeckName || '未命名牌組' ]] · [[ deck.length ]] 張</span>
+            <button v-if="!simBlock && !isDesktop" class="btn outline" :aria-expanded="simMobileView === 'settings'" aria-controls="sim-options"
+                    @click="simMobileView = simMobileView === 'settings' ? 'results' : 'settings'">
+                <span class="ms" aria-hidden="true">[[ simMobileView === 'settings' ? 'arrow_back' : simTab === 'math' ? 'info' : 'tune' ]]</span>
+                [[ simMobileView === 'settings' ? '返回結果' : simTab === 'math' ? '算法' : '設定' ]]
+            </button>
+            <button class="icon-btn" data-dismiss aria-label="關閉" @click="showSimModal = false"><span class="ms" aria-hidden="true">close</span></button>
+        </header>
+        <div v-if="simBlock" class="sim-empty">
+            <span class="ms" aria-hidden="true">[[ simBlock === 'loading' ? 'hourglass_top' : simBlock === 'empty' ? 'style' : 'info' ]]</span>
+            <p :role="simBlock === 'loading' ? 'status' : 'alert'">[[ simIssues[simBlock] ]]</p>
+            <button v-if="simBlock === 'missing'" class="btn primary" @click="hydrate(activeDeckTab)">重新載入卡牌</button>
+            <button class="btn outline" @click="showSimModal = false">返回牌組</button>
         </div>
-    </div>
+        <div class="sim-layout" v-else>
+            <aside id="sim-options" class="sim-settings" v-show="isDesktop || simMobileView === 'settings'" aria-label="模擬設定與算法">
+                <p v-if="!isDesktop" class="sim-deck">[[ currentDeckName || '未命名牌組' ]] · [[ deck.length ]] 張</p>
+                <template v-if="simTab === 'math'">
+                    <h3>計算前提</h3>
+                    <p>假設每種牌序機會相同，抽牌後不放回。用超幾何分佈計算，不受模擬設定或次數影響。</p>
+                    <h3>首手抽到基礎</h3>
+                    <p>[[ deck.length ]] 張中有 [[ basicCount ]] 張基礎寶可夢，抽 [[ simHandSize ]] 張至少有一張的機率為 <b>[[ basicChance ]]%</b>。</p>
+                    <h3>入獎機率</h3>
+                    <p>[[ mathRawPrizes ? '不限首手，直接計算從整副牌中隨機抽出獎賞卡的機率。這不是實際派獎條件。' : '只計首手有基礎的情況。先算獎賞中有幾張基礎，再按餘下牌能抽出有效首手的機會加權。' ]]</p>
+                    <p>只合併卡名相同的印刷，不計卡牌效果或對手重抽的補牌。百分比經四捨五入。</p>
+                </template>
+                <fieldset v-else :disabled="isSimulating">
+                    <label>模擬次數
+                        <select v-model.number="simSettings.iterations">
+                            <option v-for="n in [1,100,1000,10000,100000]" :key="n" :value="n">[[ n.toLocaleString() ]] 次</option>
+                        </select>
+                    </label>
+                    <div>
+                        初始牌序
+                        <div class="segment" role="group" aria-label="初始牌序">
+                            <button @click="simSettings.initialState = 'random'" :aria-pressed="simSettings.initialState === 'random'">完全隨機</button>
+                            <button @click="simSettings.initialState = 'sorted'" :aria-pressed="simSettings.initialState === 'sorted'">分類排序</button>
+                        </div>
+                        <p>[[ simSettings.initialState === 'random' ? '每次都隨機排列，毋須額外洗牌。' : '按寶可夢、訓練家、能量排列，類別內沿用牌組次序。' ]]</p>
+                    </div>
+                    <div>
+                        額外洗牌
+                        <label class="sim-check"><input type="checkbox" v-model="simSettings.methods.hindu">印度洗牌 · Hindu</label>
+                        <label class="sim-check"><input type="checkbox" v-model="simSettings.methods.mash">交錯洗牌 · Mash</label>
+                        <label v-if="simMethods.length" class="sim-range">洗牌次數 <b>共 [[ simSettings.shuffleCount ]] 次</b>
+                            <input type="range" v-model.number="simSettings.shuffleCount" min="1" max="20">
+                        </label>
+                        <p v-if="simFixed && !isDesktop" class="sim-warn">未選手法，每次牌序相同。</p>
+                        <p v-if="simMethods.length">手法只作近似模擬。[[ simMethods.length === 2 ? '由印度洗牌開始，逐次交替。' : '' ]]</p>
+                    </div>
+                    <p class="sim-note">每次獨立試抽。首手沒有基礎便記作須重抽，不自動補抽或派獎。更改洗牌方式會清除統計。</p>
+                </fieldset>
+            </aside>
+
+            <div class="sim-output" v-show="isDesktop || simMobileView === 'results'">
+                <nav class="sim-tabs" aria-label="模擬及機率">
+                    <button v-for="(label,tab) in {hand:'試抽手牌',prize:'獎賞分析',math:'理論機率'}" :key="tab"
+                            :aria-pressed="simTab === tab" @click="simTab = tab">[[ label ]]</button>
+                </nav>
+                <div class="sim-scroll" :key="simTab" tabindex="0" :aria-label="simTab === 'math' ? '理論機率' : '試抽結果'" role="region">
+                    <dl class="sim-metrics">
+                        <div><dt>基礎寶可夢</dt><dd>[[ basicCount ]]<span> / [[ deck.length ]]</span></dd></div>
+                        <div><dt>理論重抽率</dt><dd>[[ simHandSize === 7 ? simRedrawChance + '%' : '—' ]]</dd></div>
+                        <div v-if="simTab !== 'math'"><dt>模擬重抽率</dt><dd>[[ simHandSize < 7 ? '—' : simResults.stats.totalRuns ? simResults.stats.mulliganRate + '%' : '未執行' ]]</dd></div>
+                        <div v-else><dt>首手有基礎</dt><dd>[[ basicChance ]]%</dd></div>
+                    </dl>
+                    <div class="sim-warnings" role="status">
+                        <p v-if="simHandSize < 7">不足 7 張，只能預覽，不能模擬重抽或派獎。</p>
+                        <p v-else-if="simPrizeSize < 6">不足 13 張，首手抽 7 張後[[ simPrizeSize ? '只餘 ' + simPrizeSize + ' 張作獎賞' : '沒有餘牌可作獎賞' ]]，只供試算。</p>
+                        <p v-if="isStandardMode && deck.length !== 60">標準牌組須有 60 張，現按 [[ deck.length ]] 張試算。</p>
+                        <p v-if="simUncertain">[[ simUncertain ]] 張的類別或進化階段未明，未計作基礎。</p>
+                        <p v-if="!basicCount">沒有可辨認的基礎寶可夢，無法開局。</p>
+                        <p v-if="simTab !== 'math' && simSettings.initialState === 'sorted'">[[ simFixed ? '分類後沒有洗牌，每次牌序相同。請選洗牌手法或改用完全隨機。' : '從分類牌序開始洗牌，結果可能有偏差，不等同完全隨機。' ]]</p>
+                    </div>
+                    <template v-if="simTab === 'hand'">
+                        <div class="deal-heading">
+                            <div aria-live="polite" aria-atomic="true">
+                                <h3>[[ simHandSize < 7 ? '預覽' : simResults.fromBatch ? '最後一次' : '單次試抽' ]] · [[ simResults.lastHand.length ]] 張</h3>
+                                <span v-if="simResults.lastHand.length && simHandSize === 7" :class="simResults.isMulligan ? 'sim-warn' : 'sim-good'">
+                                    <span class="ms" aria-hidden="true">[[ simResults.isMulligan ? 'refresh' : 'check_circle' ]]</span>
+                                    [[ !basicCount ? '沒有基礎' : simResults.isMulligan ? '沒有基礎，須重抽' : '抽到基礎' ]]
+                                </span>
+                            </div>
+                            <button class="btn outline" @click="dealHand" :disabled="isSimulating || simHandSize < 7 || simFixed">
+                                <span class="ms" aria-hidden="true">shuffle</span>[[ simResults.isMulligan && basicCount ? '重抽一次' : '再抽一次' ]]
+                            </button>
+                        </div>
+                        <div class="sim-hand" :key="handSerial">
+                            <figure v-for="(card,i) in simResults.lastHand" :key="i" :style="{'--order':i}" :title="card.name">
+                                <span class="sim-face-name">[[ card.name ]]</span>
+                                <img v-if="card.image_url" :src="card.image_url" alt="" @error="$event.target.hidden = true">
+                                <b v-if="card.basic">基礎</b>
+                            </figure>
+                        </div>
+                        <template v-if="simResults.lastPrizes.length">
+                            <div class="deal-heading">
+                                <h3>獎賞卡 · [[ simResults.lastPrizes.length ]] 張</h3>
+                                <button @click="revealAll" :disabled="isSimulating" class="btn outline">[[ revealedPrizes.size === simResults.lastPrizes.length ? '全部蓋上' : '全部翻開' ]]</button>
+                            </div>
+                            <div class="sim-hand prizes" :key="'p' + handSerial">
+                                <button v-for="(card,i) in simResults.lastPrizes" :key="i" @click="toggleReveal(i)" :disabled="isSimulating"
+                                        :aria-pressed="revealedPrizes.has(i)" :aria-label="'獎賞卡 ' + (i+1) + (revealedPrizes.has(i) ? ' · ' + card.name + ' · 蓋上' : ' · 翻開')">
+                                    <template v-if="revealedPrizes.has(i)">
+                                        <span class="sim-face-name">[[ card.name ]]</span>
+                                        <img v-if="card.image_url" :src="card.image_url" alt="" @error="$event.target.hidden = true">
+                                    </template>
+                                    <span v-else class="ms" aria-hidden="true">bolt</span>
+                                </button>
+                            </div>
+                        </template>
+                        <p v-else-if="simResults.isMulligan && basicCount" class="sim-note">這一手不派獎。重抽時會放回全部手牌，按原設定重新洗牌。</p>
+                        <button v-if="simResults.stats.totalRuns" class="btn sim-jump" @click="$refs.simStats.focus(); $refs.simStats.scrollIntoView({block:'start'})">
+                            查看統計<span aria-hidden="true" class="ms">arrow_downward</span>
+                        </button>
+                        <details class="sim-names" v-if="simResults.lastHand.length">
+                            <summary>查看卡名</summary>
+                            <p>手牌：[[ simResults.lastHand.map(c => c.name).join('、') ]]</p>
+                            <p v-if="revealedPrizes.size">已翻開：[[ simResults.lastPrizes.filter((_,i) => revealedPrizes.has(i)).map(c => c.name).join('、') ]]</p>
+                        </details>
+                    </template>
+                    <template v-else>
+                        <p v-if="simTab === 'math'" class="sim-note">完全隨機、不放回。首手抽 [[ simHandSize ]] 張，獎賞 [[ simPrizeSize ]] 張。只合併相同卡名，未選即顯示全部。</p>
+                        <p v-else class="sim-note">選擇要追蹤的卡牌，再執行模擬。按相同卡名合計，組合只列出所選的卡牌。</p>
+                        <div class="sim-pick">
+                            <h3>已選 [[ simSelection.size ]] 款</h3>
+                            <button class="btn" @click="simTab === 'math' ? toggleMathTarget() : togglePrizeTarget()"
+                                    :disabled="!simSelection.size || (isSimulating && simTab === 'prize')">清除選取</button>
+                        </div>
+                        <div class="sim-choices" role="group" aria-label="選取卡牌">
+                            <label v-for="card in uniqueDeckList" :key="card.name" class="sim-check">
+                                <input type="checkbox" :checked="simSelection.has(card.name)" :disabled="isSimulating && simTab === 'prize'"
+                                       @change="simTab === 'math' ? toggleMathTarget(card.name) : togglePrizeTarget(card.name)">
+                                <span>[[ card.name ]]</span><span>×[[ card.count ]]</span>
+                            </label>
+                        </div>
+                        <template v-if="simTab === 'prize'">
+                            <p class="sim-note" role="status" v-if="!simPrizeSize || !basicCount">這個牌組無法派獎，沒有入獎組合。</p>
+                            <p class="sim-note" role="status" v-else-if="!simSelection.size">請先選擇至少一款卡牌。</p>
+                            <p class="sim-note" role="status" v-else-if="simResults.stats.totalRuns && !simResults.stats.prizeRuns">上次全數須重抽，沒有派獎樣本。請增加模擬次數或檢查洗牌設定。</p>
+                            <p class="sim-note" role="status" v-else-if="!simResults.prizeStats.length">[[ isSimulating ? '正在統計入獎組合…' : '尚未分析這個選擇，請執行模擬。' ]]</p>
+                            <table v-else class="sim-table">
+                                <caption>上次派獎 [[ simResults.stats.prizeRuns.toLocaleString() ]] 次（共試抽 [[ simResults.stats.totalRuns.toLocaleString() ]] 次），比例以派獎次數計。</caption>
+                                <thead><tr><th>入獎組合</th><th>次數</th><th>比例</th></tr></thead>
+                                <tbody><tr v-for="(res,i) in simRows.slice(0,simLimit)" :key="i">
+                                    <td><span v-if="!Object.keys(res.combo).length">全部未入獎</span><span v-for="(qty,name) in res.combo" :key="name" class="sim-hit">[[ name ]] × [[ qty ]]</span></td>
+                                    <td>[[ res.count.toLocaleString() ]]</td><td>[[ res.prob ]]%</td>
+                                </tr></tbody>
+                            </table>
+                        </template>
+                        <template v-else-if="simPrizeSize">
+                            <label class="sim-check sim-raw"><input type="checkbox" v-model="mathRawPrizes">不限首手，試算隨機 [[ simPrizeSize ]] 張入獎</label>
+                        </template>
+                    </template>
+                    <table v-if="simTab === 'math' || (simTab === 'hand' && simResults.stats.totalRuns)" ref="simStats" tabindex="-1" class="sim-table">
+                        <caption v-if="simTab === 'math'">首手不設條件。[[ !simPrizeSize ? '沒有餘牌，入獎機率不適用。' : mathRawPrizes ? '不限首手，並非實際派獎。' : '入獎只計首手有基礎的情況。' ]]</caption>
+                        <caption v-else>首手按上次 [[ simResults.stats.totalRuns.toLocaleString() ]] 次模擬計（[[ simResults.stats.mulliganCount.toLocaleString() ]] 次須重抽）。[[ simResults.stats.prizeRuns ? '入獎按 ' + simResults.stats.prizeRuns.toLocaleString() + ' 次派獎計。' : '沒有派獎樣本。' ]]同名合併，不包括手動試抽。</caption>
+                        <thead><tr><th>卡牌</th><th>首手 ≥1</th><th>入獎 ≥1</th><th v-if="simTab === 'math'">入獎 ≥2</th></tr></thead>
+                        <tbody><tr v-for="stat in simRows.slice(0,simLimit)" :key="stat.name">
+                            <td>[[ stat.name ]] <span>×[[ stat.count ]]</span></td>
+                            <td>[[ stat.handProb ]]%</td>
+                            <td>[[ stat.prizeProb == null ? '—' : stat.prizeProb + '%' ]]</td>
+                            <td v-if="simTab === 'math'">[[ stat.prizeProb2 == null || stat.count < 2 ? '—' : stat.prizeProb2 + '%' ]]</td>
+                        </tr></tbody>
+                    </table>
+                    <button class="btn outline sim-more" v-if="simRows.length > simLimit" @click="simLimit += 40">顯示更多（[[ simLimit ]] / [[ simRows.length ]]）</button>
+                </div>
+            </div>
+            <footer class="sim-run" v-if="simTab !== 'math' || isSimulating">
+                <p v-if="isSimulating" class="sr-only" role="status">正在模擬，可隨時取消。</p>
+                <p v-else-if="simError" role="alert" class="sim-warn">[[ simError ]]</p>
+                <p v-else-if="simMessage && !isSimulating" role="status">[[ simMessage ]]</p>
+                <button class="btn" :class="isSimulating ? 'outline' : 'primary'" :disabled="simHandSize < 7 || (!isSimulating && simTab === 'prize' && (!simSelection.size || !simPrizeSize || !basicCount))"
+                        @click="isSimulating ? stopSimulation() : runSimulation()">
+                    <span class="ms" aria-hidden="true">[[ isSimulating ? 'stop' : 'play_arrow' ]]</span>
+                    [[ isSimulating ? '取消模擬 · ' + simProgress + '%' : '執行模擬 · ' + simSettings.iterations.toLocaleString() + ' 次' ]]
+                </button>
+            </footer>
+        </div>
+    </section>
+</div>

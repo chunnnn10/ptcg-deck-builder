@@ -9,7 +9,7 @@ const read = path => readFileSync(`frontend/${path}`, 'utf8');
 const vue = readFileSync(process.env.VUE_JS || '/tmp/vue.global.prod.js', 'utf8');
 const hash = createHash('sha384').update(vue).digest('base64');
 assert.ok(read('html/index.html').includes(`integrity="sha384-${hash}"`), '請指定與 index.html 相符的 VUE_JS');
-const scripts = [vue, ...['deck_codec', 'deck_manager', 'io_manager'].map(name => read(`js/${name}.js`))];
+const scripts = [vue, ...['deck_codec', 'deck_manager', 'studio_library', 'studio_events', 'studio_output', 'io_manager'].map(name => read(`js/${name}.js`))];
 let browser;
 before(async () => {
     browser = await chromium.launch({ executablePath: process.env.CHROME_BIN || '/usr/bin/google-chrome', headless: true, args: ['--no-sandbox'] });
@@ -28,7 +28,7 @@ async function mount(t, viewport = { width: 1440, height: 900 }) {
     });
     // This page never connects to the running application, external services or a database.
     await page.route('**/*', route => route.abort());
-    await page.setContent(`<style>.ms{display:none}</style><div id="app">${read('html/partials/modals/io.html')}</div>`);
+    await page.setContent(`<style>.ms{display:none}</style><div id="app">${['library','events','io','output'].map(file => read(`html/partials/modals/${file}.html`)).join('\n')}</div>`);
     await page.addScriptTag({ content: read('js/vendor/tailwind-3.4.17.js') });
     for (const content of scripts) await page.addScriptTag({ content });
     await page.evaluate(() => {

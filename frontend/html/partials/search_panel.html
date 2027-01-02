@@ -1,110 +1,121 @@
-<section class="h-full flex flex-col bg-gray-900">
-    <div class="h-12 px-3 border-b border-gray-700 bg-gray-800 flex items-center justify-between">
-        <div class="font-bold text-sm text-gray-100 flex items-center gap-2">
-            <span class="ms text-blue-300" aria-hidden="true">search</span>
-            <span>Search</span>
+<section class="library h-full flex flex-col" aria-label="卡牌庫">
+    <div class="panel-title">
+        <h2>卡牌庫</h2>
+        <div class="segment ml-auto" role="group" aria-label="卡牌語言">
+            <button @click="currentLang = 'tw'" :aria-pressed="currentLang === 'tw'">繁中</button>
+            <button @click="currentLang = 'jp'" :aria-pressed="currentLang === 'jp'">日文</button>
         </div>
-        <button @click="closeSidePanel" class="md:hidden w-8 h-8 rounded hover:bg-gray-700 text-gray-400 hover:text-white">
-            <span class="ms" aria-hidden="true">close</span>
-        </button>
+        <button @click="closeSidePanel" class="icon-btn" aria-label="收起卡牌庫"><span class="ms" aria-hidden="true">close</span></button>
     </div>
-
-    <div class="p-3 border-b border-gray-800 space-y-2">
-        <div class="relative">
-            <span class="absolute inset-y-0 left-0 flex items-center pl-3 text-gray-500">
-                <span class="ms" aria-hidden="true">search</span>
-            </span>
-            <input v-model="searchQuery"
-                   @keyup.enter="searchCards"
-                   type="text"
-                   class="w-full bg-gray-950 text-white border border-gray-700 rounded px-9 py-2 text-sm focus:outline-none focus:border-blue-500"
-                   placeholder="搜尋卡片...">
-            <button @click="searchCards"
-                    class="absolute inset-y-1 right-1 px-2 rounded bg-blue-600 hover:bg-blue-500 text-white text-xs">
-                Go
+    <div class="library-tools custom-scroll">
+        <form class="search-box" role="search" @submit.prevent="submitSearch">
+            <span class="ms" aria-hidden="true">search</span>
+            <input id="card-search" ref="searchInput" :key="inputEpoch" :value="searchQuery" type="text" enterkeyhint="search"
+                   @compositionstart="startComposition" @compositionend="inputSearch" @input="inputSearch" @change="composing && inputSearch($event)"
+                   aria-label="搜尋卡名或編號" placeholder="搜尋卡名或編號" autocomplete="off" spellcheck="false" aria-keyshortcuts="/"
+                   aria-controls="card-results">
+            <button v-if="searchQuery" type="button" class="icon-btn" @click="clearFilter('query')" aria-label="清除關鍵字"><span class="ms" aria-hidden="true">close</span></button>
+            <kbd v-else>/</kbd>
+            <button class="btn primary" type="submit">搜尋</button>
+        </form>
+        <div class="filter-row">
+            <button id="card-filter-toggle" @click="showFilters = !showFilters" :aria-expanded="showFilters" aria-controls="card-filters" class="btn outline">
+                <span class="ms" aria-hidden="true">tune</span>篩選<span v-if="hasActiveFilters">[[ filterChips.length ]]</span>
+                <span class="ms" aria-hidden="true">[[ showFilters ? 'expand_less' : 'expand_more' ]]</span>
             </button>
+            <select v-model="searchOrder" aria-label="結果排序">
+                <option value="default">預設排序</option><option value="name">卡名排序</option><option value="set">系列編號</option><option value="hp">HP 由高至低</option>
+            </select>
         </div>
-
-        <button @click="showFilters = !showFilters"
-                class="w-full flex items-center justify-between text-xs text-gray-300 bg-gray-800 hover:bg-gray-750 border border-gray-700 rounded px-3 py-2">
-            <span><span class="ms mr-2" :class="{'text-blue-300': hasActiveFilters}" aria-hidden="true">filter_alt</span>Filters</span>
-            <span class="ms" aria-hidden="true">[[ showFilters ? 'expand_less' : 'expand_more' ]]</span>
-        </button>
-
-        <div v-show="showFilters" class="grid grid-cols-2 gap-2">
-            <select v-model="searchFilters.type" @change="searchCards" class="bg-gray-950 text-white border border-gray-700 rounded text-xs py-2 px-2 outline-none focus:border-blue-500">
-                <option value="">Type</option>
-                <option value="Pokémon">Pokémon</option>
-                <option value="Trainer">Trainer</option>
-                <option value="Item">Item</option>
-                <option value="Pokémon Tool">Tool</option>
-                <option value="Supporter">Supporter</option>
-                <option value="Stadium">Stadium</option>
-                <option value="Energy">Energy</option>
+        <div v-show="showFilters" id="card-filters" class="filter-grid" role="group" aria-label="篩選條件">
+            <select v-model="searchFilters.type" aria-label="卡種" @change="searchCards">
+                <option value="">所有卡種</option>
+                <option value="Pokémon">寶可夢</option>
+                <option value="Trainer">訓練家</option>
+                <option value="Item">物品</option>
+                <option value="Pokémon Tool">寶可夢道具</option>
+                <option value="Supporter">支援者</option>
+                <option value="Stadium">競技場</option>
+                <option value="Energy">能量</option>
             </select>
-            <select v-model="searchFilters.element" @change="searchCards" class="bg-gray-950 text-white border border-gray-700 rounded text-xs py-2 px-2 outline-none focus:border-blue-500">
-                <option value="">Element</option>
-                <option value="Grass">Grass</option>
-                <option value="Fire">Fire</option>
-                <option value="Water">Water</option>
-                <option value="Lightning">Lightning</option>
-                <option value="Psychic">Psychic</option>
-                <option value="Fighting">Fighting</option>
-                <option value="Darkness">Darkness</option>
-                <option value="Metal">Metal</option>
-                <option value="Dragon">Dragon</option>
-                <option value="Colorless">Colorless</option>
+            <select v-model="searchFilters.element" aria-label="屬性" @change="searchCards">
+                <option value="">所有屬性</option>
+                <option v-for="el in ['Grass','Fire','Water','Lightning','Psychic','Fighting','Darkness','Metal','Dragon','Colorless','Fairy']" :key="el" :value="el">[[ filterNames[el] ]]</option>
             </select>
-            <select v-model="searchFilters.stage" @change="searchCards" class="bg-gray-950 text-white border border-gray-700 rounded text-xs py-2 px-2 outline-none focus:border-blue-500">
-                <option value="">Stage</option>
-                <option value="Basic">Basic</option>
-                <option value="Stage 1">Stage 1</option>
-                <option value="Stage 2">Stage 2</option>
-                <option value="VMAX">VMAX</option>
-                <option value="VSTAR">VSTAR</option>
+            <select v-model="searchFilters.stage" aria-label="進化階段" @change="searchCards">
+                <option value="">進化階段</option><option value="Basic">基礎</option><option value="Stage 1">一階</option><option value="Stage 2">二階</option>
+                <option value="VMAX">VMAX</option><option value="VSTAR">VSTAR</option>
             </select>
-            <select v-model="searchFilters.regulation" @change="searchCards" class="bg-gray-950 text-white border border-gray-700 rounded text-xs py-2 px-2 outline-none focus:border-blue-500">
-                <option value="">Regulation</option>
-                <option value="standard">Standard</option>
-                <option value="expanded">Expanded</option>
+            <select class="facet-set" v-model="facets.set" aria-label="結果內的擴充包" :disabled="loading || !resultSets.length">
+                <option value="">擴充包</option><option v-for="code in resultSets" :key="code" :value="code">[[ code ]]</option>
             </select>
-            <button v-if="hasActiveFilters"
-                    @click="searchFilters.type='';searchFilters.element='';searchFilters.stage='';searchFilters.regulation='';searchCards()"
-                    class="col-span-2 text-xs text-red-300 hover:text-red-200 py-1">
-                Clear filters
+            <select class="facet-mark" v-model="facets.mark" aria-label="結果內的賽制標記" :disabled="loading || !resultMarks.length">
+                <option value="">賽制標記</option><option v-for="mark in resultMarks" :key="mark" :value="mark">[[ mark ]]</option>
+            </select>
+            <select v-model="searchFilters.regulation" aria-label="賽制" @change="searchCards">
+                <option value="">所有賽制</option><option value="standard">標準賽</option><option value="expanded">非標準</option>
+            </select>
+            <p>擴充包及標記只篩選本次結果。</p>
+        </div>
+        <div v-if="hasActiveFilters" class="filter-chips">
+            <button v-for="chip in filterChips" :key="chip.key" @click="clearFilter(chip.key)" :aria-label="'移除篩選：' + chip.label">
+                <span>[[ chip.label ]]</span><span class="ms" aria-hidden="true">close</span>
             </button>
+            <button @click="clearFilter()">清除篩選</button>
         </div>
     </div>
-
-    <div class="flex-1 overflow-y-auto custom-scroll p-3">
-        <div v-if="loading" class="text-center mt-12 text-gray-400">
-            <span class="ms animate-spin ms-2x" aria-hidden="true">progress_activity</span>
-            <p class="mt-2 text-sm">Searching...</p>
-        </div>
-        <div v-else-if="searchResults.length === 0" class="text-center mt-16 text-gray-500">
-            <span class="ms ms-2x mb-3 opacity-50" aria-hidden="true">search</span>
-            <p class="text-sm">Enter a card name or filter.</p>
-        </div>
-        <div v-else class="grid grid-cols-3 gap-2">
-            <div v-for="card in searchResults"
-                 :key="card.card_id || card.id"
-                 @click="openModal(card)"
-                 @contextmenu.prevent="openContextMenu($event, card)"
-                 draggable="true"
-                 @dragstart="handleDragStart($event, card, 'search')"
-                 class="relative group cursor-pointer card-hover">
-                <img :src="card.image_url"
-                     class="rounded w-full object-cover aspect-[2.5/3.5] bg-gray-800"
-                     loading="lazy"
-                     @error="handleImageError">
-                <div v-if="getSameNameCount(card) > 0 || getCardCountById(card.card_id) > 0"
-                     :title="getCardLimitLabel(card)"
-                     :aria-label="getCardLimitLabel(card)"
-                     class="absolute top-1 right-1 left-1 text-white text-[10px] leading-tight font-bold px-1.5 py-0.5 rounded text-center truncate shadow border"
-                     :class="getCardCountById(card.card_id) > 0 ? 'bg-blue-600/95 border-white' : 'bg-amber-700/95 border-amber-300'">
-                    [[ getCardLimitLabel(card) ]]
-                </div>
+    <button v-if="canGoBack" class="btn search-back" @click="returnToResults"><span class="ms" aria-hidden="true">arrow_back</span>返回上次搜尋</button>
+    <div class="flex-1 overflow-y-auto custom-scroll results" ref="resultPane" id="card-results" role="region" tabindex="-1"
+         aria-label="搜尋結果" :aria-busy="loading" @scroll.passive="rememberScroll">
+        <div v-if="composing" class="results-status" role="status">選字完成後會自動搜尋。</div>
+        <template v-else-if="loading">
+            <div class="results-status" role="status">
+                [[ slowSearch ? '連線較慢，仍在搜尋…' : '正在搜尋…' ]]
+                <button class="btn outline" v-if="slowSearch" @click="resultPane.focus({ preventScroll: true }); searchCards()">重試</button>
             </div>
+            <div class="result-grid" aria-hidden="true"><div v-for="n in 6" :key="n" class="art-frame skeleton"></div></div>
+        </template>
+        <div v-else-if="searchError" role="alert" class="empty-search search-error">
+            <span class="ms" aria-hidden="true">error</span>
+            <p>[[ searchError ]]</p>
+            <button @click="resultPane.focus({ preventScroll: true }); searchCards()" class="btn outline"><span class="ms" aria-hidden="true">refresh</span>重試</button>
         </div>
+        <div v-else-if="!filteredCards.length" class="empty-search" role="status">
+            <span class="ms" aria-hidden="true">[[ searched ? 'search_off' : 'style' ]]</span>
+            <h3>[[ searched ? '找不到符合條件的卡牌' : '尋找下一張關鍵卡' ]]</h3>
+            <p>[[ searched ? '試試縮短關鍵字，或減少篩選條件。' : '輸入卡名、編號，或按卡種瀏覽。' ]]</p>
+            <div v-if="!searched" class="search-types">
+                <button class="btn outline" v-for="type in ['Pokémon','Trainer','Energy']" :key="type" @click="searchFilters.type = type; searchCards()">[[ filterNames[type] ]]</button>
+            </div>
+            <button v-else class="btn outline" @click="searchInput?.focus(); searchInput?.select()">修改關鍵字</button>
+        </div>
+        <template v-else>
+            <div class="results-status" role="status">
+                <strong>[[ filteredCards.length === 50 ? '首 50' : filteredCards.length ]] 款印刷</strong>
+                <span>[[ previewReadOnly ? '牌組唯讀' : `牌組 ${activeDeckTab ? tabCount(activeDeckTab) : 0} 張` ]]</span>
+            </div>
+            <div class="result-grid">
+                <article v-for="card in filteredCards.slice(0, searchLimit)" :key="card.printingId" class="result-tile"
+                         @click="openModal(card)" @contextmenu.prevent="openContextMenu($event, card)"
+                         :draggable="!previewReadOnly" @dragstart="handleDragStart($event, card, 'search')" @dragend="endDrag">
+                    <button class="art-frame" :aria-label="'查看 ' + (card.name || card.printingId) + ' ' + [card.set_code, card.set_number || card.printingId].join(' ')" :title="getCardLimitLabel(card)">
+                        <img v-if="card.image_url" :key="card.image_url" :src="card.image_url" alt="" draggable="false" loading="lazy" decoding="async" @load="imageReady" @error="cardArtFailed">
+                        <span class="missing-print">[[ card.name || card.printingId ]]</span>
+                        <span v-if="card.regulation_mark" class="mark">[[ card.regulation_mark ]]</span>
+                        <span v-if="specialRule(card)" class="rule-tag">[[ specialRule(card) ]]</span>
+                    </button>
+                    <strong :title="card.name" :lang="currentLang === 'jp' ? 'ja' : 'zh-Hant'">[[ card.name || card.printingId ]]</strong>
+                    <span class="result-ref">[[ card.set_code ]] [[ card.set_number || card.printingId ]]</span>
+                    <span v-if="getSameNameCount(card) > printCount(card)" class="alias-count" :title="getCardLimitLabel(card)">同名 [[ getSameNameCount(card) ]]</span>
+                    <div class="stepper" @click.stop>
+                        <button :disabled="!printCount(card) || previewReadOnly" @click="removePrint(card)" :aria-label="'移除一張 ' + card.name"><span class="ms" aria-hidden="true">remove</span></button>
+                        <b :title="getCardLimitLabel(card)">[[ printCount(card) ]]</b>
+                        <button @click="addToDeck(card)" :disabled="!!addLimit(card)" :aria-label="'加入一張 ' + card.name" :title="addLimit(card) || '加入一張'"><span class="ms" aria-hidden="true">add</span></button>
+                    </div>
+                </article>
+            </div>
+            <button v-if="searchLimit < filteredCards.length" class="btn outline w-full mt-4" @click="searchLimit += 48">載入更多卡牌</button>
+            <p class="results-cap" v-else-if="searchResults.length >= 50">每次最多顯示 50 款，請收窄搜尋條件。</p>
+        </template>
     </div>
 </section>

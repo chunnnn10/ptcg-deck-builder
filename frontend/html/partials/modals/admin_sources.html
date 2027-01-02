@@ -1,0 +1,244 @@
+<!-- 來源切換只讀資料。手動工作與排程分開顯示。 -->
+<div v-if="showDeckAdmin && deckAdminTab !== 'roles'" data-layer="匯入牌組管理" class="source-admin"
+     :style="{ '--source-height': sourceHeight }">
+    <div class="modal-panel source-panel" role="dialog" aria-labelledby="source-title">
+        <div class="source-head">
+            <h2 id="source-title">牌組來源</h2>
+            <button v-if="!sourceDenied" class="btn outline source-toggle" @click="switchSourcePane"
+                    :aria-controls="sourceTools ? 'source-overview' : 'source-tools'">[[ sourceTools ? '同步狀態' : '手動工具' ]]</button>
+            <button v-if="!sourceDenied" class="icon-btn source-reload" aria-label="重新整理" title="重新整理"
+                    :disabled="updateOverview.loading || sourceBusy" @click="refreshSource">
+                <span class="ms" aria-hidden="true">refresh</span><span>[[ updateOverview.loading ? '讀取中…' : '重新整理' ]]</span>
+            </button>
+            <button class="icon-btn" data-dismiss aria-label="關閉" @click="showDeckAdmin = false"><span class="ms" aria-hidden="true">close</span></button>
+        </div>
+        <p v-if="sourceDenied" class="source-denied" role="alert">[[ sourceDenied ]]</p>
+        <template v-else>
+            <nav class="source-nav" aria-label="牌組來源">
+                <button @click="openDeckAdmin" :aria-pressed="sourceJP"><span class="ms" aria-hidden="true">storefront</span>奶爸</button>
+                <button @click="openLimitlessAdmin" :aria-pressed="!sourceJP"><span class="ms" aria-hidden="true">emoji_events</span>Limitless</button>
+            </nav>
+            <div class="source-body" :key="deckAdminTab" :class="{ 'source-tools-open': sourceTools }">
+                <section id="source-overview" tabindex="-1" aria-label="同步狀態">
+                    <div v-if="updateOverview.error || updateOverview.expired" class="source-alert" role="alert">
+                        [[ updateOverview.error || '同步概覽已過期。' ]] [[ updateOverview.snapshot ? '以下為上次資料，只供參考。' : '' ]]
+                        <button class="btn outline" @click="loadUpdateOverview" :disabled="updateOverview.loading">重試讀取</button>
+                    </div>
+                    <p v-if="updateOverview.loading" role="status">正在讀取同步狀態…</p>
+                    <template v-if="updateOverview.snapshot">
+                        <h3>庫內最新[[ sourceJP ? '牌組' : '賽事' ]]日期</h3>
+                        <dl class="source-dates">
+                            <div v-for="region in sourceSchedule.regions" :key="region.label">
+                                <dt>[[ region.label ]]</dt><dd>[[ region.date || '未有有效日期' ]]</dd>
+                            </div>
+                        </dl>
+                        <p class="source-backlog">[[ sourceJP ? '待補詳情' : '已記錄的牌表缺口' ]] <b>[[ sourceSchedule.backlog ?? '未知' ]]</b></p>
+                        <p v-if="sourceJP && sourceSchedule.paged_shop !== true" class="source-scope">
+                            <span class="ms" aria-hidden="true">info</span>
+                            <span>[[ sourceSchedule.paged_shop === false ? '未獲分頁授權。只同步兩個首頁及待補詳情，不涵蓋全部歷史。' : '分頁授權未知，不能完整掃描。' ]]</span>
+                        </p>
+                        <div class="source-schedule">
+                            <div class="source-between"><h3>自動排程</h3><span>[[ sourceSchedule.zone || '時區未知' ]]</span></div>
+                            <p>截至 [[ sourceSchedule.as_of || '未知' ]] · 資料日不代表同步成功</p>
+                            <article v-for="(job,i) in sourceSchedule.jobs" :key="job.pipeline" class="source-job">
+                                <div class="source-between">
+                                    <h4><span class="ms" aria-hidden="true">[[ i ? 'history' : 'event_repeat' ]]</span>[[ i ? '歷史窗口' : '日更任務' ]]</h4>
+                                    <b :class="{ 'source-warning': ['failed','partial','unknown','expired'].includes(job.status) || job.status == null }">[[ pipelineStates[job.status] || '未知' ]]</b>
+                                </div>
+                                <p>[[ i ? '窗口起點' : '任務日' ]]　[[ sourceDue(job.due) ]]</p>
+                                <p>最後成功　<strong>[[ job.last_success || '未有紀錄' ]]</strong></p>
+                                <p v-if="job.status === 'waiting'">尚未派工，原因未明，不代表來源停更。</p>
+                                <p v-if="job.retry_at" class="source-warning">預計重試　[[ job.retry_at ]]</p>
+                                <p v-else-if="['failed','partial'].includes(job.status)" class="source-warning">[[ i ? '本窗口沒有重試時間，留待下個窗口再核對。' : '未有重試時間。' ]]</p>
+                                <p v-if="job.error" class="source-warning">上次異常：[[ job.error === 'Worker lease expired' ? '工作程序的租約已過期。' : job.error ]]</p>
+                                <details class="source-detail">
+                                    <summary>[[ i ? '補漏紀錄與進度' : '日更紀錄與下次排程' ]]<span class="ms" aria-hidden="true">expand_more</span></summary>
+                                    <p v-if="!i">下次日更時段　[[ job.enabled === false ? '已停用' : sourceSchedule.next_daily || '未知' ]]</p>
+                                    <p v-else>補漏間隔　[[ sourceSchedule.interval ? sourceSchedule.interval + ' 分鐘' : '未知' ]]</p>
+                                    <p>最後嘗試　[[ job.last_attempt || '未有紀錄' ]]<span v-if="job.attempt">（第 [[ job.attempt ]] 次）</span></p>
+                                    <p v-if="job.last_attempt">上次結果：[[ pipelineStates[job.last_status] || '未知' ]]。寫入 [[ job.changed ?? '未知' ]]、無變動 [[ job.unchanged ?? '未知' ]]、失敗或隔離 [[ job.failed ?? '未知' ]]、待處理 [[ job.pending ?? '未知' ]]。</p>
+                                    <template v-if="i && (!sourceJP || sourceSchedule.paged_shop === true)">
+                                        <p v-for="region in sourceSchedule.regions" :key="region.label">[[ region.label ]] 下頁：[[ region.page ?? '未知' ]]</p>
+                                        <p>下頁是已儲存的游標，不代表已掃畢所有舊頁。</p>
+                                    </template>
+                                </details>
+                            </article>
+                        </div>
+                        <details class="source-detail source-extra">
+                            <summary>官方卡庫日更 · [[ pipelineStates[sourceSchedule.official.status] || '未知' ]]<span class="ms" aria-hidden="true">expand_more</span></summary>
+                            <p>任務日 [[ sourceSchedule.official.due || '未知' ]]</p>
+                            <p>最後成功 [[ sourceSchedule.official.last_success || '未有紀錄' ]]</p>
+                            <p>最後嘗試 [[ sourceSchedule.official.last_attempt || '未有紀錄' ]]</p>
+                            <p v-if="sourceSchedule.official.last_attempt">寫入 [[ sourceSchedule.official.changed ?? '未知' ]]、無變動 [[ sourceSchedule.official.unchanged ?? '未知' ]]、失敗或隔離 [[ sourceSchedule.official.failed ?? '未知' ]]、待處理 [[ sourceSchedule.official.pending ?? '未知' ]]。</p>
+                            <p v-if="sourceSchedule.official.error" class="source-warning">[[ sourceSchedule.official.error ]]</p>
+                            <p v-if="sourceSchedule.official.retry_at">預計重試 [[ sourceSchedule.official.retry_at ]]</p>
+                        </details>
+                    </template>
+                    <details v-if="sourceJP" class="source-detail source-extra">
+                        <summary>資料庫與各項更新紀錄<span class="ms" aria-hidden="true">expand_more</span></summary>
+                        <p v-if="sourceReads.stats?.loading" role="status">正在讀取統計…</p>
+                        <p v-if="sourceReads.stats?.error" role="alert">[[ sourceReads.stats.error ]]<button class="btn outline" @click="loadDbStats">重試讀取</button></p>
+                        <template v-if="sourceReady('stats') && dbStats">
+                            <p>卡牌 [[ dbStats.cards_total ?? '未知' ]] · 對照 [[ dbStats.mapping_total ?? '未知' ]]（高信心 [[ dbStats.mapping_high ?? '未知' ]]）</p>
+                            <p>已匯入 [[ dbStats.decks_total ?? '未知' ]] 副，含卡牌 [[ dbStats.decks_with_cards ?? '未知' ]] 副。</p>
+                            <p>未核實的最大牌組日期：[[ dbStats.latest_deck_date || '未知' ]]</p>
+                        </template>
+                        <h4>各項最後成功（含手動）</h4>
+                        <p v-if="sourceReads.shop?.error" class="source-warning">連線中斷，以下為上次讀取的紀錄，請重新整理。</p>
+                        <div v-for="item in sourceShopHistory" :key="item.label" class="source-history">
+                            <b>[[ item.label ]]</b>　[[ item.date || (sourceReady('shop') ? '未有紀錄' : '未知') ]]
+                            <p v-if="item.summary">掃描 [[ item.summary.pages_done ?? '未知' ]] / [[ item.summary.total_pages ?? '未知' ]] 頁，新增 [[ item.summary.decks_new ?? '未知' ]]、略過 [[ item.summary.decks_skipped ?? '未知' ]]、失敗 [[ item.summary.decks_failed ?? '未知' ]]。</p>
+                        </div>
+                    </details>
+                    <button class="btn primary source-toggle" @click="switchSourcePane">查看手動工具<span class="ms" aria-hidden="true">arrow_forward</span></button>
+                </section>
+
+                <section id="source-tools" tabindex="-1" aria-label="手動工具">
+                    <div class="source-between"><h3>手動工具</h3><span>[[ sourceJP ? '奶爸' : 'Limitless' ]]</span></div>
+                    <p>兩個來源共用寫入鎖。關閉視窗只停止查詢，不會取消任務。</p>
+                    <p v-if="sourceBusy" class="source-scope source-submitting" tabindex="-1" role="status">正在核對或提交，請稍候，毋須重複操作。</p>
+                    <p v-else-if="sourceNotice.text" class="source-feedback" tabindex="-1" :class="{ 'source-warning': sourceNotice.warning }" :role="sourceNotice.warning ? 'alert' : 'status'">[[ sourceNotice.text ]]</p>
+                    <p v-if="sourceBlocked" class="source-warning" role="status">[[ sourceBlocked ]]</p>
+                    <div v-for="row in sourceTaskRows" :key="row.key" class="source-task">
+                        <div class="source-between"><b>[[ row.title ]]</b><b :class="{ 'source-warning': row.warning }">[[ pipelineStates[row.status] || '未知' ]]</b></div>
+                        <p v-if="row.read.error" class="source-warning" role="alert">[[ row.read.error ]]<span v-if="row.read.checked"> 最後連線（本機）[[ row.read.checked ]]；以下數字只供參考。</span></p>
+                        <button v-if="row.key === 'manual' && row.read.error && !row.read.retrying && !row.read.loading" class="btn outline" @click="detachManualJob">停止查詢（不取消）</button>
+                        <template v-if="row.task">
+                            <div v-if="row.task.running && !row.read.error" class="source-progress">
+                                <progress :aria-label="row.title" :value="row.progress" max="100"></progress>
+                                <span>[[ row.progress === null ? '進度未知' : row.progress + '%' ]]</span>
+                            </div>
+                            <p v-if="row.message && (row.task.running || row.warning)">[[ row.message === 'Worker lease expired' ? '工作程序的租約已過期，請核對已寫入的資料。' : row.message ]]</p>
+                            <details v-if="row.task.run_id || row.task.running || row.message" class="source-detail">
+                                <summary>任務詳情<span class="ms" aria-hidden="true">expand_more</span></summary>
+                                <p v-if="row.task.run_id">任務編號　[[ row.task.run_id ]]</p>
+                                <p v-if="row.task.attempt">第 [[ row.task.attempt ]] 次嘗試</p>
+                                <p v-if="row.read.checked">最後連線（本機）[[ row.read.checked ]]</p>
+                                <p v-if="row.message && !row.task.running && !row.warning">[[ row.message ]]</p>
+                                <template v-if="!row.task.running || row.progress !== null">
+                                    <p v-if="row.key === 'shop'">掃描 [[ row.task.pages_done ?? '未知' ]] / [[ row.task.total_pages ?? '未知' ]] 頁，新增 [[ row.task.decks_new ?? '未知' ]]、略過 [[ row.task.decks_skipped ?? '未知' ]]、失敗 [[ row.task.decks_failed ?? '未知' ]]。</p>
+                                    <p v-if="row.key === 'mapping'">已處理 [[ row.task.processed ?? '未知' ]]、已配對 [[ row.task.matched ?? '未知' ]]、未配對 [[ row.task.unmatched ?? '未知' ]]、錯誤 [[ row.task.errors ?? '未知' ]]。</p>
+                                    <p v-if="row.key === 'limitless'">賽事 [[ row.task.tournaments_done ?? '未知' ]] / [[ row.task.tournaments_found ?? '未知' ]]，發現牌組 [[ row.task.decks_found ?? '未知' ]]、已讀取 [[ row.task.decks_fetched ?? '未知' ]]、略過 [[ row.task.decks_skipped ?? '未知' ]]、失敗 [[ row.task.decks_failed ?? '未知' ]]。</p>
+                                    <p v-if="row.key === 'rematch'">已處理 [[ row.task.processed ?? '未知' ]] / [[ row.task.total ?? '未知' ]]、已配對 [[ row.task.matched ?? '未知' ]]、仍缺 [[ row.task.still_missing ?? '未知' ]]、錯誤 [[ row.task.errors ?? '未知' ]]。TCGdex：[[ row.task.use_tcgdex == null ? '未知' : row.task.use_tcgdex ? '開啟' : '關閉' ]]</p>
+                                    <p v-if="row.task.elapsed">耗時 [[ row.task.elapsed ]]</p>
+                                </template>
+                            </details>
+                            <button v-if="row.key === 'rematch' && row.task.running" class="btn outline" @click="stopLimitlessRematch"
+                                    :disabled="sourceBusy || !!row.read.error || !row.task.run_id || row.status === 'cancelling'">[[ row.status === 'cancelling' ? '正在停止…' : '要求停止對卡' ]]</button>
+                        </template>
+                    </div>
+                    <template v-if="sourceJP">
+                        <details class="source-action" name="source-action">
+                            <summary><span class="ms" aria-hidden="true">sync</span>更新前頁<span class="ms" aria-hidden="true">expand_more</span></summary>
+                            <p>由日本及國際列表首頁開始。未獲分頁授權時各取一頁，獲授權時預設日本五頁、國際兩頁。不會更改日更排程。</p>
+                            <label>機器人數目（1–16）<input v-model.number="dailyUpdateBotCount" inputmode="numeric" type="number" min="1" max="16"></label>
+                            <button class="btn primary" @click="startDailyUpdate" :disabled="sourceBusy || !!sourceBlocked">更新前頁</button>
+                        </details>
+                        <details class="source-action" name="source-action">
+                            <summary><span class="ms" aria-hidden="true">manage_search</span>偵測及補回缺漏<span class="ms" aria-hidden="true">expand_more</span></summary>
+                            <p>[[ sourcePaged ? '按伺服器設定輪轉掃描列表，補回缺漏。這不是完整掃描。' : sourceSchedule.paged_shop === false ? '只檢查兩個首頁及補回待處理詳情，不會推進歷史分頁。' : '請先重新整理，核對分頁授權。' ]]</p>
+                            <button class="btn primary" @click="startGapFill" :disabled="sourceBusy || !!sourceBlocked || updateOverview.loading || !!updateOverview.error || updateOverview.expired || (!sourcePaged && sourceSchedule.paged_shop !== false)">開始補漏</button>
+                        </details>
+                        <details class="source-action" name="source-action">
+                            <summary><span class="ms" aria-hidden="true">link</span>更新卡牌對照表<span class="ms" aria-hidden="true">expand_more</span></summary>
+                            <p>核對編號 1–100000 的卡牌變體，略過未到期項目。可能長時間佔用寫入鎖，並非下載牌組列表。</p>
+                            <label>機器人數目（1–32）<input v-model.number="mappingBotCount" inputmode="numeric" type="number" min="1" max="32"></label>
+                            <button class="btn primary" @click="startMapping" :disabled="sourceBusy || !!sourceBlocked">更新對照表</button>
+                        </details>
+                        <details v-if="sourcePaged" class="source-action" name="source-action">
+                            <summary><span class="ms" aria-hidden="true">fact_check</span>完整掃描列表<span class="ms" aria-hidden="true">expand_more</span></summary>
+                            <p>兩個列表由首頁掃至末頁，耗時較長。詳情仍受過期條件及處理上限限制。</p>
+                            <label>機器人數目（1–16）<input v-model.number="fullUpdateBotCount" inputmode="numeric" type="number" min="1" max="16"></label>
+                            <button class="btn primary" @click="startFullUpdate" :disabled="sourceBusy || !!sourceBlocked || updateOverview.loading">開始完整掃描</button>
+                        </details>
+                        <p v-else class="source-footnote">[[ updateOverview.error || updateOverview.expired ? '概覽失效，請重新整理以核對分頁授權。補漏及完整掃描暫停使用。' : sourceSchedule.paged_shop === false ? '未獲分頁授權，不能完整掃描列表。' : '未能確認分頁授權，不能完整掃描列表。' ]]</p>
+                    </template>
+                    <template v-else>
+                        <details class="source-action" name="source-action">
+                            <summary><span class="ms" aria-hidden="true">sync</span>批量更新賽事<span class="ms" aria-hidden="true">expand_more</span></summary>
+                            <fieldset><legend>賽事地區</legend>
+                                <div class="source-picks"><label><input type="checkbox" v-model="limitlessRegionGlobal">全球</label><label><input type="checkbox" v-model="limitlessRegionJp">日本 City Leagues</label></div>
+                            </fieldset>
+                            <label>過期時數（0 代表強制重抓）<input v-model.number="limitlessStaleHours" inputmode="numeric" type="number" min="0" max="87600"></label>
+                            <div class="source-pair">
+                                <label>賽事上限<input v-model.number="limitlessMaxTournaments" inputmode="numeric" type="number" min="1" max="50000" placeholder="不另設"></label>
+                                <label>每場牌組上限<input v-model.number="limitlessMaxDecks" inputmode="numeric" type="number" min="1" max="50000" placeholder="不另設"></label>
+                            </div>
+                            <label><input type="checkbox" v-model="limitlessIncludeBling">包括 MaxRarity 牌表</label>
+                            <p>上限可留空。手動批量更新預設每區只查第一頁賽事，不是歷史全掃。MaxRarity 及每場牌組上限與指定更新共用。</p>
+                            <button class="btn primary" :disabled="sourceBusy || !!sourceBlocked" @click="startLimitlessUpdate">開始批量更新</button>
+                        </details>
+                        <details class="source-action" name="source-action">
+                            <summary><span class="ms" aria-hidden="true">target</span>指定賽事或牌組<span class="ms" aria-hidden="true">expand_more</span></summary>
+                            <p>強制重抓，預設可查詢 TCGdex，不套用過期時數或地區篩選。全球請輸入數字，日本請加 jp- 前綴。</p>
+                            <label><input type="checkbox" v-model="limitlessIncludeBling">包括 MaxRarity 牌表</label>
+                            <label>每場牌組上限（與批量更新共用）<input v-model.number="limitlessMaxDecks" inputmode="numeric" type="number" min="1" max="50000" placeholder="不另設"></label>
+                            <div class="source-line">
+                                <label>賽事 ID<input v-model.trim="limitlessManualTournament" type="text" placeholder="567 或 jp-4827" autocapitalize="off" spellcheck="false"></label>
+                                <button class="btn outline" @click="updateLimitlessTournament" :disabled="sourceBusy || !!sourceBlocked || !limitlessManualTournament">更新賽事</button>
+                            </div>
+                            <div class="source-line">
+                                <label>牌組 ID<input v-model.trim="limitlessManualDeck" type="text" placeholder="27586 或 jp-70083" autocapitalize="off" spellcheck="false"></label>
+                                <button class="btn outline" @click="updateLimitlessDeck" :disabled="sourceBusy || !!sourceBlocked || !limitlessManualDeck">更新牌組</button>
+                            </div>
+                        </details>
+                        <details class="source-action" name="source-action">
+                            <summary><span class="ms" aria-hidden="true">sync_alt</span>重新對卡<span class="ms" aria-hidden="true">expand_more</span></summary>
+                            <p>重新配對未綁定、已失效或信心低於 0.8 的牌表行，可能更新現有配對。</p>
+                            <div class="source-picks">
+                                <label><input type="checkbox" v-model="limitlessRematchLanguages" value="jp" @change="loadRematchStats">日文 JP</label>
+                                <label><input type="checkbox" v-model="limitlessRematchLanguages" value="en" @change="loadRematchStats">英文 EN</label>
+                            </div>
+                            <p v-if="!limitlessRematchLanguages.length" role="alert">請最少選擇一種語言。</p>
+                            <p v-else-if="sourceReads.rematchStats?.loading" role="status">正在核對所選語言…</p>
+                            <p v-else-if="sourceReads.rematchStats?.error" role="alert">[[ sourceReads.rematchStats.error ]]<button class="btn outline" @click="loadRematchStats">重試統計</button></p>
+                            <template v-else-if="limitlessRematchStats">
+                                <p>所選語言：待對卡 [[ limitlessRematchStats.total_missing ?? '未知' ]] 行，涉及 [[ limitlessRematchStats.affected_decks ?? '未知' ]] 副牌組。</p>
+                                <p v-if="limitlessRematchStats.top_sets?.length">最多缺卡的系列：[[ limitlessRematchStats.top_sets.slice(0,5).map(s => s.set_code + ' × ' + s.cnt).join('、') ]]</p>
+                            </template>
+                            <label>處理上限（0 或留空代表全部）<input v-model.number="limitlessRematchLimit" type="number" inputmode="numeric" min="0" max="1000000" placeholder="全部"></label>
+                            <label><input type="checkbox" v-model="limitlessRematchTcgdex">查詢 TCGdex 補配餘下卡牌（較慢）</label>
+                            <button class="btn primary" @click="startLimitlessRematch" :disabled="sourceBusy || !!sourceBlocked || !limitlessRematchLanguages.length">開始重新對卡</button>
+                        </details>
+                        <details class="source-action" name="source-action">
+                            <summary><span class="ms" aria-hidden="true">pie_chart</span>產生 Meta 簡報<span class="ms" aria-hidden="true">expand_more</span></summary>
+                            <p>按最近 30 日標準賽制數據，最多新增 20 份簡報。已有簡報只更新排名。此為手動操作，AI 整理會消耗額度。</p>
+                            <p v-if="sourceReads.annotate?.error" role="alert">[[ sourceReads.annotate.error ]]<button class="btn outline" @click="pollFormatAnnotateStatus">重試讀取</button></p>
+                            <p v-else-if="formatAnnotateStatus">AI 整理：[[ formatAnnotateStatus.message || (formatAnnotateStatus.running ? '執行中' : '未有進行中的工作') ]]<span v-if="formatAnnotateStatus.total">　[[ formatAnnotateStatus.done ?? '未知' ]] / [[ formatAnnotateStatus.total ]]，失敗 [[ formatAnnotateStatus.failed ?? '未知' ]]</span></p>
+                            <p v-else>正在核對整理狀態…</p>
+                            <template v-if="formatBriefRun">
+                                <p>上次新建 [[ formatBriefRun.created_count ?? '未知' ]] 份，略過 [[ formatBriefRun.skipped_count ?? '未知' ]] 份。</p>
+                                <p v-for="row in formatBriefRun.created" :key="row.combo_key">#[[ row.rank ]] [[ row.label_zh ]] [[ row.share_pct ]]</p>
+                            </template>
+                            <button class="btn primary" @click="runMonthlyFormatBriefs" :disabled="sourceBusy || !!sourceMetaBlocked">[[ formatBriefRunning ? '統計中…' : '產生簡報' ]]</button>
+                        </details>
+                        <details v-if="limitlessUpdateState.logs?.length" class="source-detail source-extra">
+                            <summary>最近更新日誌<span class="ms" aria-hidden="true">expand_more</span></summary>
+                            <p v-for="(log,i) in limitlessUpdateState.logs" :key="i">[[ log.created_at ]] [[ log.level ]] [[ log.context ]] [[ log.message ]]</p>
+                        </details>
+                    </template>
+                    <details class="source-action source-danger" name="source-action" @toggle="!$event.target.open && resetSourceRisk()">
+                        <summary><span class="ms" aria-hidden="true">warning</span>危險操作 · [[ sourceJP ? '清除匯入牌組' : '重設 Meta' ]]<span class="ms" aria-hidden="true">expand_more</span></summary>
+                        <template v-if="sourceJP">
+                            <p>清空所有匯入牌組（包括日本 DJ 和國際 DE）、卡牌明細及搜尋索引。涉及 imported_decks、deck_cards、deck_search_index 整張表，並非只刪一個地區。請另核對待補佇列及游標。</p>
+                            <p v-if="!sourceClearReady" class="source-warning">未能核對清除範圍，請重新整理。</p>
+                            <p v-else>現有 [[ dbStats?.decks_total ?? '未知' ]] 副匯入牌組。預設保留對照表。</p>
+                            <label><input type="checkbox" v-model="clearIdMapping" :disabled="sourceBusy" @change="sourceRisk.phrase = ''; sourceRisk.acknowledged = false">同時清除 id_mapping（[[ dbStats?.mapping_total ?? '未知' ]] 筆）</label>
+                            <p v-if="clearIdMapping" class="source-warning">日文牌組解析及 PTCG Live 匯出可能失效。</p>
+                        </template>
+                        <template v-else>
+                            <p>刪除全部 Meta 簡報、人手及 AI 修訂、統計快取。Limitless 賽事和牌組會保留。簡報快照並非完整備份，統計快取只記錄數量。</p>
+                            <p v-if="sourceMetaBlocked" class="source-warning">[[ sourceMetaBlocked ]]，暫時不可重設。</p>
+                            <p>整理狀態只反映目前服務程序。請先確認其他程序沒有在途工作。</p>
+                        </template>
+                        <p class="source-warning">此操作會鎖定卡庫及牌組寫入，無法撤銷。一般用戶備份不能復原這些資料。</p>
+                        <label><input type="checkbox" v-model="sourceRisk.acknowledged" :disabled="sourceBusy">已核對範圍、備份及復原方法</label>
+                        <label>輸入「[[ sourceRiskPhrase ]]」確認<input type="text" v-model="sourceRisk.phrase" autocomplete="off" :disabled="sourceBusy"></label>
+                        <button class="btn outline" :disabled="sourceBusy || !sourceRiskReady || !!sourceBlocked || (sourceJP ? !sourceClearReady : !!sourceMetaBlocked)"
+                                @click="sourceJP ? clearAllDecks() : resetFormatMetaData()">[[ sourceRiskPhrase ]]</button>
+                    </details>
+                </section>
+            </div>
+        </template>
+    </div>
+</div>

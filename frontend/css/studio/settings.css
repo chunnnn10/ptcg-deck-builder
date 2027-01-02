@@ -1,0 +1,224 @@
+/* PTCG Hub — personal settings. The page owns the palette outside this layer. */
+.hub .studio-settings {
+    --gutter: 24px;
+    --row-gap: 16px;
+    position: fixed;
+    inset: 0;
+    z-index: 120;
+    display: grid;
+    place-items: center;
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: minmax(0, 1fr);
+    padding: max(8px, env(safe-area-inset-top)) max(8px, env(safe-area-inset-right))
+             max(8px, env(safe-area-inset-bottom)) max(8px, env(safe-area-inset-left));
+    color: var(--ink);
+    overflow-wrap: anywhere;
+}
+[data-palette=amber] .hub .studio-settings {
+    --mint: var(--amber);
+    --wash: color-mix(in srgb, var(--amber) 14%, var(--surface));
+}
+[data-density=compact] .hub .studio-settings { --row-gap: 8px; }
+.hub .studio-settings[data-layer] > .modal-panel {
+    display: flex;
+    flex-direction: column;
+    width: min(100%, 592px);
+    max-height: 100%;
+    overflow: hidden;
+    border-color: var(--edge);
+}
+.hub .studio-settings :is(.btn, .icon-btn) { min-height: 44px; font-size: 14px; }
+.hub .studio-settings .icon-btn { width: 44px; }
+.hub .studio-settings .btn.primary { min-width: 88px; }
+.hub .studio-settings .btn.primary:not(:disabled):hover { background: color-mix(in srgb, var(--mint), white 15%); }
+.hub .studio-settings .btn.outline { background: var(--raised); border-color: var(--edge); }
+.hub .studio-settings button:focus-visible { outline: 2px solid var(--mint); outline-offset: -3px; }
+.hub .studio-settings h2 { font-size: 21px; font-weight: 710; }
+.hub .studio-settings :is(h3, legend, .settings-width label) { font-weight: 620; font-size: 15px; }
+.hub .studio-settings p { color: var(--muted); }
+.hub .studio-settings .settings-heading {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    padding: var(--gutter) var(--gutter) 12px;
+    gap: 8px;
+}
+.hub .studio-settings .settings-heading p { margin-top: 4px; }
+.hub .studio-settings .settings-heading .icon-btn { margin: -8px -8px 0 0; }
+.hub .studio-settings .settings-heading .ms { font-size: 22px; }
+.hub .studio-settings .settings-tabs {
+    display: flex;
+    padding: 0 var(--gutter);
+    gap: 8px;
+    border-bottom: 1px solid var(--edge);
+}
+.hub .studio-settings .settings-tabs button {
+    flex: 1;
+    min-height: 48px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 8px;
+    color: var(--muted);
+    font-weight: 600;
+    border-radius: 8px 8px 0 0;
+}
+.hub .studio-settings .settings-tabs button[aria-selected=true] { color: var(--mint); box-shadow: inset 0 -3px var(--mint); }
+.hub .studio-settings .settings-content {
+    height: calc(320px + var(--row-gap) * 5);
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    scroll-padding: 12px;
+    padding: var(--gutter);
+}
+.hub .studio-settings .settings-content > section { min-width: 0; }
+.hub .studio-settings legend { padding: 0; margin-bottom: 12px; }
+.hub .studio-settings .settings-themes,
+.hub .studio-settings .settings-choices { display: grid; grid-auto-columns: minmax(0, 1fr); grid-auto-flow: column; }
+.hub .studio-settings :is(.settings-themes, .settings-choices) label { position: relative; cursor: pointer; touch-action: manipulation; }
+.hub .studio-settings :is(.settings-themes, .settings-choices) input[type=radio] {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    opacity: 0;
+    cursor: pointer;
+}
+.hub .studio-settings input[type=radio]:focus-visible + span { outline: 2px solid var(--ink); outline-offset: 1px; }
+.hub .studio-settings .settings-palette { padding-bottom: var(--row-gap); }
+.hub .studio-settings .settings-themes { gap: 16px; }
+/* The two miniatures must show both schemes regardless of the active skin. */
+.hub .studio-settings [data-preview=blue] { --sample-canvas: #0c1626; --sample-panel: #1c2d45; --sample-ink: #5ee4cf; }
+.hub .studio-settings [data-preview=amber] { --sample-canvas: #191816; --sample-panel: #35312c; --sample-ink: #ffca62; }
+.hub .studio-settings .settings-theme {
+    display: block;
+    border-radius: 12px;
+    overflow: hidden;
+    border: 2px solid var(--edge);
+    background: var(--raised);
+}
+.hub .studio-settings .settings-theme svg { display: block; width: 100%; color: var(--sample-ink); }
+.hub .studio-settings .settings-theme > span {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    padding: 0 12px;
+    min-height: 44px;
+    font-weight: 600;
+}
+.hub .studio-settings .settings-theme .ms { color: var(--muted); font-size: 21px; }
+.hub .studio-settings :checked + .settings-theme { border-color: var(--mint); background: var(--wash); }
+.hub .studio-settings :checked + .settings-theme .ms { color: var(--mint); }
+.hub .studio-settings .settings-row,
+.hub .studio-settings .settings-width > div {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+}
+.hub .studio-settings .settings-row { padding-block: var(--row-gap); }
+.hub .studio-settings .settings-row:last-child { padding-bottom: 0; }
+.hub .studio-settings .settings-row + .settings-row,
+.hub .studio-settings .settings-width { border-top: 1px solid var(--edge); }
+.hub .studio-settings .settings-choices {
+    gap: 4px;
+    background: var(--well);
+    border-radius: 12px;
+    border: 1px solid var(--edge);
+    padding: 4px;
+}
+.hub .studio-settings .settings-row .settings-choices { width: min(72%, 264px); }
+.hub .studio-settings .settings-choices label > span {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    min-height: 44px;
+    border-radius: 8px;
+    padding: 4px;
+    gap: 4px;
+    color: var(--muted);
+    font-weight: 560;
+}
+.hub .studio-settings .settings-choices :checked + span { color: var(--mint); background: var(--wash); }
+.hub .studio-settings .settings-row input:not(:checked) + span .ms { display: none; }
+.hub .studio-settings .settings-views { padding-bottom: var(--row-gap); }
+.hub .studio-settings .settings-width { padding-block: var(--row-gap); border-bottom: 1px solid var(--edge); }
+.hub .studio-settings .settings-width output { color: var(--mint); font-weight: 650; }
+.hub .studio-settings .settings-width > div + div { margin-block: 8px 4px; }
+.hub .studio-settings .settings-width input { flex: 1; height: 44px; cursor: pointer; }
+.hub .studio-settings .settings-width .icon-btn { background: var(--raised); color: var(--ink); }
+.hub .studio-settings .settings-identity { display: flex; align-items: center; gap: 12px; padding: var(--row-gap) 0; }
+.hub .studio-settings .settings-identity h3 { font-size: 18px; }
+.hub .studio-settings .settings-identity .ms { color: var(--mint); font-size: 40px; }
+.hub .studio-settings .settings-identity p { margin-top: 4px; }
+.hub .studio-settings .settings-actions { margin-top: 8px; }
+.hub .studio-settings .settings-actions button {
+    display: flex;
+    width: 100%;
+    align-items: center;
+    min-height: 52px;
+    padding: var(--row-gap) 8px;
+    border-top: 1px solid var(--edge);
+    gap: 12px;
+    font-size: 15px;
+    font-weight: 560;
+    text-align: start;
+}
+.hub .studio-settings .settings-actions .ms { color: var(--muted); }
+.hub .studio-settings .settings-actions .ms:last-child { margin-left: auto; }
+.hub .studio-settings .settings-warning {
+    color: var(--amber);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+}
+.hub .studio-settings .settings-storage { padding: 8px var(--gutter); background: var(--well); }
+.hub .studio-settings .settings-footer {
+    display: flex;
+    align-items: center;
+    justify-content: end;
+    gap: 12px;
+    padding: 12px var(--gutter);
+    border-top: 1px solid var(--edge);
+}
+.hub .studio-settings .settings-footer [role=status] { color: var(--mint); }
+.hub .studio-settings .settings-reset { margin-left: -12px; margin-right: auto; color: var(--muted); }
+.hub .studio-settings[data-layer] > .settings-confirm { width: min(100%, 432px); }
+.hub .studio-settings .settings-confirm .btn[data-dismiss] { width: auto; min-width: 76px; color: var(--ink); }
+.hub .studio-settings .settings-confirm-body { padding: var(--gutter); overflow-y: auto; }
+.hub .studio-settings .settings-confirm-body p { margin-top: 12px; line-height: 1.7; }
+.hub .studio-settings .settings-confirm-body p:last-child { color: var(--ink); }
+@media (hover: hover) {
+    .hub .studio-settings :is(.settings-tabs, .settings-actions) button:not(:disabled):hover,
+    .hub .studio-settings .settings-choices label:hover input:not(:checked) + span { background: var(--raised); color: var(--ink); }
+    .hub .studio-settings label:hover input:not(:checked) + .settings-theme { border-color: var(--muted); }
+}
+@media (max-width: 520px) {
+    .hub .studio-settings { --gutter: 16px; }
+    .hub .studio-settings .settings-heading p { font-size: 13px; }
+    .hub .studio-settings .settings-tabs { gap: 0; padding-inline: 8px; }
+    .hub .studio-settings .settings-tabs button { gap: 4px; }
+    .hub .studio-settings .settings-tabs button:nth-child(2) { flex: 1.3; }
+    .hub .studio-settings .settings-themes { gap: 8px; }
+    .hub .studio-settings .settings-views .settings-choices label > span { flex-direction: column; padding-block: 8px; }
+    .hub .studio-settings .settings-row { gap: 8px; }
+    .hub .studio-settings .settings-footer { gap: 8px; }
+    .hub .studio-settings .settings-footer .btn.primary { min-width: 76px; }
+}
+@media (max-width: 350px) {
+    .hub .studio-settings .settings-tabs .ms { display: none; }
+    .hub .studio-settings .settings-row { align-items: stretch; flex-direction: column; }
+    .hub .studio-settings .settings-row .settings-choices { width: 100%; }
+    .hub .studio-settings .settings-reset .ms { display: none; }
+}
+@media (max-height: 520px) {
+    .hub .studio-settings { --gutter: 12px; --row-gap: 8px; }
+    .hub .studio-settings .settings-heading { padding-block: 8px 0; }
+    .hub .studio-settings .settings-heading p { display: none; }
+    .hub .studio-settings .settings-footer { padding-block: 4px; }
+    .hub .studio-settings[data-layer] > .modal-panel { overflow-y: auto; }
+    .hub .studio-settings .settings-content { min-height: 100px; }
+}
+[data-motion=reduced] .hub .studio-settings :is(.modal-panel, button, .ms) { animation: none; transition: none; }
+[data-motion=reduced] .hub .studio-settings button:not(:disabled):active { transform: none; }

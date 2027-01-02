@@ -1,187 +1,218 @@
-<section class="h-full flex flex-col bg-gray-900 overflow-hidden">
-    <div class="h-10 bg-gray-950 border-b border-gray-800 flex items-end overflow-x-auto custom-scroll">
-        <div v-for="tab in deckTabsForDisplay"
-             :key="tab.id"
-             role="button"
-             tabindex="0"
-             @click="activateDeckTab(tab.id)"
-             @keydown.enter.prevent="activateDeckTab(tab.id)"
-             class="group h-10 min-w-[150px] max-w-[240px] px-3 border-r border-gray-800 flex items-center gap-2 text-sm transition cursor-pointer select-none"
-             :class="tab.id === activeDeckTabId ? 'bg-gray-900 text-white border-t-2 border-t-blue-500' : 'bg-gray-950 text-gray-400 hover:bg-gray-900 hover:text-gray-200'">
-            <span class="ms text-xs shrink-0" aria-hidden="true">[[ getDeckTabSourceIcon(tab) ]]</span>
-            <span class="truncate flex-1 text-left">[[ tab.title ]]</span>
-            <button @click.stop="closeDeckTab(tab.id)"
-                    class="w-5 h-5 rounded-full hover:bg-gray-700 text-gray-500 hover:text-white shrink-0 flex items-center justify-center"
-                    :disabled="tab.locked" title="關閉分頁">
-                <span class="ms text-xs" aria-hidden="true">close</span>
-            </button>
-            <span v-if="tab.dirty" class="text-yellow-400 text-[9px] shrink-0" title="尚未同步">
-                <span class="ms ms-fill" aria-hidden="true">circle</span>
-            </span>
-            <span class="text-[10px] text-gray-500 shrink-0">[[ tab.readOnly ? '唯讀' : tabCount(tab) ]]</span>
-        </div>
-    </div>
-
-    <div class="h-14 px-2 md:px-4 bg-gray-800 border-b border-gray-700 flex items-center justify-between gap-3">
-        <div class="min-w-0 flex items-center gap-3">
-            <div class="min-w-0">
-                <div class="flex items-center gap-2 min-w-0">
-                    <span class="ms text-blue-300 shrink-0" aria-hidden="true">[[ activeDeckTab ? getDeckTabSourceIcon(activeDeckTab) : 'layers' ]]</span>
-                    <h2 class="font-bold text-white truncate">[[ currentDeckName || '未命名牌組' ]]</h2>
-                    <span v-if="activeDeckTab" class="hidden sm:inline text-[10px] uppercase text-gray-400 bg-gray-900 border border-gray-700 rounded px-1.5 py-0.5">
-                        [[ getDeckTabSourceLabel(activeDeckTab) ]]
-                    </span>
-                    <span v-if="hasUnsavedChanges" class="text-yellow-400" title="尚未同步">
-                        <span class="ms ms-fill text-[8px]" aria-hidden="true">circle</span>
-                    </span>
-                </div>
-                <div v-if="!activeDeckTab?.readOnly" class="text-xs text-gray-400 truncate">
-                    寶可夢 [[ stats.pokemon ]] / 訓練家 [[ stats.trainers ]] / 能量 [[ stats.energy ]]
-                </div>
-            </div>
-        </div>
-
-        <div class="flex items-center gap-2 shrink-0">
-            <div class="flex bg-gray-900 rounded-full border border-gray-600 px-1">
-                <button @click="undo"
-                        :disabled="activeDeckTab?.locked || activeDeckTab?.readOnly || historyIndex <= 0"
-                        class="w-8 h-8 rounded-full hover:bg-gray-700 disabled:opacity-30 disabled:cursor-not-allowed"
-                        title="復原">
-                    <span class="ms" aria-hidden="true">undo</span>
+<section ref="canvasRoot" class="deck-studio h-full flex flex-col overflow-hidden" aria-label="牌組編輯器" @keydown.esc="escapeCanvas">
+    <div class="tab-strip">
+        <nav class="tab-scroll" aria-label="牌組分頁">
+            <div v-for="tab in deckTabsForDisplay" :key="tab.id" class="deck-tab" :class="{current: tab.id === activeDeckTabId}">
+                <button class="tab-open" :title="tab.title" :aria-current="tab.id === activeDeckTabId ? 'page' : null"
+                        @keydown="navigateCanvasTabs($event, tab, activateDeckTab)" @click="activateDeckTab(tab.id)">
+                    <span class="ms" aria-hidden="true">[[ getDeckTabSourceIcon(tab) ]]</span>
+                    <span class="truncate">[[ tab.title || '未命名牌組' ]]</span>
+                    <span class="tab-number">[[ tab.readOnly ? '唯讀' : tabCount(tab) ]]</span>
+                    <span v-if="tab.syncError || tab.localIssue || tab.paused" class="ms notice" role="img" aria-label="請處理同步問題">warning</span>
+                    <span v-else-if="tab.saving" class="ms animate-spin" role="img" aria-label="儲存中">sync</span>
+                    <span v-else-if="tab.dirty" class="change-dot" role="img" aria-label="尚未同步" title="尚未同步"></span>
                 </button>
-                <div class="w-px bg-gray-700"></div>
-                <button @click="redo"
-                        :disabled="activeDeckTab?.locked || activeDeckTab?.readOnly || historyIndex >= history.length - 1"
-                        class="w-8 h-8 rounded-full hover:bg-gray-700 disabled:opacity-30 disabled:cursor-not-allowed"
-                        title="重做">
-                    <span class="ms" aria-hidden="true">redo</span>
-                </button>
+                <button class="tab-x" @click.stop="closeCanvasTab(tab, closeDeckTab)" :disabled="tab.locked" title="關閉分頁" :aria-label="'關閉分頁：' + tab.title"><span class="ms" aria-hidden="true">close</span></button>
             </div>
-            <button v-if="activeDeckTab && !activeDeckTab.readOnly" @click="saveCurrentDeck"
-                    :disabled="activeDeckTab.locked || activeDeckTab.saving || activeDeckTab.invalidParent || sessionExpired || (currentItem && (!hasUnsavedChanges || (activeDeckTab.syncError && !activeDeckTab.syncError.retryable)))"
-                    class="flex items-center gap-1 bg-green-700 hover:bg-green-600 disabled:bg-gray-700 disabled:text-gray-400 px-3 py-2 rounded-full text-xs font-bold">
-                <span class="ms hidden sm:block" aria-hidden="true">save</span>
-                [[ activeDeckTab.paused || activeDeckTab.syncError?.retryable ? '重試' : '儲存' ]]
-            </button>
-            <div v-if="activeDeckTab && !activeDeckTab.readOnly" class="text-sm font-mono px-2 py-2 rounded-full bg-gray-900 border border-gray-700" :class="activeDeckTab.meta.unresolved?.length ? 'text-amber-300' : getCountColorClass">
-                [[ tabCount(activeDeckTab) ]]<span v-if="isStandardMode">/60</span>
+        </nav>
+        <button class="icon-btn" @click="createNewDeck(null)" :disabled="sessionExpired" title="新增牌組" aria-label="新增牌組"><span class="ms" aria-hidden="true">add</span></button>
+    </div>
+    <p v-if="!activeDeckTab" class="canvas-loading" role="status">正在開啟牌組…</p>
+    <template v-else>
+    <div class="deck-heading">
+        <div class="deck-title">
+            <h2 :title="currentDeckName">[[ currentDeckName || '未命名牌組' ]]</h2>
+            <div class="sync-line" :class="{notice: hasUnsavedChanges || activeDeckTab.readOnly || activeDeckTab.syncError || activeDeckTab.localIssue || activeDeckTab.paused}">
+                <span role="status"><span class="ms" aria-hidden="true">[[ activeDeckTab.readOnly ? 'lock' : activeDeckTab.syncError || activeDeckTab.localIssue ? 'sync_problem' : !currentItem ? 'devices' : activeDeckTab.saving || hasUnsavedChanges ? 'sync' : 'cloud_done' ]]</span>[[ saveStatus ]]</span>
+                <template v-if="currentItem">
+                    <span>v[[ activeDeckTab.baseRevision ]]</span>
+                    <button :disabled="activeDeckTab.locked || activeDeckTab.saving || !isWorkspaceAvailable" @click="reloadDeck(activeDeckTab)" title="重新載入" aria-label="重新載入"><span class="ms" aria-hidden="true">refresh</span></button>
+                    <button v-if="!activeDeckTab.readOnly" :disabled="activeDeckTab.locked || !isWorkspaceAvailable" @click="saveAsNewDeck(null)">另存副本</button>
+                </template>
             </div>
         </div>
+        <div v-if="!activeDeckTab.readOnly" class="edit-controls">
+            <div class="segment format-toggle" role="group" aria-label="牌組模式">
+                <button :disabled="!canvasEditable" :aria-pressed="isStandardMode" @click="isStandardMode = true" title="最多 60 張，同名卡最多 4 張（基本能量除外）">標準</button>
+                <button :disabled="!canvasEditable" :aria-pressed="!isStandardMode" @click="isStandardMode = false" title="不限 60 張或同名 4 張">自由</button>
+            </div>
+            <div class="segment history-tools">
+                <button title="復原" :aria-label="'復原 · ' + (history[historyIndex]?.action || 'Ctrl/⌘ Z')" aria-keyshortcuts="Control+Z Meta+Z" @click="undo" :disabled="!canvasEditable || historyIndex <= 0"><span class="ms" aria-hidden="true">undo</span></button>
+                <button title="重做" :aria-label="'重做 · ' + (history[historyIndex + 1]?.action || 'Ctrl/⌘ Y')" aria-keyshortcuts="Control+Y Meta+Y" @click="redo" :disabled="!canvasEditable || historyIndex >= history.length - 1"><span class="ms" aria-hidden="true">redo</span></button>
+            </div>
+            <button @click="saveCurrentDeck" title="儲存 · Ctrl/⌘ S" class="btn save-btn"
+                    :disabled="!canvasEditable || activeDeckTab.saving || activeDeckTab.invalidParent || sessionExpired || (currentItem && (!isWorkspaceAvailable || !hasUnsavedChanges || (activeDeckTab.syncError && !activeDeckTab.syncError.retryable)))">
+                <span class="ms" aria-hidden="true">save</span>[[ activeDeckTab.saving ? '儲存中' : activeDeckTab.paused || activeDeckTab.syncError?.retryable ? '重試' : '儲存' ]]
+            </button>
+        </div>
     </div>
-    <div v-if="activeDeckTab" class="px-3 py-2 text-xs flex gap-x-3 gap-y-1 flex-wrap items-center border-b border-gray-700 bg-gray-800 text-gray-300">
-        <span role="status" :class="{'text-amber-300': hasUnsavedChanges || activeDeckTab.syncError || activeDeckTab.localIssue}">[[ saveStatus ]]</span>
-        <span v-if="currentItem">已確認 v[[ activeDeckTab.baseRevision ]]</span>
-        <button v-if="currentItem" class="underline disabled:opacity-40" :disabled="activeDeckTab.locked || activeDeckTab.saving || !isWorkspaceAvailable" @click="reloadDeck(activeDeckTab)">重新載入</button>
-        <button v-if="currentItem && !activeDeckTab.readOnly" class="text-blue-300 underline disabled:opacity-40" :disabled="activeDeckTab.locked || !isWorkspaceAvailable" @click="saveAsNewDeck(null)">另存副本</button>
-        <button v-if="!activeDeckTab.readOnly" class="ml-auto text-blue-300 underline disabled:opacity-40" :disabled="activeDeckTab.validating" @click="validateTab(activeDeckTab)">[[ activeDeckTab.validating ? '核對中…' : '驗證標準賽' ]]</button>
+    <div v-if="!activeDeckTab.readOnly" class="deck-metrics">
+        <div role="status" aria-atomic="true" class="count-display" :class="{notice: canvasTotal > totalCards || unknownCount || (isStandardMode && canvasTotal > 60)}">
+            <strong>[[ canvasTotal ]]</strong><span>[[ isStandardMode ? '/ 60' : '張' ]]</span>
+        </div>
+        <div class="distribution">
+            <div class="legend">
+                <span v-for="(name, key) in {pokemon:'寶可夢',trainers:'訓練家',energy:'能量'}" :key="key" :class="key"><i></i>[[ name ]] <b>[[ stats[key] ]]</b></span>
+            </div>
+            <div class="meter" role="img" :aria-label="'共 ' + canvasTotal + ' 張，待核對 ' + (unknownCount + canvasTotal - totalCards) + ' 張'">
+                <i v-for="(n,key) in stats" :key="key" :class="key" :style="{ flex: n }"></i>
+                <i class="unresolved" :style="{ flex: unknownCount + canvasTotal - totalCards }"></i>
+                <i :style="{ flex: isStandardMode ? Math.max(0, 60 - canvasTotal) : 0 }"></i>
+            </div>
+        </div>
+        <div class="deck-profile" title="只計已載入的卡面">
+            <span v-for="(n,key) in deckProfile" :key="key" :class="{notice: isStandardMode && (key === '基礎' ? !n && totalCards && !unknownCount : ['ACE SPEC','光輝'].includes(key) && n > 1)}">[[ key ]] <b>[[ n ]]</b></span>
+        </div>
+        <span v-if="canvasFormat.warning" class="format-warning" role="status">非標準賽制</span>
     </div>
-
-    <div class="flex-1 min-h-0 overflow-y-auto custom-scroll p-4 md:p-5 pb-24"
-         :class="{'drop-zone-active': isDragOver}"
-         @dragover.prevent="handleDragOver"
-         @dragleave="handleDragLeave"
-         @drop.prevent="handleDrop">
-        <div v-if="activeDeckTab" class="space-y-2 text-sm mb-3 break-words">
-            <p v-if="activeDeckTab.localIssue" class="text-red-300" role="alert">[[ activeDeckTab.localIssue ]]</p>
-            <div v-if="activeDeckTab.syncError || activeDeckTab.paused" role="alert" class="p-3 border border-amber-700 bg-amber-950 text-amber-100 rounded-lg">
+    <div v-if="!activeDeckTab.readOnly && deck.length" class="canvas-tools">
+        <template v-if="canvasSelecting">
+            <strong role="status">已選 [[ selectedCards.size ]] 張</strong>
+            <button class="btn ml-auto" @click="toggleAllCards">[[ selectedCards.size === totalCards ? '全不選' : '全選' ]]</button>
+            <button v-if="deckView !== 'grid'" class="btn" @click="deckView = 'grid'">逐張選</button>
+            <button class="btn outline canvas-danger" :disabled="!selectedCards.size" @click="deleteSelection" aria-label="移除所選"><span class="ms" aria-hidden="true">delete</span>移除</button>
+            <button class="btn canvas-cancel" @click="setCanvasSelection(false)">取消</button>
+        </template>
+        <template v-else>
+            <strong>牌組內容</strong>
+            <span class="canvas-hint">[[ deckView === 'list' ? '按數字調整同一印刷的張數' : !isStandardMode ? '自由模式不限同名或總張數，提示仍按標準賽規則' : canvasTotal === 60 ? '已滿 60 張，按卡圖可原位換印刷' : '按卡圖查看詳情或更換印刷' ]]</span>
+            <button v-if="canvasEditable" class="btn canvas-select ml-auto" @click="setCanvasSelection(true)"><span class="ms" aria-hidden="true">checklist</span>選取</button>
+            <div class="segment" :class="{'ml-auto': !canvasEditable}" role="group" aria-label="檢視方式">
+                <button v-for="(opt,key) in viewOptions" :key="key" :aria-pressed="deckView === key" :title="opt[0]" :aria-label="opt[0]" @click="deckView = key">
+                    <span class="ms" aria-hidden="true">[[ opt[1] ]]</span><span v-if="key === 'list'">清單</span>
+                </button>
+            </div>
+        </template>
+    </div>
+    <div class="deck-scroll flex-1 min-h-0 overflow-y-auto custom-scroll" :class="{'drop-zone-active': isDragOver && !draggingDeck}"
+         @dragover.prevent="handleDragOver" @dragleave="handleDragLeave" @drop.prevent="handleDrop">
+        <div class="editor-notices">
+            <p v-if="activeDeckTab.localIssue" class="canvas-alert" role="alert">[[ activeDeckTab.localIssue ]]</p>
+            <div v-if="activeDeckTab.syncError || activeDeckTab.paused" role="alert" class="canvas-alert">
                 <strong>[[ activeDeckTab.syncError?.message || '已從本機復原，尚未上載。' ]]</strong>
-                <p>本機 [[ tabCount(activeDeckTab) ]] 張 · 基於 v[[ activeDeckTab.baseRevision ]]。重新載入前請先另存需要保留的變更。</p>
-                <button v-if="hasUnsavedChanges && !activeDeckTab.invalidParent && (!activeDeckTab.syncError || activeDeckTab.syncError.retryable)" @click="saveCurrentDeck" :disabled="activeDeckTab.locked || activeDeckTab.saving || !isWorkspaceAvailable" class="underline mt-2 disabled:opacity-40">
+                <p>本機 [[ tabCount(activeDeckTab) ]] 張 · 基於 v[[ activeDeckTab.baseRevision ]]。重新載入前，請先另存需要保留的變更。</p>
+                <div v-if="currentItem" class="canvas-actions">
+                    <button v-if="!activeDeckTab.readOnly" class="btn outline" :disabled="!canvasEditable || !isWorkspaceAvailable" @click="saveAsNewDeck(null)">另存本機版本為副本</button>
+                    <button class="btn" :disabled="activeDeckTab.locked || activeDeckTab.saving || !isWorkspaceAvailable" @click="activeDeckTab.syncError?.status === 409 ? openWsConflict(activeDeckTab) : reloadDeck(activeDeckTab)">[[ activeDeckTab.syncError?.status === 409 ? '處理衝突' : '重新載入' ]]</button>
+                </div>
+                <button v-if="canvasEditable && hasUnsavedChanges && !activeDeckTab.invalidParent && (!activeDeckTab.syncError || activeDeckTab.syncError.retryable)" @click="saveCurrentDeck" :disabled="activeDeckTab.saving || !isWorkspaceAvailable" class="btn">
                     [[ activeDeckTab.pendingSave ? '原要求重試，再補送餘下變更' : '確認並儲存至原文件' ]]
                 </button>
             </div>
-            <p v-if="activeDeckTab.invalidParent" class="text-amber-300">父層資料異常。請核對資料夾位置，移到有效資料夾或根層，或另存副本。
-                <button v-if="!activeDeckTab.readOnly" class="underline" :disabled="activeDeckTab.locked || !isWorkspaceAvailable" @click="moveItem(currentItem.id, null)">移至根層</button>
+            <p v-if="activeDeckTab.invalidParent" class="canvas-alert">父層資料異常。請移至有效資料夾或根層，或另存副本。
+                <button v-if="canvasEditable && currentItem" class="btn outline" :disabled="!isWorkspaceAvailable" @click="moveItem(currentItem.id, null)">移至根層</button>
             </p>
-            <div v-if="activeDeckTab.readOnly" class="p-3 border border-amber-700 rounded-lg">
-                <strong class="text-amber-300">只供檢視 · [[ currentItem?.classification || '待核對' ]] · [[ activeDeckTab.readIssue ]]</strong>
-                <p class="my-2">此文件無法安全地轉為可編輯牌組，請複製原文備份。</p>
-                <pre class="whitespace-pre-wrap break-all text-xs select-text bg-gray-950 p-2">[[ activeDeckTab.rawContent ]]</pre>
+            <div v-if="activeDeckTab.readOnly" class="canvas-alert">
+                <strong>只供檢視 · [[ currentItem?.classification || '待核對' ]] · [[ activeDeckTab.readIssue ]]</strong>
+                <p>這份文件無法安全地轉為可編輯牌組，請複製原文備份。</p>
+                <pre tabindex="0" aria-label="牌組原文">[[ activeDeckTab.rawContent ]]</pre>
             </div>
-            <div v-if="activeDeckTab.meta.unresolved?.length" class="p-3 rounded bg-amber-950 text-amber-100">
-                <strong>待核對 [[ tabCount(activeDeckTab) - totalCards ]] 張（已計入總數，沒有代配印刷編號）</strong>
-                <p v-for="(row, i) in activeDeckTab.meta.unresolved" :key="i">[[ row.name ]] × [[ row.qty ]]</p>
-            </div>
-            <p v-if="activeDeckTab.hydrating" class="text-gray-400">正在核對印刷編號及載入卡面…</p>
-            <p v-else-if="activeDeckTab.hydrateIssue" class="text-amber-300">[[ activeDeckTab.hydrateIssue ]] <button class="underline" @click="hydrate(activeDeckTab)">重新核對</button></p>
-            <p v-if="activeDeckTab.validationIssue" class="text-amber-300">[[ activeDeckTab.validationIssue ]]</p>
-            <details v-if="activeDeckTab.validation" class="rounded border border-gray-700 p-2 text-xs text-gray-300">
-                <summary class="cursor-pointer" :class="activeDeckTab.validation.ok ? 'text-green-300' : 'text-amber-200'">[[ activeDeckTab.validation.ok ? '已通過驗證' : '未通過驗證，可保留結構正確的草稿' ]] · [[ validationDetails(activeDeckTab.validation).length ]] 項提示</summary>
-                <p v-for="(issue, i) in validationDetails(activeDeckTab.validation)" :key="i" class="pt-1">[[ issue ]]</p>
-            </details>
+            <template v-else>
+                <p v-if="activeDeckTab.hydrating" role="status" class="canvas-loading"><span class="ms animate-spin" aria-hidden="true">sync</span> 正在核對 [[ totalCards ]] 張卡的印刷編號及載入卡面…</p>
+                <p v-else-if="unknownCount || (totalCards && activeDeckTab.hydrateIssue)" class="canvas-alert" role="status">
+                    [[ activeDeckTab.hydrateIssue || '部分卡面尚未載入，已保留印刷編號。' ]]
+                    <span v-if="unknownCount">尚有 [[ unknownCount ]] 張未分類。</span>
+                    <button class="btn outline" :disabled="!canvasEditable" @click="hydrate(activeDeckTab)">重新核對</button>
+                </p>
+                <p v-if="failedArt.size && deck.some(c => failedArt.has(c.image_url))" class="canvas-alert" role="status">
+                    部分卡圖未能載入，牌組內容不受影響。<button class="btn outline" @click="failedArt.clear()">重試載入卡圖</button>
+                </p>
+                <p v-if="isStandardMode && canvasTotal > 60" role="status" class="canvas-alert">超出標準牌組上限 [[ canvasTotal - 60 ]] 張。請減少張數或轉用自由模式。</p>
+                <section v-if="activeDeckTab.meta.unresolved?.length" class="pending-lines canvas-alert">
+                    <strong>待配對 [[ canvasTotal - totalCards ]] 張，已計入總數</strong>
+                    <p>按原文搜尋卡牌，再輸入印刷編號。確認後會整行配對，毋須先刪卡。</p>
+                    <div v-for="(row,i) in activeDeckTab.meta.unresolved.slice(0, visibleLimit)" :key="i" class="pending-line">
+                        <div><b>[[ row.name ]] × [[ row.qty ]]</b>
+                            <template v-if="canvasEditable && !canvasSelecting">
+                                <button class="icon-btn" :aria-label="'搜尋 ' + row.name" @click="searchSameName(row.name)"><span class="ms" aria-hidden="true">search</span></button>
+                                <button class="btn outline" @click="startPending(row)">配對</button>
+                                <button class="icon-btn" :aria-label="'移除待配對的 ' + row.name" @click="finishPending(row, true)"><span class="ms" aria-hidden="true">delete</span></button>
+                            </template>
+                        </div>
+                        <form v-if="pendingEdit?.row === row" class="pending-form" @submit.prevent="checkPending">
+                            <div class="canvas-actions">
+                                <input v-model="pendingEdit.id" :readonly="pendingEdit.busy" @input="pendingEdit.face = null; pendingEdit.error = ''" type="text" autocapitalize="off" autocomplete="off" aria-label="印刷編號" placeholder="印刷編號" enterkeyhint="search" maxlength="160">
+                                <button class="btn outline" :disabled="pendingEdit.busy || !pendingEdit.id.trim()">[[ pendingEdit.busy ? '核對中…' : '核對' ]]</button>
+                                <button type="button" class="btn" @click="pendingEdit = null">取消</button>
+                            </div>
+                            <p v-if="pendingEdit.error" role="alert">[[ pendingEdit.error ]]</p>
+                            <div v-if="pendingEdit.face" class="canvas-actions" role="status">
+                                <img v-if="pendingEdit.face.image_url" :src="pendingEdit.face.image_url" alt="">
+                                <span>[[ pendingEdit.face.name ]] · [[ pendingEdit.face.printingId ]]</span>
+                                <button type="button" class="btn primary" :disabled="pendingEdit.busy" @click="finishPending(row)">確認配對 [[ row.qty ]] 張</button>
+                            </div>
+                        </form>
+                    </div>
+                    <button v-if="activeDeckTab.meta.unresolved.length > visibleLimit" class="btn outline" @click="visibleLimit += 120">顯示更多未配對卡牌</button>
+                </section>
+            </template>
         </div>
-        <div v-if="Object.keys(groupedDeck).length > 0" class="space-y-7">
-            <section v-for="(group, type) in groupedDeck" :key="type">
-                <h3 class="text-xs uppercase tracking-wider text-gray-500 font-bold mb-2 border-b border-gray-700 pb-1">
-                    [[ type ]] ([[ getGroupCount(group) ]])
-                </h3>
-                <div class="grid grid-cols-4 sm:grid-cols-5 md:grid-cols-6 lg:grid-cols-7 xl:grid-cols-8 2xl:grid-cols-10 gap-2 md:gap-3">
-                    <div v-for="card in group"
-                         :key="card.uniqueId"
-                         class="relative cursor-pointer group transition-transform duration-150 active:scale-95"
-                         :class="{'card-selected': selectedCards.has(card.uniqueId)}"
-                         @click="handleCardClick(card)"
-                         @mousedown="handleMouseDown(card.uniqueId)"
-                         @mouseup="handleMouseUp"
-                         @touchstart="handleMouseDown(card.uniqueId)"
-                         @touchend="handleMouseUp"
-                         @contextmenu.prevent="openDeckContextMenu($event, card, deck.findIndex(c => c.uniqueId === card.uniqueId))"
-                         draggable="true"
-                         @dragstart="handleDragStart($event, card, 'deck')">
-                        <img v-if="card.image_url && !card.catalogMissing" :src="card.image_url" :alt="card.name || card.printingId"
-                             class="rounded w-full bg-gray-950 pointer-events-none select-none aspect-[2.5/3.5] object-cover"
-                             @error="handleImageError">
-                        <div v-else class="aspect-[2.5/3.5] bg-gray-800 border border-gray-600 rounded p-1 text-xs break-all overflow-auto">
-                            [[ card.name ]]<div class="text-amber-300">[[ card.printingId ]] · 待核</div>
+        <div v-if="deck.length" :class="'view-' + deckView">
+            <section v-for="(group,type) in canvasGroups" :key="type" class="deck-group" :class="displayGroups[type][2]">
+                <h3><span class="ms" aria-hidden="true">[[ displayGroups[type][1] ]]</span>[[ displayGroups[type][0] ]] <b>[[ getGroupCount(groupedDeck[type]) ]]</b></h3>
+                <div class="deck-grid">
+                    <div v-for="card in group.cards" :key="card.uniqueId" class="deck-tile" :class="{'card-selected': canvasSelecting && selectedCount(card), adjusting: amount.id === card.uniqueId}">
+                        <button class="tile-open" :data-instance="card.uniqueId" @click="handleCardClick(card)" @keydown="canvasKey($event, card)"
+                                :aria-label="getCardDisplayName(card) + '，' + card.printingId + (canvasSelecting ? '，選取 ' + tileCount(card) + ' 張' : '，查看詳情或更換印刷')"
+                                :aria-pressed="canvasSelecting ? selectedCount(card) === tileCount(card) : null"
+                                :title="getCardDisplayName(card) + ' · ' + card.printingId + ' · ' + getCardLimitLabel(card)"
+                                @pointerdown.left="handleMouseDown(card.uniqueId)" @pointerup="handleMouseUp" @pointerleave="handleMouseUp" @pointercancel="handleMouseUp"
+                                @contextmenu.prevent="openDeckContextMenu($event, card, deck.indexOf(card))"
+                                :draggable="canvasEditable" @dragstart="handleDragStart($event, card, 'deck')" @dragend="endDrag">
+                            <span class="art-frame">
+                                <img v-if="card.image_url && !card.catalogMissing && !failedArt.has(card.image_url)" :key="card.image_url" :src="card.image_url" :alt="getCardDisplayName(card)" draggable="false"
+                                     loading="lazy" decoding="async" @load="imageReady" @error="artFailed($event, card)">
+                                <span v-else class="missing-print">[[ getCardDisplayName(card) ]]<br>[[ card.printingId ]]<br>[[ activeDeckTab.hydrating ? '載入中…' : type === 'pending' ? '待核對' : '暫無卡圖' ]]</span>
+                                <span v-if="specialRule(card)" class="rule-tag">[[ specialRule(card) ]]</span>
+                                <span v-if="canvasSelecting" class="ms selected-check" aria-hidden="true">[[ selectedCount(card) ? 'check_circle' : 'radio_button_unchecked' ]]</span>
+                            </span>
+                            <span class="print-label" v-if="deckView !== 'grid'">
+                                <b>[[ getCardDisplayName(card) ]]</b>
+                                <small v-if="deckView === 'list'"><span v-if="card.regulation_mark" class="mark">[[ card.regulation_mark ]]</span> [[ card.set_code ]] [[ card.set_number ]] · [[ card.printingId ]]</small>
+                                <span v-if="canvasSelecting || !canvasEditable">[[ canvasSelecting ? '已選 ' + selectedCount(card) + ' / ' : '× ' ]][[ printCount(card) ]]</span>
+                            </span>
+                        </button>
+                        <div v-if="!canvasSelecting && canvasEditable && amount.id !== card.uniqueId" class="stepper">
+                            <button @click="removeCanvasCard(card)" :aria-label="'移除一張 ' + getCardDisplayName(card)" title="移除一張"><span class="ms" aria-hidden="true">remove</span></button>
+                            <button v-if="deckView === 'list'" class="edit-amount" :aria-label="'調整 ' + getCardDisplayName(card) + ' 的張數，現有 ' + printCount(card) + ' 張'" @click="editAmount(card)">[[ printCount(card) ]]</button>
+                            <b v-else>[[ printCount(card) ]]</b>
+                            <button @click="addCopies(card, 1, card.uniqueId)" :disabled="!!addLimit(card)" :aria-label="'加入一張 ' + getCardDisplayName(card) + (addLimit(card) ? '，' + addLimit(card) : '')" :title="addLimit(card) || '加入一張'"><span class="ms" aria-hidden="true">add</span></button>
                         </div>
-                        <div v-if="selectedCards.has(card.uniqueId)"
-                             class="absolute top-1 right-1 bg-blue-500 text-white rounded-full w-5 h-5 flex items-center justify-center shadow">
-                            <span class="ms text-xs" aria-hidden="true">check</span>
-                        </div>
+                        <form v-if="amount.id === card.uniqueId" class="amount-form" @submit.prevent="applyAmount(card)">
+                            <div class="canvas-actions">
+                                <label>本印刷 <input v-model="amount.text" type="text" inputmode="numeric" autocomplete="off" maxlength="5" enterkeyhint="done" @input="amount.error = ''" aria-label="本印刷張數"> 張</label>
+                                <button class="btn primary">套用</button>
+                                <button class="btn" type="button" @click="cancelAmount()">取消</button>
+                            </div>
+                            <p v-if="amount.error" role="alert">[[ amount.error ]]</p>
+                        </form>
                     </div>
                 </div>
+                <button v-if="group.more > 0" class="btn outline mt-3" @click="visibleLimit += 120">載入更多（尚有 [[ group.more ]]）</button>
             </section>
         </div>
-
-        <div v-else-if="!activeDeckTab?.readOnly && !activeDeckTab?.meta.unresolved?.length" class="h-full min-h-[360px] flex flex-col items-center justify-center text-center text-gray-500">
-            <span class="ms ms-3x mb-4 opacity-30" aria-hidden="true">inventory_2</span>
-            <p class="text-sm">這個分頁尚未有卡片。</p>
-            <p class="text-xs mt-2">可透過搜尋、AI、Limitless 或匯入加入卡片。</p>
-        </div>
-    </div>
-
-    <div v-if="!activeDeckTab?.readOnly && !activeDeckTab?.locked" class="absolute right-4 bottom-4 z-20">
-        <div class="w-52 rounded-lg border border-red-800 bg-red-950/60 text-red-100 px-3 py-2 text-xs shadow-xl"
-             :class="{'ring-2 ring-red-400': isLeftDragOver}"
-             @dragover.prevent="handleLeftDragOver"
-             @dragleave="handleLeftDragLeave"
-             @drop.prevent="handleLeftDrop">
-            <div class="flex items-center gap-2 font-bold">
-                <span class="ms" aria-hidden="true">delete</span>
-                <span>拖到這裏移除卡片</span>
+        <div v-else-if="!activeDeckTab.readOnly && !canvasTotal && !activeDeckTab.hydrating && !activeDeckTab.locked" class="empty-deck">
+            <div class="empty-art" aria-hidden="true"><i></i><i></i><i><span class="ms ms-fill">bolt</span></i></div>
+            <h3>從第一張卡開始</h3>
+            <p>搜尋主力卡牌，或匯入現有牌表。</p>
+            <div class="canvas-actions justify-center">
+                <button class="btn primary" @click="focusSearch()"><span class="ms" aria-hidden="true">search</span>搜尋卡牌 <kbd>/</kbd></button>
+                <button class="btn outline" @click="openImportModal()">匯入牌組</button>
             </div>
         </div>
     </div>
-
-    <div v-if="deckContextMenu && deckContextMenu.visible"
-         class="fixed z-[100] bg-gray-800 border border-gray-600 rounded-xl shadow-2xl py-1 min-w-[160px]"
-         :style="{ left: deckContextMenu.x + 'px', top: deckContextMenu.y + 'px' }"
-         @click.stop>
-        <div class="px-3 py-1.5 text-xs text-gray-500 border-b border-gray-700 font-bold truncate mb-1">
-            [[ deckContextMenu.card ? deckContextMenu.card.name : '' ]]
-        </div>
-        <div @click="handleDeckContextAction('addOne')" class="mx-2 rounded-full px-3 py-2 hover:bg-gray-700 cursor-pointer text-sm flex items-center group">
-            <span class="ms w-5 text-green-400" aria-hidden="true">add</span>
-            <span>加入 1 張</span>
-        </div>
-        <div @click="handleDeckContextAction('addMultiple')" class="mx-2 rounded-full px-3 py-2 hover:bg-gray-700 cursor-pointer text-sm flex items-center group">
-            <span class="ms w-5 text-blue-400" aria-hidden="true">layers</span>
-            <span>加入多張…</span>
-        </div>
-        <div class="border-t border-gray-700 my-1"></div>
-        <div @click="handleDeckContextAction('delete')" class="mx-2 rounded-full px-3 py-2 hover:bg-gray-700 cursor-pointer text-sm flex items-center text-red-400">
-            <span class="ms w-5" aria-hidden="true">delete</span>
-            <span>刪除</span>
-        </div>
+    <div v-if="canvasEditable && draggingDeck" class="remove-zone" :class="{over:isLeftDragOver}"
+         @dragover.prevent="handleLeftDragOver" @dragleave="handleLeftDragLeave" @drop.prevent="handleLeftDrop">
+        <span class="ms" aria-hidden="true">delete</span>拖到這裏移除一張
     </div>
+    <div v-if="deckContextMenu.visible" class="canvas-menu" role="group" aria-label="卡片選單"
+         :style="{ left: deckContextMenu.x + 'px', top: deckContextMenu.y + 'px' }" @click.stop
+         @focusout="!$event.currentTarget.contains($event.relatedTarget) && closeDeckContextMenu()">
+        <strong class="truncate">[[ getCardDisplayName(deckContextMenu.card) ]]</strong>
+        <p>[[ addLimit(deckContextMenu.card) || getCardLimitLabel(deckContextMenu.card) ]]</p>
+        <button :disabled="!!addLimit(deckContextMenu.card)" @click="handleDeckContextAction('addOne')"><span class="ms" aria-hidden="true">add</span><span>加入 1 張</span></button>
+        <button :disabled="!!addLimit(deckContextMenu.card)" @click="handleDeckContextAction('addMultiple')"><span class="ms" aria-hidden="true">layers</span><span>加入多張…</span></button>
+        <button @click="handleDeckContextAction('select')"><span class="ms" aria-hidden="true">checklist</span>[[ selectedCount(deckContextMenu.card) ? '取消選取' : '選取' ]]</button>
+        <button class="canvas-danger" @click="handleDeckContextAction('delete')"><span class="ms" aria-hidden="true">delete</span><span>刪除</span><span>[[ selectedCount(deckContextMenu.card) ? '所選 ' + selectedCards.size + ' 張' : '1 張' ]]</span></button>
+    </div>
+    </template>
 </section>

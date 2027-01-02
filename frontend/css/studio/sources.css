@@ -1,0 +1,135 @@
+/* Scoped to the two source views; the labels dialog uses the same data-layer. */
+.hub .source-admin {
+    position:fixed; inset:0; z-index:85; display:grid; place-items:center; padding:20px;
+    height:var(--source-height,100dvh); color:var(--ink); overflow-wrap:anywhere;
+}
+.hub .source-admin > .source-panel {
+    display:flex; flex-direction:column; width:min(960px,100%); height:min(808px,100%);
+    max-height:100%; min-width:0; min-height:0; overflow:hidden; border-color:var(--stroke);
+    font-size:.9375rem; line-height:1.55;
+}
+.hub .source-admin :is(button,summary) {
+    display:flex; align-items:center; gap:8px; min-height:44px; min-width:44px;
+    max-width:100%; white-space:normal; line-height:1.4; font-size:inherit; font-weight:620;
+}
+.hub .source-admin button.btn { padding:8px 16px; }
+.hub .source-admin :is(button,summary,input):focus-visible { outline:2px solid var(--mint); outline-offset:-2px; }
+.hub .source-admin .source-toggle { display:none; }
+.source-admin .source-head, .source-admin .source-between, .source-admin .source-picks,
+.source-admin .source-progress, .source-admin h4, .source-admin .source-nav { display:flex; align-items:center; gap:8px; }
+.source-admin .source-head { padding:12px 16px 8px 24px; }
+.hub .source-admin .source-head h2 { font-size:1.25rem; font-weight:730; margin-right:auto; }
+.hub .source-admin .source-reload { width:auto; padding:0 12px; }
+.source-admin .source-nav { border-bottom:1px solid var(--edge); padding:0 24px; gap:12px; }
+.source-admin .source-nav button { justify-content:center; padding:8px 24px 12px; color:var(--muted); border-bottom:3px solid transparent; }
+.source-admin .source-nav button[aria-pressed=true] { color:var(--mint); border-color:currentColor; }
+.source-admin .source-body {
+    flex:1; min-height:0; display:grid; grid-template-columns:1fr 1fr; grid-template-rows:minmax(0,1fr);
+    border-top:1px solid var(--well);
+}
+.source-admin .source-body > section {
+    min-width:0; overflow:auto; overscroll-behavior:contain; padding:24px; scroll-padding-block:16px;
+}
+.source-admin .source-body > section[tabindex]:focus-visible { outline:none; }
+.source-admin #source-tools { border-left:1px solid var(--edge); background:color-mix(in srgb,var(--well) 44%,var(--surface)); }
+.source-admin .source-between { justify-content:space-between; flex-wrap:wrap; gap:4px 8px; }
+.source-admin :is(p,dt,.source-between>span,.source-history) { color:var(--muted); }
+.source-admin :is(strong,b) { color:var(--ink); font-weight:620; }
+.source-admin h3 { font-size:1.125rem; font-weight:720; }
+.source-admin h4 { font-size:1rem; font-weight:670; }
+.source-admin h4 .ms, .source-admin .source-scope .ms { color:var(--mint); }
+.source-admin p { margin:4px 0; }
+.source-admin .source-dates, .source-admin .source-pair { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:12px; }
+.source-admin .source-dates { margin:12px 0 8px; }
+.source-admin .source-dates dd { font-size:1.25rem; font-weight:700; font-variant-numeric:tabular-nums; }
+.source-admin .source-backlog b { margin-left:4px; }
+.source-admin .source-scope, .source-admin .source-feedback, .source-admin .source-alert {
+    display:flex; gap:8px; align-items:flex-start; padding:12px; margin:12px 0;
+    border-radius:12px; background:var(--raised); color:var(--ink);
+}
+.source-admin .source-scope .ms { margin-top:2px; }
+.source-admin .source-schedule { margin-top:24px; }
+.source-admin .source-job { padding-top:16px; margin-top:12px; border-top:1px solid var(--edge); }
+.source-admin .source-job + .source-job { margin-top:4px; }
+.source-admin .source-job h4 { margin-bottom:4px; }
+.source-admin .source-job > p { margin:4px 0 0 28px; }
+.source-admin .source-job .source-detail { margin-left:28px; }
+.source-admin summary { list-style:none; border-radius:8px; touch-action:manipulation; }
+.source-admin summary::-webkit-details-marker { display:none; }
+.source-admin summary .ms:last-child { margin-left:auto; color:var(--muted); }
+.source-admin details[open] > summary .ms:last-child { transform:rotate(180deg); }
+.source-admin .source-detail > summary { color:var(--muted); font-size:.875rem; }
+.source-admin .source-detail[open] { padding-bottom:12px; }
+.source-admin :is(.source-extra,.source-task,.source-action) { border-top:1px solid var(--edge); }
+.source-admin .source-extra h4 { margin-top:16px; }
+.source-admin .source-history { padding-top:8px; }
+.source-admin .source-footnote { padding-top:12px; border-top:1px solid var(--edge); }
+.source-admin .source-task { padding:12px 0; margin-top:12px; }
+.source-admin .source-progress { padding-top:8px; }
+.source-admin progress { accent-color:var(--mint); flex:1; width:0; height:12px; }
+.source-admin .source-action > summary { min-height:60px; padding:8px 4px; gap:12px; font-size:1rem; }
+.source-admin .source-action > summary .ms:first-child { color:var(--mint); font-size:22px; }
+.source-admin .source-action[open] { padding-bottom:16px; }
+.source-admin .source-action[open] > summary { color:var(--mint); }
+.source-admin p + .source-action { margin-top:20px; }
+.source-admin .source-action :is(label,fieldset) { display:block; margin-top:12px; min-width:0; }
+.source-admin .source-action :is(label,legend) { font-weight:570; }
+.source-admin .source-action label:has(input[type=checkbox]) {
+    display:flex; align-items:center; gap:8px; min-height:44px; margin-top:4px; cursor:pointer;
+}
+.source-admin .source-picks { flex-wrap:wrap; gap:0 16px; }
+.source-admin input[type=checkbox] { flex:none; width:20px; height:20px; }
+.source-admin input:not([type=checkbox]) {
+    display:block; width:100%; min-height:44px; margin-top:4px; padding:8px 12px;
+    background:var(--well); border:1px solid var(--stroke); font-size:1rem;
+}
+.source-admin .source-line { display:flex; flex-wrap:wrap; align-items:flex-end; gap:8px; }
+.source-admin .source-line label { flex:1 1 144px; }
+.source-admin .source-action > button { margin-top:16px; }
+.source-admin .source-action.source-danger { margin-top:24px; }
+.source-admin .source-warning, .source-admin .source-alert, .source-admin .source-denied,
+.source-admin .source-danger > :is(summary,button.btn), .source-admin .source-danger > summary .ms:first-child { color:var(--amber); }
+.source-admin .source-danger > button.btn { border-color:currentColor; }
+.source-admin .source-denied { padding:24px; }
+.source-admin .source-alert { flex-wrap:wrap; }
+.source-admin .source-feedback { color:var(--mint); }
+.source-admin .source-feedback.source-warning { color:var(--amber); }
+@media (hover:hover) {
+    .source-admin summary:hover, .source-admin .source-nav button:hover { background:var(--raised); color:var(--ink); }
+}
+@media (max-width:800px) {
+    .hub .source-admin { padding:0; grid-template-columns:minmax(0,1fr); grid-template-rows:minmax(0,1fr); }
+    .hub .source-admin > .source-panel {
+        width:100%; height:100%; max-height:100%; border-radius:0; border:0;
+        padding:env(safe-area-inset-top) env(safe-area-inset-right) 0 env(safe-area-inset-left);
+    }
+    .source-admin .source-head { padding:8px 8px 4px 16px; gap:4px; }
+    .hub .source-admin .source-head h2 { font-size:1.125rem; }
+    .hub .source-admin .source-reload { padding:0; }
+    .hub .source-admin .source-reload span:last-child { display:none; }
+    .hub .source-admin .source-toggle { display:inline-flex; padding-inline:12px; }
+    .source-admin .source-nav { padding:0 16px; gap:8px; }
+    .source-admin .source-nav button { padding:8px 0; flex:1; }
+    .source-admin .source-body { display:block; }
+    .source-admin .source-body > section { padding:16px 16px calc(24px + env(safe-area-inset-bottom)); height:100%; }
+    .source-admin .source-body:not(.source-tools-open) #source-tools,
+    .source-admin .source-body.source-tools-open #source-overview { display:none; }
+    .source-admin #source-tools { border:0; background:var(--surface); }
+    .source-admin #source-overview > button { margin-top:16px; }
+    .source-admin .source-action > button, .source-admin #source-overview > button { width:100%; }
+    .source-admin .source-dates dd { font-size:1.125rem; }
+    .source-admin .source-schedule { margin-top:16px; }
+}
+@media (max-width:359px) {
+    .source-admin .source-head { padding-left:8px; }
+    .source-admin .source-body > section { padding-inline:12px; }
+    .source-admin .source-job > p, .source-admin .source-job .source-detail { margin-left:0; }
+    .source-admin .source-dates dd { font-size:1rem; }
+    .source-admin .source-nav .ms { display:none; }
+    .source-admin .source-pair { grid-template-columns:1fr; gap:0; }
+}
+@media (max-height:450px) {
+    .hub .source-admin { padding-block:0; }
+    .source-admin .source-head { padding-block:0; }
+    .source-admin .source-nav button { padding-block:4px; }
+}

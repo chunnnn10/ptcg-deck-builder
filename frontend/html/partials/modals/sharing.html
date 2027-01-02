@@ -1,0 +1,154 @@
+<div v-if="showSaveModal" data-layer="發佈及管理分享" class="sharing-layer" :style="shareViewport">
+  <div id="sharing-panel" class="modal-panel" role="dialog" aria-modal="true" aria-labelledby="sharing-title" @click.stop>
+    <div class="sharing-head">
+      <button v-if="share.itemId && (share.preview || share.historyOpen)" data-dismiss class="icon-btn" :disabled="isSaving" @click="backToShares" aria-label="返回分享設定"><span class="ms" aria-hidden="true">arrow_back</span></button>
+      <span v-else class="ms" aria-hidden="true">[[ share.itemId || share.opening ? 'share' : 'link' ]]</span>
+      <h2 id="sharing-title" tabindex="-1">[[ share.preview ? '預覽牌表' : share.itemId && share.historyOpen ? '分享版本' : share.result ? '發佈完成' : share.itemId || share.opening ? '分享牌組' : '管理我的分享' ]]</h2>
+      <button data-dismiss class="icon-btn" :disabled="isSaving" @click="closeSharing" aria-label="關閉"><span class="ms" aria-hidden="true">close</span></button>
+    </div>
+    <div class="sharing-scroll">
+      <p v-if="share.denied || !isWorkspaceAvailable" class="sharing-alert" role="alert">[[ share.denied || '登入已失效。請用同一帳戶重新登入。' ]]</p>
+      <template v-else>
+        <form v-if="!share.itemId && !share.opening" @submit.prevent="readReleases(share.historyCode)">
+          <label for="sharing-code">分享碼</label>
+          <div class="sharing-line">
+            <input id="sharing-code" type="text" v-model="share.historyCode" placeholder="輸入新碼或舊碼" autofocus autocapitalize="none" autocomplete="off" spellcheck="false" enterkeyhint="search"
+                   :disabled="isSaving || !!share.revokeRetry" aria-describedby="sharing-lookup-help">
+            <button class="btn primary" :disabled="isSaving || !!share.revokeRetry || share.historyBusy">查閱</button>
+          </div>
+          <p id="sharing-lookup-help">只可管理自己的分享。請保留舊碼的大小寫，不用貼上網址。</p>
+        </form>
+        <div v-if="share.error || share.historyError || share.receipt && !share.loading" class="sharing-alert" data-share-error role="alert" tabindex="-1">
+          <p v-if="share.receipt">伺服器已收到發佈要求，但未能核對連結。請只重新讀取紀錄，不要再次發佈。</p>
+          <p>[[ share.error || share.historyError ]]</p>
+          <p v-if="share.retry || share.revokeRetry">結果未明，請用原要求重試，不要另發新碼。</p>
+          <button v-if="share.revokeRetry" class="btn outline" :disabled="isSaving" @click="revokeShare(share.revokeRetry)">重試撤回 [[ share.revokeRetry.share_id ]]</button>
+          <button v-else-if="share.itemId && share.historyError" class="btn outline" @click="readReleases(share.historyCode)">重新讀取版本</button>
+          <button v-else-if="share.itemId && !share.loaded && !share.loading" class="btn outline" @click="readShares(true)">重新讀取分享紀錄</button>
+        </div>
+        <div v-if="shareActivity" class="sharing-progress" tabindex="-1" data-share-progress role="status">
+          <span class="ms" aria-hidden="true">hourglass_top</span>
+          <div>[[ shareActivity ]]<p v-if="share.slow">[[ isSaving ? '等候伺服器確認，請勿重複操作或重新整理。' : '需時比平常長，你可以關閉視窗，稍後再查。' ]]</p></div>
+        </div>
+        <template v-if="!share.revokeRetry && !shareActivity">
+          <template v-if="share.itemId && !share.preview && !share.historyOpen && !share.result">
+            <div v-if="shareSourceIssue || share.validation?.ok === false" class="sharing-alert" role="alert">
+              <p v-if="shareSourceIssue">[[ shareSourceIssue ]]</p>
+              <p v-if="share.validation?.ok === false">[[ validationDetails(share.validation).join('；') || '請先核對牌表，再重新驗證。' ]]</p>
+              <button v-if="shareCanSave && (shareSource.paused || shareSource.syncError)" class="btn outline" @click="saveShareSource">[[ shareSource.paused ? '確認並儲存草稿' : '重試儲存草稿' ]]</button>
+            </div>
+            <div class="sharing-source sharing-line">
+              <div>
+                <h3>[[ share.title ]]</h3>
+                <p v-if="shareSource?.readOnly">唯讀文件 · v[[ share.base ]]</p>
+                <p v-else-if="shareSource">[[ tabCount(shareSource) ]] 張 · [[ shareSource.saving ? '儲存中…' : shareSource.dirty ? '未儲存 · 基於文件 v' + share.base : '文件 v' + shareSource.baseRevision ]]</p>
+              </div>
+              <button v-if="shareSource && !shareSource.readOnly" data-preview class="btn outline" @click="previewShareSource">預覽牌表</button>
+            </div>
+            <template v-if="share.loaded">
+              <fieldset v-if="share.shares.length" class="sharing-targets" :disabled="!!share.retry">
+                <legend>選擇分享碼</legend>
+                <div v-for="row in share.shares" :key="row.share_id" class="sharing-row">
+                  <label :class="{inactive:row.revoked}">
+                    <input v-if="!row.revoked" type="radio" name="sharing-target" :value="'update:' + row.share_id" :checked="share.choice === 'update:' + row.share_id" @change="chooseShare(row)">
+                    <span v-else class="ms" aria-hidden="true">link_off</span>
+                    <span><strong><code>[[ row.share_id ]]</code> · [[ row.revoked ? '已撤回' : row.is_public ? '公開' : '非公開' ]]</strong>
+                      <span class="sharing-meta">[[ row.revoked ? '最後發佈' : '分享 v' + row.share_revision ]] · 文件 v[[ row.source_revision ]]</span>
+                    </span>
+                  </label>
+                  <button class="btn" :data-manage="row.share_id" :aria-label="row.share_id + ' 的版本與連結'" @click="readReleases(row.share_id)">[[ row.revoked ? '查看版本' : '版本與連結' ]]</button>
+                  <button v-if="!row.revoked" class="btn sharing-revoke" :aria-label="'撤回 ' + row.share_id" @click="revokeShare(row)">撤回</button>
+                </div>
+                <label class="sharing-row"><input type="radio" name="sharing-target" value="new" :checked="share.choice === 'new'" @change="chooseShare(null)">另發新碼，保留原有連結</label>
+              </fieldset>
+              <div v-if="shareBlocked || shareSourceIssue" class="sharing-actions"><button class="btn outline" @click="closeSharing">返回牌組</button></div>
+              <template v-else>
+                <fieldset class="sharing-access" :disabled="!!share.retry">
+                  <legend>誰可以開啟連結？</legend>
+                  <div class="sharing-line">
+                    <label><input type="radio" name="sharing-access" v-model="saveIsPublic" :value="false"><span class="ms" aria-hidden="true">lock</span>非公開</label>
+                    <label><input type="radio" name="sharing-access" v-model="saveIsPublic" :value="true"><span class="ms" aria-hidden="true">public</span>公開</label>
+                  </div>
+                  <p>[[ saveIsPublic ? '任何人都可在公開牌組庫找到、查看及複製這個版本。' : '只有你登入後才可開啟。其他玩家即使有連結也看不到。' ]]</p>
+                </fieldset>
+                <div class="sharing-scope">
+                  <p><strong>[[ saveIsPublic ? '公開資料' : '連結內容' ]]</strong>牌組名稱、完整牌表及卡面、版本、標準賽驗證結果、發佈時間和帳戶編號。</p>
+                  <p><strong>不會分享</strong>筆記、匯入來源、編輯紀錄及舊版本。</p>
+                </div>
+                <p v-if="shareTarget" class="sharing-effect">
+                  [[ shareTarget.is_public && !saveIsPublic ? '原連結會從牌組庫移除，其他玩家不能再開啟。' : !shareTarget.is_public && saveIsPublic ? '原本非公開的連結將改為公開。舊版本仍只供你查看。' : '原連結會改為指向這個版本，已複製的牌組不受影響。' ]]
+                </p>
+                <p v-else-if="share.choice === 'new' && share.shares.some(row => row.is_public)" class="sharing-effect">另發新碼不會取消其他分享碼的公開狀態。</p>
+                <div class="sharing-submit">
+                  <p>[[ share.retry ? '沿用上次的發佈設定。' : shareSource.dirty ? '先儲存修改，再驗證標準賽牌表。' : '通過標準賽驗證後才會發佈。' ]]</p>
+                  <button class="btn primary" :disabled="!share.choice" @click="submitSaveDeck">
+                    [[ share.retry ? '原要求重試' : !share.choice ? '請先選擇分享碼' : shareTarget ? '更新 ' + shareTarget.share_id + (saveIsPublic ? ' 為公開' : ' 為非公開') : saveIsPublic ? '建立公開分享碼' : '建立非公開分享碼' ]]
+                  </button>
+                </div>
+              </template>
+            </template>
+          </template>
+
+          <template v-if="shareLive">
+            <div data-live-code tabindex="-1" class="sharing-live">
+              <h3>[[ share.result?.share_id && !share.history ? share.title : share.history.legacy ? share.history.name || '舊分享碼' : share.history.releases[0].name ]]</h3>
+              <div class="sharing-line">
+                <code>[[ shareLive.share_id ]]</code>
+                <strong><span class="ms" aria-hidden="true">[[ shareLive.revoked ? 'link_off' : shareLive.is_public ? 'public' : 'lock' ]]</span>
+                  [[ shareLive.revoked ? '已永久撤回' : shareLive.is_public === true ? '公開' : shareLive.is_public === false ? '非公開' : '公開狀態未明' ]]
+                </strong>
+              </div>
+              <p v-if="shareLive.revoked">分享碼和連結已失效，不能復用。已複製的牌組不受影響。</p>
+              <p v-else-if="shareLive.is_public != null">[[ shareLive.is_public ? '任何人都可查看及複製目前的牌組。' : '只供你登入後使用，其他玩家無法開啟。' ]]</p>
+              <p v-if="!share.history">分享 v[[ share.result.share_revision ]] · 文件 v[[ share.result.source_revision ]] · 已通過標準賽驗證</p>
+            </div>
+            <p v-if="share.history?.legacy">舊分享碼沒有版本紀錄，不能更新或綁定同名文件。[[ canCopyCode(shareLive) && !existingLink(shareLive) ? '此碼只供查閱分享紀錄，不支援直接連結。' : '' ]]</p>
+            <div v-if="!shareRelease || shareRelease.share_revision === shareLive.share_revision || shareLive.revoked" class="sharing-tools">
+              <input v-if="existingLink(shareLive)" readonly :value="existingLink(shareLive)" aria-label="現有連結" @click="$event.target.select()" @focus="$event.target.select()">
+              <div class="sharing-actions">
+                <button v-if="existingLink(shareLive)" class="btn primary" :disabled="!!share.copyToken" @click="copyShareLink()"><span class="ms" aria-hidden="true">content_copy</span>[[ shareLive.is_public ? '複製連結' : '複製自用連結' ]]</button>
+                <button v-if="canCopyCode(shareLive)" class="btn outline" :disabled="!!share.copyToken" @click="copyShareLink(null, true)">複製分享碼</button>
+                <button v-if="!shareLive.revoked" class="btn sharing-revoke" @click="revokeShare(shareLive)">永久撤回</button>
+              </div>
+            </div>
+            <div v-if="!share.history" class="sharing-actions">
+              <button class="btn outline" data-manage @click="readReleases(savedDeckId)">查看版本</button>
+              <button class="btn" @click="openForTab(shareSource)">管理其他分享碼</button>
+            </div>
+          </template>
+          <div v-if="share.copyStatus || share.copyToken" :class="share.manual ? 'sharing-alert' : 'sharing-copied'" role="status">
+            [[ share.copyStatus || '正在複製…' ]]
+            <div v-if="share.manual" class="sharing-line">
+              <input id="sharing-manual" readonly :value="share.manual" aria-label="手動複製內容" @click="$event.target.select()">
+              <button class="btn outline" @click="$event.currentTarget.previousElementSibling.select()">全選</button>
+            </div>
+          </div>
+          <template v-if="share.preview || share.history">
+            <div v-if="share.history && !share.history.legacy" class="sharing-versions">
+              <label for="sharing-version">版本預覽</label>
+              <select id="sharing-version" v-model="share.releaseId">
+                <option v-for="release in share.history.releases" :key="release.release_id" :value="release.release_id">分享 v[[ release.share_revision ]] · 文件 v[[ release.source_revision ]] [[ formatTimelineTime(release.created_at) ]]</option>
+              </select>
+              <p v-if="shareRelease?.share_revision !== share.history.share_revision" class="sharing-effect">這是歷史版本，只供你查看，沒有獨立分享連結。</p>
+              <p v-else>目前連結所指的版本。只有你可查閱版本紀錄。</p>
+            </div>
+            <div class="sharing-list">
+              <h3 v-if="share.preview">[[ share.title ]] · [[ shareSource.dirty ? '未儲存的修改' : '文件 v' + shareSource.baseRevision ]]</h3>
+              <h3 v-else-if="shareRelease && shareRelease.share_revision !== share.history.share_revision">[[ shareRelease.name ]]</h3>
+              <p v-if="share.preview">按印刷編號合計。發佈時以卡庫核實的卡名及卡面為準。</p>
+              <p v-if="share.preview && shareSource.meta?.unresolved?.length" class="sharing-effect">只列出已配對的卡片。尚有未配對卡片，不能發佈。</p>
+              <p v-if="!sharePreview" class="sharing-effect" role="alert">未能核對這份牌表，無法預覽。</p>
+              <p v-else-if="!sharePreview.total">牌組內沒有卡片。</p>
+              <template v-else>
+                <div class="sharing-line"><strong>牌表</strong><span>[[ sharePreview.lines.length ]] 款 · [[ sharePreview.total ]] 張</span></div>
+                <ul>
+                  <li v-for="line in sharePreview.lines" :key="line.id"><div>[[ line.name ]] <span v-if="line.name !== line.id">[[ line.id ]]</span></div><strong>× [[ line.qty ]]</strong></li>
+                </ul>
+              </template>
+            </div>
+          </template>
+        </template>
+      </template>
+    </div>
+  </div>
+</div>

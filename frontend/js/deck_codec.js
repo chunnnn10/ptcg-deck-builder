@@ -4,6 +4,12 @@
     'use strict';
     const weights = ['qty', 'count', 'quantity'];
     const identities = ['uniqueId', 'instanceId', 'instance_id'];
+    const twNames = ['canonical_tw_name', 'chinese_name', 'tw_name', 'name_tw', 'zh_name', 'name_zh'];
+    const otherNames = ['japanese_name', 'canonical_jp_name', 'jp_card_name', 'jp_name', 'english_name',
+        'canonical_en_name', 'en_name', 'name_en', 'logical_card_key'];
+    const originalNames = ['name', 'card_name', ...twNames, ...otherNames];
+    const identityNames = [...twNames, 'name', 'card_name', ...otherNames]; // deck_contract._ALL_NAME_FIELDS
+    const firstName = (card, keys) => keys.map(k => card[k]).find(v => typeof v === 'string' && v.trim());
     const formats = new Set(['standard', 'expanded', 'free']);
     const maxCards = 10000; // same expansion ceiling as workspace.inspect_content
     const isObject = x => !!x && typeof x === 'object' && !Array.isArray(x);
@@ -21,7 +27,10 @@
                 return String(value).trim();
             }
         }
-        return typeof card.image_file === 'string' ? card.image_file.split(/[\\/]/).pop().split('.')[0] : '';
+        if (typeof card.image_file !== 'string') return '';
+        const file = card.image_file.split(/[\\/]/).pop();
+        const dot = file.lastIndexOf('.');
+        return (dot < 0 ? file : file.slice(0, dot)).trim();
     }
     function clean(row) {
         const stripped = { ...row.card, ...row };
@@ -49,6 +58,32 @@
         check(new Set(quantities).size <= 1, '張數互相矛盾', index);
         return quantities[0] ?? 1;
     }
+    function checkedCard(row, strict, index) {
+        check(isObject(row) && (!has(row, 'card') || isObject(row.card)), '卡片格式錯誤', index);
+        const inner = row.card;
+        if (inner) {
+            // The line owns the quantity. A legacy joined card may repeat it, never supply a second weight.
+            check(!has(inner, 'card') && !identities.some(k => has(inner, k)), '卡面不可夾帶另一行或實例編號', index);
+            if (weights.some(k => has(inner, k))) {
+                check(!strict && parseQty(inner, false, true, index) === parseQty(row, false, true, index), '卡面與數量行的張數不符', index);
+            }
+            if ((row.printingId || row.printing_id != null) && (inner.printingId || inner.printing_id != null)) {
+                check(printingId(row) === printingId(inner), '內外印刷編號不符', index);
+            }
+        }
+        // Do not enumerate every field of every reactive face on each autosave.
+        const card = inner ? { ...inner, ...row } : row;
+        for (const k of ['id', 'card_id', 'printing_id', ...identities]) {
+            const value = card[k];
+            check(value == null || typeof value === 'string' || Number.isSafeInteger(value), '卡片編號格式錯誤', index);
+        }
+        for (const k of ['name', 'card_name', 'logical_card_key', 'image_file']) {
+            check(card[k] == null || typeof card[k] === 'string', '卡片資料格式錯誤', index);
+        }
+        check(!has(card, 'printingId') || (typeof card.printingId === 'string' && card.printingId.trim()), '印刷編號格式錯誤', index);
+        check(!card.missing || !printingId(card), '未配對的牌表行不可當作印刷', index);
+        return card;
+    }
     function metadata(doc) {
         const { title = '', format = 'standard', rulesVersion = '', sourceRef = null, unresolved = [] } = doc;
         check(typeof title === 'string' && typeof rulesVersion === 'string' && formats.has(format) &&
@@ -56,40 +91,34 @@
         return { title, format, rulesVersion, sourceRef: clone(sourceRef) };
     }
     function pendingLine(card, qty, index) {
-        const name = ['name', 'card_name', 'canonical_tw_name', 'chinese_name', 'tw_name', 'name_tw', 'zh_name',
-            'name_zh', 'japanese_name', 'canonical_jp_name', 'jp_card_name', 'jp_name', 'english_name',
-            'canonical_en_name', 'en_name', 'name_en', 'logical_card_key'].map(k => card[k])
-            .find(v => typeof v === 'string' && v.trim());
+        const name = firstName(card, originalNames);
         check(name && !printingId(card) && !has(card, 'printingId'), '未解行須有原文且不可含印刷編號', index);
-        return { ...clone(card), name, qty };
+        const pending = { ...clone(clean(card)), name, qty };
+        check(!pending.image_file?.trim(), '待核對行不可含卡圖檔名', index);
+        delete pending.image_file; // empty placeholders in old files break append and recovery
+        return pending;
     }
     function decode(raw, { lines = false } = {}) {
         const v2 = isObject(raw);
         check(Array.isArray(raw) || (v2 && raw.schemaVersion === 2 && Array.isArray(raw.lines)), '請提供牌表陣列或 DeckV2 文件');
+        if (v2) check(!['instances', 'cards', 'deck', 'entries'].some(k => Array.isArray(raw[k])), '不可同時提供多份牌表，請分開匯入');
         const { title, ...meta } = metadata(v2 ? raw : {});
         const rows = v2 ? raw.lines.concat(raw.unresolved || []) : raw;
         const cards = [], unresolved = [], warnings = [];
         let total = 0;
         const occurrences = new Map();
         const parsed = rows.map((row, i) => {
-            check(isObject(row) && (!has(row, 'card') || isObject(row.card)), '卡片格式錯誤', i);
-            const card = clean(row);
+            const card = checkedCard(row, v2, i);
             const pid = printingId(card);
             const byInstance = identities.some(k => row[k] != null && row[k] !== '');
-            for (const k of ['id', 'card_id', 'printing_id', ...identities]) {
-                check(row[k] == null || typeof row[k] === 'string' || Number.isSafeInteger(row[k]), '卡片編號格式錯誤', i);
-            }
-            for (const k of ['name', 'card_name', 'logical_card_key', 'image_file']) {
-                check(card[k] == null || typeof card[k] === 'string', '卡片資料格式錯誤', i);
-            }
-            check(!has(card, 'printingId') || (typeof card.printingId === 'string' && card.printingId.trim()), '印刷編號格式錯誤', i);
-            if (v2) check(!byInstance && (i < raw.lines.length ? has(row, 'printingId') : !pid), 'DeckV2 的印刷行與未解行不可混用', i);
+            if (v2) check(!identities.some(k => has(row, k)) && (i < raw.lines.length ? has(row, 'printingId') : !pid), 'DeckV2 的印刷行與未解行不可混用', i);
             let qty = parseQty(row, v2, lines, i);
             if (byInstance && qty !== 1) {
                 warnings.push({ code: 'stale_count_on_instance', index: i, stale_count: qty });
                 qty = 1;
             }
-            const identity = pid || JSON.stringify([card.name || card.card_name, card.set_code, card.set_number]);
+            const identity = pid ? JSON.stringify([pid]) : JSON.stringify([firstName(card, identityNames)?.trim(),
+                card.set_code == null ? null : String(card.set_code), card.set_number == null ? null : String(card.set_number)]);
             occurrences.set(identity, (occurrences.get(identity) || 0) + 1);
             total += qty;
             check(total <= maxCards, '牌表超過可展開上限', i);
@@ -111,9 +140,10 @@
         check(Array.isArray(cards), '請提供逐張牌表');
         const doc = { schemaVersion: 2, ...metadata(options), lines: [], unresolved: [] };
         let total = cards.length;
-        for (const [i, card] of cards.entries()) {
-            const pid = printingId(card);
-            check(pid && !weights.some(k => has(card, k)), '請先將數量行展開為逐張實例', i);
+        for (const [i, row] of cards.entries()) {
+            const card = checkedCard(row, true, i);
+            const pid = printingId(row);
+            check(pid && (row === card || pid === printingId(card)) && !weights.some(k => has(row, k)), '請先將數量行展開為逐張實例', i);
             const prev = doc.lines.at(-1);
             if (prev?.printingId === pid) prev.qty++;
             else {
@@ -123,9 +153,9 @@
             }
         }
         for (const [i, row] of (options.unresolved || []).entries()) {
-            check(isObject(row) && !identities.some(k => row[k] != null), '待核對行不可含實例編號', i);
+            check(isObject(row) && !identities.some(k => has(row, k)), '待核對行不可含實例編號', i);
             const qty = parseQty(row, true, true, i);
-            doc.unresolved.push(pendingLine(clean(row), qty, i));
+            doc.unresolved.push(pendingLine(checkedCard(row, true, i), qty, i));
             total += qty;
         }
         check(total <= maxCards, '牌表超過可展開上限');
@@ -156,7 +186,7 @@
         const res = await fetch('/api/deck/validate', { method: 'POST', headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ content, include_faces: includeFaces }), cache: 'no-store' });
         const data = await res.json();
-        check(res.ok && data?.success && data.validation && (!includeFaces || isObject(data.faces)), data?.error || '未能核對卡庫');
+        check(res.ok && data?.success === true && isObject(data.validation) && (!includeFaces || isObject(data.faces)), data?.error || '未能核對卡庫');
         return data;
     }
     async function hydrate(cards) {
@@ -167,13 +197,14 @@
         for (let i = 0; i < ids.length; i += 256) {
             const content = ids.slice(i, i + 256).map(printingId => ({ printingId, qty: 1 }));
             const result = await lookup(content, true);
-            for (const [pid, face] of Object.entries(result.faces)) {
-                if (pid === face.printingId) faces.set(pid, clean(face));
+            for (const {printingId: pid} of content) {
+                const face = result.faces[pid];
+                if (pid === face?.printingId) faces.set(pid, clean(face));
             }
         }
         return copies.map(card => {
             const pid = printingId(card), face = faces.get(pid);
-            return face ? { ...card, ...face, printingId: pid } :
+            return face ? { ...card, ...face, printingId: pid, catalogMissing: false } :
                 { ...card, printingId: pid, name: card.name || pid, catalogMissing: true };
         });
     }

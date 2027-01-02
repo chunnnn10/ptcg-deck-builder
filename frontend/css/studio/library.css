@@ -1,0 +1,177 @@
+@keyframes sl-fade-in { from { opacity: 0; } }
+/* PTCG Hub · 公開及奶爸牌組。只有清單／詳情本身捲動，頂欄與翻頁保持可達。 */
+.hub .sl-library {
+    display: grid; place-items: center; grid-template-columns: minmax(0,1fr); grid-template-rows: minmax(0,1fr);
+    padding: 24px; overflow-wrap: anywhere;
+}
+.hub .sl-library > .sl-panel {
+    /* Keep the restored row stationary when returning from an import. */
+    animation-name: sl-fade-in;
+    width: min(1056px,100%); height: min(840px,100%); max-height: 100%; overflow: hidden;
+    display: grid; grid-template-columns: minmax(0,1fr); grid-template-rows: auto auto auto minmax(0,1fr) auto;
+    background: var(--surface); color: var(--ink); border-color: var(--edge); --pad: 24px;
+}
+.hub :is(.sl-library,.sl-return) :is(.btn,.icon-btn,button,select,a) { min-height: 44px; font-size: 14px; }
+.hub :is(.sl-library,.sl-return) .icon-btn { width: 44px; }
+.hub :is(.sl-library,.sl-return) .btn.outline { border-color: var(--stroke); background: var(--raised); }
+.hub :is(.sl-library,.sl-return) .btn.outline:not(:disabled):is(:hover,:focus-visible) { color: var(--mint); border-color: currentColor; }
+.hub .sl-library .sl-head, .hub .sl-library .sl-controls, .hub .sl-library .sl-status, .hub .sl-library .sl-bottom {
+    display: flex; align-items: center; gap: 8px; padding-inline: var(--pad);
+}
+.hub .sl-library .sl-head { padding-block: 12px; padding-right: 12px; }
+.hub .sl-library h2 { display: flex; align-items: center; gap: 8px; font-weight: 740; }
+.hub .sl-library h2 .ms { font-size: 24px; color: var(--mint); }
+.hub .sl-library :is(.sl-refresh,.sl-detail [data-dismiss],.sl-hint,.sl-status select) { margin-left: auto; }
+.hub .sl-library :is(.sl-sub,.sl-hint,.sl-facts,.sl-meta,.sl-id,.sl-status) { color: var(--muted); }
+.hub .sl-library .sl-search {
+    flex: 1; min-width: 0; background: var(--well); border-radius: 10px; border: 1px solid var(--stroke);
+    display: flex; align-items: center; color: var(--muted); gap: 8px; padding-left: 12px; height: 46px;
+}
+.hub .sl-library .sl-search:focus-within { border-color: var(--mint); }
+.hub .sl-library .sl-search input {
+    outline: none; height: 100%; background: transparent; width: 100%; font-size: 16px; color: var(--ink);
+}
+.hub .sl-library .sl-search input::-webkit-search-cancel-button { display: none; }
+.hub .sl-library .sl-controls .btn { padding-inline: 24px; min-height: 46px; }
+.hub .sl-library select { background: var(--raised); border: 1px solid var(--stroke); padding: 4px 12px; color: var(--ink); }
+.hub .sl-library .sl-status { min-height: 48px; font-size: 14px; }
+.hub .sl-library .sl-status select { padding-inline: 4px; background: var(--surface); border-color: transparent; }
+.hub .sl-library .sl-scroll {
+    overflow: auto; overscroll-behavior: contain; overflow-anchor: none; scrollbar-gutter: stable; min-height: 0;
+    background: var(--well); border-block: 1px solid var(--edge); outline: none;
+}
+.hub .sl-library .sl-list[inert] { opacity: .45; }
+.hub .sl-library .sl-row {
+    display: grid; grid-template-columns: 128px minmax(0,1fr) minmax(100px,26%) auto; gap: 16px;
+    align-items: center; padding: 16px var(--pad); position: relative;
+}
+.hub .sl-library .sl-row + .sl-row { border-top: 1px solid var(--edge); }
+.hub .sl-library .sl-row:is(:hover,:focus-within) { background: var(--surface); }
+.hub .sl-library h3 { font-size: 17px; font-weight: 670; line-height: 1.45; }
+.hub .sl-library .sl-title h3 { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; }
+.hub .sl-library .sl-meta { margin-top: 4px; display: flex; align-items: center; flex-wrap: wrap; gap: 0 12px; font-size: 14px; }
+.hub .sl-library :is(.sl-code,.sl-id) { font-family: ui-monospace,monospace; font-size: 13px; }
+.hub .sl-library .sl-code { text-overflow: ellipsis; overflow: hidden; white-space: nowrap; }
+.hub .sl-library .sl-art, .hub .sl-library .sl-pictures { display: flex; align-items: center; justify-content: center; }
+.hub .sl-library .sl-art { position: relative; height: 76px; color: var(--muted); }
+.hub .sl-library .sl-art > .ms { font-size: 32px; }
+.hub .sl-library .sl-pictures { position: absolute; inset: 0; }
+.hub .sl-library .sl-pictures:has(img:not([hidden])) { background: var(--well); border-radius: 8px; }
+.hub .sl-library .sl-art:not(.sl-cover) img {
+    height: 88%; aspect-ratio: 5/7; object-fit: cover; border-radius: 5%; margin-inline: -9%;
+    transform: rotate(-6deg); box-shadow: 0 2px 6px var(--well);
+}
+.hub .sl-library .sl-art:not(.sl-cover) img:last-child { transform: rotate(6deg); }
+.hub .sl-library .sl-art:not(.sl-cover) img:only-child { transform: none; height: 100%; }
+.hub .sl-library .sl-cover img { width: 100%; height: 100%; object-fit: contain; border-radius: 8px; }
+.hub .sl-library .sl-facts, .hub .sl-library .sl-actions, .hub .sl-library .sl-row-actions { display: flex; align-items: center; gap: 8px; }
+.hub .sl-library .sl-facts { justify-content: flex-end; min-width: 0; gap: 4px; }
+.hub .sl-library .sl-actions { flex-wrap: wrap; }
+.hub .sl-library .sl-actions .btn { white-space: normal; max-width: 100%; }
+.hub .sl-library .sl-count { white-space: nowrap; }
+.hub .sl-library .sl-count b { font-size: 18px; color: var(--ink); }
+.hub .sl-library :is(.sl-name,.sl-link,.sl-peek,a) { display: inline-flex; gap: 4px; align-items: center; color: var(--mint); }
+.hub .sl-library .sl-name { color: var(--muted); padding-inline: 4px; border-radius: 8px; max-width: 100%; }
+.hub .sl-library .sl-name .ms { font-size: 17px; }
+.hub .sl-library .sl-name span + span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.hub .sl-library :is(.sl-name,.sl-link,a):is(:hover,:focus-visible) { color: var(--mint); text-decoration: underline; }
+/* 同一個可聚焦的預覽按鈕涵蓋封面與標題，不影響卡名搜尋或匯入。 */
+.hub .sl-library .sl-peek::after { content: ''; position: absolute; inset: 0; }
+.hub .sl-library .sl-peek:active { transform: none; }
+.hub .sl-library :is(.sl-row-actions .outline,.sl-facts .sl-name) { position: relative; z-index: 1; }
+.hub .sl-library .sl-state {
+    display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 16px;
+    min-height: 100%; padding: 24px; text-align: center; color: var(--muted); font-size: 16px;
+}
+.hub .sl-library .sl-state > .ms { color: var(--mint); font-size: 36px; }
+.hub .sl-library .sl-state[role=alert] .ms { color: var(--amber); }
+.hub .sl-library .sl-bottom { justify-content: space-between; padding-block: 12px; min-height: 48px; }
+.hub .sl-library .sl-bottom .sl-hint { margin-left: 0; }
+.hub .sl-library .sl-pages { display: flex; gap: 12px; align-items: center; }
+.hub .sl-library .sl-pages > span { min-width: 64px; text-align: center; }
+.hub .sl-library > .sl-detail { width: min(680px,100%); grid-template-rows: auto minmax(0,1fr) auto; }
+.hub .sl-library .sl-body { padding: 16px var(--pad); }
+.hub .sl-library .sl-body .sl-state { min-height: 160px; }
+.hub .sl-library .sl-banner { width: 100%; position: relative; margin-block: 16px 4px; background: var(--surface); border-radius: 12px; }
+.hub .sl-library .sl-banner img { width: 100%; max-height: min(30dvh,260px); object-fit: contain; border-radius: inherit; }
+.hub .sl-library .sl-banner > span {
+    position: absolute; bottom: 8px; right: 8px; padding: 8px; color: var(--ink); background: var(--well); border-radius: 8px;
+}
+.hub .sl-library .sl-tally {
+    display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 8px;
+    margin-block: 12px 4px; padding: 12px; border-radius: 10px; background: var(--raised);
+}
+.hub .sl-library .sl-tally b { font-size: 17px; }
+.hub .sl-library .sl-warn { color: var(--amber); }
+.hub .sl-library .sl-lines li { display: flex; align-items: center; gap: 12px; min-height: 48px; padding: 8px; }
+.hub .sl-library .sl-lines li + li { border-top: 1px solid var(--edge); }
+.hub .sl-library .sl-lines b { margin-left: auto; white-space: nowrap; }
+.hub .sl-library .sl-lines button { width: 44px; flex: none; }
+.hub .sl-library .sl-lines img { width: 36px; aspect-ratio: 5/7; margin: auto; object-fit: contain; }
+.hub .sl-library .sl-id { margin-left: 4px; }
+.hub .sl-library > .sl-zoom { max-width: 100%; max-height: 100%; padding: 8px; }
+.hub .sl-library .sl-zoom button { display: flex; margin-left: auto; }
+.hub .sl-library .sl-zoom img { max-height: calc(100dvh - 116px); margin: auto; object-fit: contain; }
+.hub .sl-library .sl-zoom img:not([hidden]) + p, .hub:has([data-layer]) .sl-return { display: none; }
+.hub .sl-return {
+    position: fixed; z-index: 50; bottom: max(24px,env(safe-area-inset-bottom)); left: 50%; translate: -50%;
+    display: flex; align-items: center; gap: 8px; background: var(--surface); box-shadow: var(--shadow); color: var(--ink);
+    border: 1px solid var(--stroke); padding: 8px 8px 8px 16px; border-radius: 16px; width: max-content; max-width: 100%;
+}
+@media (max-width: 900px) {
+    .hub .sl-library > .sl-panel { --pad: 16px; }
+    .hub .sl-library .sl-row { grid-template-columns: 104px minmax(0,1fr) minmax(86px,18%) auto; gap: 8px; }
+    .hub .sl-library .sl-art { height: 64px; }
+    .hub .sl-library .sl-facts .sl-name + .sl-name { display: none; }
+}
+@media (max-width: 740px), (max-height: 480px) {
+    .hub .sl-library { padding: 0; }
+    .hub .sl-library > .sl-panel {
+        --pad: 12px; width: 100%; height: 100%; border-radius: 0; border: none;
+        padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left);
+    }
+    .hub .sl-library .sl-head { padding: 4px 4px 4px var(--pad); gap: 4px; }
+    .hub .sl-library .sl-head h2 { font-size: 17px; gap: 4px; }
+    .hub .sl-library .sl-head .ms { font-size: 21px; }
+    .hub .sl-library .sl-head .sl-sub { margin-left: 4px; }
+    .hub .sl-library .sl-scroll { scrollbar-gutter: auto; }
+    .hub .sl-library .sl-row { padding-block: 12px; }
+    .hub .sl-library .sl-bottom { padding-block: 8px; }
+    .hub .sl-library .sl-hint { display: none; }
+    .hub .sl-library .sl-pages { margin: auto; gap: 8px; }
+    .hub .sl-library .sl-bottom:not(:has(button)) { display: none; }
+    .hub .sl-library .sl-controls .btn { padding-inline: 16px; }
+    .hub .sl-library .sl-status { font-size: 13px; min-height: 44px; }
+    .hub .sl-library .sl-search { gap: 4px; padding-left: 8px; }
+    .hub .sl-library .sl-detail .sl-head { padding-left: 16px; }
+    .hub .sl-return { bottom: calc(76px + env(safe-area-inset-bottom)); }
+}
+@media (max-width: 656px) {
+    .hub .sl-library .sl-row { grid-template-columns: 88px minmax(0,1fr) auto; gap: 8px 12px; }
+    .hub .sl-library .sl-art { height: 56px; }
+    .hub .sl-library .sl-title { grid-column: 2 / -1; }
+    .hub .sl-library h3 { font-size: 16px; }
+    .hub .sl-library .sl-meta { font-size: 13px; gap: 0 8px; }
+    .hub .sl-library .sl-facts { grid-column: 1 / 3; justify-content: start; }
+    .hub .sl-library .sl-row-actions { gap: 4px; }
+    .hub .sl-library .sl-controls { position: relative; }
+    .hub .sl-library .sl-order { position: absolute; right: 8px; top: 100%; padding-inline: 4px; border: none; background: var(--surface); }
+    .hub .sl-library .sl-controls:has(select) + .sl-status { padding-right: 116px; flex-wrap: wrap; gap: 0; }
+    .hub .sl-library .sl-status:has(select) { padding-top: 4px; }
+    .hub .sl-library .sl-status select { margin-left: 0; }
+    .hub .sl-library .sl-status:has(select) > span { flex: 1; min-width: 120px; }
+    .hub .sl-library .sl-tally { font-size: 13px; padding: 12px 8px; }
+}
+@media (max-width: 359px) {
+    .hub .sl-library .sl-sub, .hub .sl-library .sl-search > .ms, .hub .sl-library .sl-pages .ms { display: none; }
+    .hub .sl-library .btn { padding-inline: 8px; }
+    .hub .sl-library .sl-row { gap: 4px 8px; grid-template-columns: 76px minmax(0,1fr) auto; }
+    .hub .sl-library .sl-art { height: 48px; }
+    .hub .sl-library .sl-pages { gap: 4px; }
+}
+@media (max-height: 440px) {
+    .hub .sl-library .sl-head, .hub .sl-library .sl-bottom { padding-block: 0; }
+    .hub .sl-library .sl-head { min-height: 44px; }
+    .hub .sl-library .sl-head .sl-sub { display: none; }
+    .hub .sl-library .sl-row { padding-block: 8px; }
+}

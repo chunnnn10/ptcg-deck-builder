@@ -1,0 +1,207 @@
+<!-- Each format is a view of the same IO snapshot, not the currently active tab. -->
+<div v-if="showExportModal || showPrintModal || showLiveModal" ref="studioOutputLayer" data-layer="匯出牌組"
+     role="dialog" aria-modal="true" aria-labelledby="io-output-title" @keydown.esc.stop="closeOutput"
+     class="studio-output fixed inset-0 z-[90] flex items-center justify-center">
+    <div class="modal-panel out-panel">
+        <div class="out-head">
+            <h2 id="io-output-title"><span class="ms" aria-hidden="true">ios_share</span>匯出牌組</h2>
+            <button data-dismiss type="button" @click="closeOutput" aria-label="關閉匯出" class="icon-btn"><span class="ms" aria-hidden="true">close</span></button>
+        </div>
+        <div v-if="ioOutput && !studioOutput.blocked" class="out-formats" role="group" aria-label="匯出快照格式">
+            <button v-for="item in studioOutput.formats" :key="item.key" type="button" :aria-pressed="studioOutput.kind === item.key"
+                    @click="studioOutput.switchTo(item.key)" :disabled="generating">
+                <span class="ms" aria-hidden="true">[[ item.icon ]]</span>[[ item.label ]]
+            </button>
+        </div>
+        <div class="out-body custom-scroll">
+            <div v-if="studioOutput.blocked" class="out-warning" role="alert">
+                <h3>牌組正在更新，暫時無法匯出</h3>
+                <p>請待卡面載入或工作區操作完成後，再讀取快照。</p>
+                <button type="button" class="btn outline" :disabled="!studioOutput.canRetry" @click="studioOutput.retry">重新讀取</button>
+            </div>
+            <template v-else-if="ioOutput">
+                <div class="out-snapshot">
+                    <div class="out-line">
+                        <strong>[[ ioOutput.title ]]</strong>
+                        <span>快照 · [[ ioOutput.total ]] 張<em v-if="ioOutput.missing">（[[ ioOutput.missing ]] 張未解）</em></span>
+                    </div>
+                    <details v-if="ioOutput.warnings.length" class="out-checks">
+                        <summary><span :class="{ 'out-caution': ioOutput.valid !== true }">[[ studioOutput.validity ]]</span> · [[ ioOutput.warnings.length ]] 項提示</summary>
+                        <ul class="out-list custom-scroll">
+                            <li v-for="(row, i) in ioOutput.warnings" :key="i">[[ row ]]</li>
+                        </ul>
+                    </details>
+                    <p v-else class="out-rule" role="status" :class="{ 'out-caution': !ioOutput.checking && ioOutput.valid !== true }">
+                        <span class="ms" aria-hidden="true">[[ ioOutput.checking ? 'hourglass_top' : ioOutput.valid === true ? 'verified_user' : 'info' ]]</span>[[ studioOutput.validity ]]
+                    </p>
+                    <p v-if="studioOutput.changed" class="out-caution" role="status">目前分頁或內容已有變動。這裏仍用開啟時的快照；如要更新，請關閉後再匯出。</p>
+                </div>
+                <template v-if="showExportModal">
+                    <div class="out-line out-options">
+                        <h3>[[ studioOutput.kind === 'json' ? 'DeckV2 備份' : '文字預覽' ]]</h3>
+                        <label v-if="studioOutput.kind === 'text'" class="out-label">
+                            <input type="checkbox" v-model="exportWithId" @change="regenerateExportText">包含卡片 ID
+                        </label>
+                    </div>
+                    <p v-if="studioOutput.kind === 'json'" class="out-hint">保留標題、賽制、印刷 ID、次序、來源和未解詳情。分享前請檢查來源資料。</p>
+                    <p v-else class="out-hint">[[ exportWithId ? '保留印刷 ID、次序、張數和未解卡名。完整備份請用 JSON。' : '同名卡會合併，無法還原原圖或次序。要保留異圖，請勾選卡片 ID。' ]]</p>
+                    <p v-if="!studioOutput.preview && !ioOutput.checking" role="alert" class="out-caution">未能核對預覽，請下載原快照的 JSON，或關閉後重試。</p>
+                </template>
+                <template v-else-if="showLiveModal">
+                    <div v-if="isConverting" class="out-progress" role="status">
+                        <progress aria-label="正在轉換成 Live 牌表"></progress>
+                        <p>[[ ioOutput.checking ? '正在核對轉換資料…' : '正在轉換成 Live 牌表…' ]]</p>
+                    </div>
+                    <template v-else-if="liveStats">
+                        <h3 class="out-stats" role="status">輸入 [[ liveStats.total ]] 張　<span>已轉換 [[ liveStats.exported ]] 張</span>　<span :class="{ 'out-caution': liveStats.missing }">未解 [[ liveStats.missing ]] 張</span></h3>
+                        <div v-if="liveStats.missing" class="out-warning">
+                            <strong>[[ liveStats.exported ? '牌表不完整，以下卡片不會匯出' : '沒有可匯出的 Live 卡片' ]]</strong>
+                            <ul class="out-list custom-scroll">
+                                <li v-for="(row, i) in liveNotFound" :key="i">[[ row ]]</li>
+                            </ul>
+                            <label v-if="liveStats.exported" class="out-label">
+                                <input type="checkbox" v-model="livePartialConfirmed">我明白牌表不完整，只匯出 [[ liveStats.exported ]] 張
+                            </label>
+                            <template v-else>
+                                <p v-if="outputMessage">[[ outputMessage ]]</p>
+                                <p>請核對印刷 ID，或改用文字或 JSON 保留未解卡片。</p>
+                                <button v-if="studioOutput.canRetry && ioOutput.total > ioOutput.missing" type="button" class="btn outline" @click="studioOutput.retry">重試轉換</button>
+                            </template>
+                        </div>
+                        <details v-if="liveMappings.length" class="out-details">
+                            <summary>原印刷 → Live 代碼及依據（可能用替代印刷）</summary>
+                            <ul class="out-list custom-scroll">
+                                <li v-for="(row, i) in liveMappings" :key="i">[[ row ]]</li>
+                            </ul>
+                        </details>
+                        <p v-else-if="liveStats.exported" class="out-caution">伺服器未提供逐張對照，無法確認是否使用替代印刷。</p>
+                    </template>
+                </template>
+                <template v-else-if="showPrintModal && deckSheet">
+                    <section class="out-sheet" aria-label="單張高清牌表">
+                        <div class="out-line">
+                            <h3>單張高清牌表</h3>
+                            <span>[[ deckSheet.lines.length ]] 款 · [[ ioOutput.total - ioOutput.missing ]] 張</span>
+                        </div>
+                        <p class="out-hint">每行最多 9 款，同一印刷合計，異圖分開。各類按首次出現次序排列。</p>
+                        <details v-if="deckSheet.lines.length" class="out-details">
+                            <summary>[[ deckSheet.summary ]] · 核對明細</summary>
+                            <ol class="out-list custom-scroll">
+                                <li v-for="(row, i) in deckSheet.lines" :key="row.printingId">
+                                    <span>[[ i + 1 ]]. [[ row.category ]] · [[ row.name ]] <span class="out-hint">[[ row.printingId ]]</span></span>
+                                    <strong>× [[ row.qty ]]</strong>
+                                </li>
+                            </ol>
+                        </details>
+                        <div v-if="ioOutput.missing && !printMissing.length" role="alert" class="out-warning">
+                            <strong>尚有 [[ ioOutput.missing ]] 張未解，不能產生完整牌表。</strong>
+                            <ul class="out-list custom-scroll"><li v-for="(row, i) in deckSheet.unresolved" :key="i">[[ row.name ]] [[ row.code ]] × [[ row.qty ]]</li></ul>
+                            <p>請先核對印刷<span v-if="deckSheet.lines.length">，或在下方選擇逐張列印</span>。</p>
+                        </div>
+                        <div v-else-if="deckSheet.missing.length" role="alert" tabindex="-1" class="out-issue out-warning">
+                            <strong>缺圖 [[ deckSheet.missing.length ]] 款（[[ deckSheet.missingCount ]] 張），未有產生牌表。</strong>
+                            <ul class="out-list custom-scroll"><li v-for="row in deckSheet.missing" :key="row.printingId">[[ row.name ]] [[ row.printingId ]] × [[ row.qty ]] · [[ row.reason ]]</li></ul>
+                            <p>可重試載入卡圖。如已更換印刷，請關閉後再匯出。</p>
+                        </div>
+                        <template v-if="deckSheet.url">
+                            <a :href="deckSheet.url" target="_blank" rel="noopener" class="out-photo">
+                                <img :src="deckSheet.url" alt="完整牌表預覽，按圖放大">
+                            </a>
+                            <div class="out-line out-caption">
+                                <span>PNG · [[ deckSheet.width ]] × [[ deckSheet.height ]] 像素</span>
+                                <a :href="deckSheet.url" target="_blank" rel="noopener" class="btn"><span class="ms" aria-hidden="true">open_in_new</span>開啟原圖</a>
+                            </div>
+                            <p class="out-hint">手機可開啟原圖，從瀏覽器選單分享或長按儲存。切換格式或逐張列印會清除此預覽。</p>
+                        </template>
+                        <button v-else-if="!generating || deckSheet.done == null" type="button" class="btn primary out-generate"
+                                @click="studioOutput.generate('sheet')" :disabled="generating || ioOutput.checking || !!ioOutput.missing">
+                            <span class="ms" aria-hidden="true">image</span>[[ deckSheet.missing.length ? '重試產生牌表 PNG' : '產生牌表 PNG' ]]
+                        </button>
+                        <div v-else class="out-progress" role="status" tabindex="-1">
+                            <progress aria-label="合成牌表" :value="deckSheet.done" :max="deckSheet.lines.length"></progress>
+                            <p>[[ studioOutput.progress ]]</p>
+                        </div>
+                    </section>
+                    <section class="out-print" aria-label="逐張列印">
+                        <h3>逐張列印</h3>
+                        <p class="out-hint">選擇紙張後，每頁會下載一個 PNG。多頁請允許瀏覽器下載多個檔案；缺圖會先暫停。</p>
+                        <div class="out-papers">
+                            <button v-for="size in studioOutput.papers" :key="size.name" type="button" class="btn outline"
+                                    :aria-label="`${size.name} · ${size.count} 張 / 頁`" :disabled="generating || ioOutput.checking || !deckSheet.lines.length"
+                                    :aria-describedby="'out-pages-' + size.name" @click="studioOutput.generate(size.name)">
+                                <span class="out-paper-icon" :class="{ landscape: size.name === 'A3' }" aria-hidden="true"><i v-for="n in size.count" :key="n"></i></span>
+                                <span>[[ size.name ]] · [[ size.count ]] 張 / 頁
+                                    <span class="out-estimate" :id="'out-pages-' + size.name">[[ deckSheet.lines.length ? `預計 ${studioOutput.pageCount(size.name, ioOutput.total - ioOutput.missing)} 頁` : '沒有可列印的卡片' ]]</span>
+                                </span>
+                                <span class="ms" aria-hidden="true">download</span>
+                            </button>
+                        </div>
+                        <div v-if="generating && deckSheet.done == null" class="out-progress" role="status" tabindex="-1">
+                            <progress aria-label="逐張列印" :value="currentGenPage || null" :max="totalGenPages || 1"></progress>
+                            <p>[[ studioOutput.paper ]] [[ studioOutput.progress ]]</p>
+                            <p v-if="currentGenPage" class="out-hint">取消只會停止後續頁面，不會撤回已發出的下載要求。</p>
+                        </div>
+                        <div v-else-if="printMissing.length" class="out-issue out-warning" tabindex="-1" role="alert">
+                            <strong>[[ studioOutput.paper ]] 缺圖或未解 [[ ioOutput.total - printAvailable ]] 張，以下卡片不會列印：</strong>
+                            <ul class="out-list custom-scroll"><li v-for="(row, i) in printMissing" :key="i">[[ row.name ]] [[ row.printingId || row.code ]] × [[ row.qty ]]</li></ul>
+                            <template v-if="printAvailable">
+                                <p>只會排印 [[ printAvailable ]] / [[ ioOutput.total ]] 張<span v-if="studioOutput.paper">，共 [[ studioOutput.pageCount(studioOutput.paper, printAvailable) ]] 頁</span>，缺少的卡片不留空位。要重試，請重新選擇紙張。</p>
+                                <button type="button" class="btn outline out-partial" @click="studioOutput.generate('partial')">只下載有圖片的 [[ printAvailable ]] 張</button>
+                            </template>
+                            <p v-else>沒有可列印的卡圖。請核對原牌組，或重新選擇紙張重試。</p>
+                        </div>
+                    </section>
+                </template>
+                <div v-if="studioOutput.preview" class="out-preview" :key="studioOutput.kind">
+                    <div class="out-line">
+                        <span>[[ showLiveModal ? 'Live 牌表' : studioOutput.kind === 'json' ? 'JSON 預覽' : exportWithId ? '精確文字' : '卡名摘要' ]]</span>
+                        <button class="btn" type="button" @click="studioOutput.selectText"><span class="ms" aria-hidden="true">select_all</span>全選</button>
+                    </div>
+                    <textarea readonly inputmode="none" spellcheck="false" rows="9" class="custom-scroll" :value="studioOutput.preview"
+                              :aria-label="showLiveModal ? 'Live 牌表' : studioOutput.kind === 'json' ? 'JSON 預覽' : '匯出文字'" @click="$event.target.select()"></textarea>
+                </div>
+            </template>
+            <div v-if="outputError" class="out-error out-warning" role="alert" tabindex="-1">
+                <strong>[[ outputError === 'Failed to fetch' ? '暫時無法連接伺服器，請檢查網絡後再試。' : outputError ]]</strong>
+                <template v-if="outputError === '牌組是空的。'">
+                    <p>請先從卡牌庫加入卡片，或匯入牌組後再試。</p>
+                    <button class="btn outline" type="button" @click="closeOutput(); openImportModal()">匯入牌組</button>
+                </template>
+                <template v-else-if="showLiveModal && (outputError.startsWith('請先登入') || outputError.includes('HTTP 401'))">
+                    <p>PTCG Live 轉換需要登入。你也可以用文字或 JSON 匯出這份快照。</p>
+                    <button v-if="typeof openAuthModal === 'function'" class="btn outline" type="button" @click="closeOutput(); openAuthModal('login')">前往登入</button>
+                </template>
+                <p v-else-if="showPrintModal && ioOutput">[[ currentGenPage > 1 ? '部分頁面可能已開始下載。' : '' ]]請檢查裝置空間和下載權限，再重試。</p>
+                <button v-else-if="studioOutput.canRetry && !outputError.includes('只可讀取')" type="button" class="btn outline" @click="studioOutput.retry">[[ showLiveModal ? '重試轉換' : '重新讀取快照' ]]</button>
+            </div>
+        </div>
+        <div class="out-foot">
+            <p v-if="studioOutput.pending || studioOutput.note || studioOutput.slow" role="status" class="out-feedback">
+                [[ studioOutput.pending || studioOutput.note || '仍在處理中。你可以繼續等候，或取消後再試。' ]]
+            </p>
+            <div class="out-actions">
+                <button type="button" class="btn out-close" @click="closeOutput">[[ studioOutput.busy ? '取消' : '關閉' ]]</button>
+                <template v-if="ioOutput && !studioOutput.blocked">
+                    <button v-if="studioOutput.canShare" type="button" class="btn outline" @click="studioOutput.share" :disabled="!!studioOutput.pending">
+                        <span class="ms" aria-hidden="true">share</span>[[ studioOutput.needsFile ? '準備分享' : showPrintModal ? '分享 PNG' : '分享' ]]
+                    </button>
+                    <a v-if="showPrintModal && deckSheet?.url" class="btn primary" :href="deckSheet.url" :download="deckSheet.filename" @click="studioOutput.requestPNG">
+                        <span class="ms" aria-hidden="true">download</span>下載牌表 PNG
+                    </a>
+                    <button v-if="showExportModal" type="button" class="btn out-json" :class="studioOutput.kind === 'json' ? 'primary' : 'outline'"
+                            :disabled="!studioOutput.ready || !!outputError || !!studioOutput.pending" @click="studioOutput.downloadJSON">
+                        <span class="ms" aria-hidden="true">download</span>下載 DeckV2 JSON
+                    </button>
+                    <button v-if="showExportModal || showLiveModal" type="button" class="btn out-copy" :class="studioOutput.kind === 'json' ? 'outline' : 'primary'"
+                            :disabled="!studioOutput.preview || !studioOutput.ready || !!studioOutput.pending" @click="studioOutput.copyPreview">
+                        <span class="ms" aria-hidden="true">content_copy</span>[[ showLiveModal ? '複製 Live 牌表' : studioOutput.kind === 'json' ? '複製 JSON' : '複製到剪貼簿' ]]
+                    </button>
+                </template>
+            </div>
+        </div>
+    </div>
+</div>
+<div v-if="studioOutput.notice && !studioOutput.kind" class="studio-output-notice" role="status">
+    <span class="ms" aria-hidden="true">download</span><span>[[ studioOutput.notice ]]</span>
+    <button type="button" class="icon-btn" aria-label="關閉下載提示" @click="studioOutput.dismissNotice"><span class="ms" aria-hidden="true">close</span></button>
+</div>

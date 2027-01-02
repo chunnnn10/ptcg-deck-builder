@@ -43,11 +43,12 @@ function useDeckManager() {
     const isDragOver = ref(false);
     const isLeftDragOver = ref(false);
     let longPressTimer = null;
-    let isLongPressEvent = false;
+    let pressedId = null;
     let activationSeq = 0;
     const activeDeckTab = computed(() => deckTabs.value.find(tab => tab?.id === activeDeckTabId.value) || null);
     const deckTabsForDisplay = computed(() => deckTabs.value.filter(tab => tab?.id));
     const editable = tab => !!tab && !tab.locked && !tab.readOnly && tab === activeDeckTab.value;
+    const canvasEditable = computed(() => editable(activeDeckTab.value));
     const captureTarget = () => {
         const tab = activeDeckTab.value;
         return tab && { id: tab.id, sessionId: tab.sessionId, editSeq: tab.editSeq, baseRevision: tab.baseRevision,
@@ -62,7 +63,7 @@ function useDeckManager() {
     const isStandardMode = computed({
         get: () => activeDeckTab.value?.meta.format !== 'free',
         set(value) {
-            if (!!value === isStandardMode.value) return;
+            if (!editable(activeDeckTab.value) || !!value === (state().meta.format !== 'free')) return;
             const meta = { ...state()?.meta, format: value ? 'standard' : 'free' };
             delete meta.rulesVersion;
             commit(activeDeckTab.value, { meta }, value ? '轉為標準模式' : '轉為自由模式');
@@ -202,13 +203,13 @@ function useDeckManager() {
             if (result === false) batch.failed = true;
             return result;
         }
-        const target = captureTarget();
+        const target = captureTarget(), visit = activationSeq;
         const tx = { tab, draft: { deck: tab.deck.slice(), meta: copy(tab.meta), title: tab.title } };
         batch = tx;
         let result;
         try { result = callback(); }
         finally { batch = null; }
-        if (tx.failed || result === false || !matchesTarget(target)) return false;
+        if (tx.failed || result === false || visit !== activationSeq || !matchesTarget(target)) return false;
         if (tx.changed && !commit(tab, tx.draft, action)) return false;
         return result;
     };
@@ -222,7 +223,7 @@ function useDeckManager() {
         tab.deck = copy(entry.deck);
         tab.meta = copy(entry.meta);
         if (tab.title === current.title && current.title !== entry.title) tab.title = entry.title;
-        tab.selectedCards.clear();
+        clearSelection();
         return markActiveTabDirty(delta < 0 ? `復原：${current.action}` : `重做：${entry.action}`);
     };
     const undo = () => moveHistory(-1);
@@ -273,13 +274,21 @@ function useDeckManager() {
         return tab;
     };
 
+    // The file was named outside the edit timeline (Save As or workspace
+    // rename). Card undo/redo must never rename that document on the next PUT.
+    // Inline title edits made later are still ordinary, undoable commands.
+    const adoptDocumentTitle = (tab, name) => {
+        if (!tab || !name) return;
+        tab.title = name;
+        for (const entry of tab.history) entry.title = name;
+    };
     const bindActiveTabToWorkspace = (item) => {
         const tab = activeDeckTab.value;
         if (!editable(tab) || !item) return null;
         tab.source = 'workspace';
         tab.workspaceItem = item;
         tab.workspaceItemId = item.id;
-        tab.title = item.name || tab.title;
+        adoptDocumentTitle(tab, item.name);
         tab.baseRevision = item.revision || 0;
         tab.ackedSeq = tab.editSeq;
         tab.dirty = false;
@@ -329,10 +338,12 @@ function useDeckManager() {
     }[tab && tab.source] || 'layers');
 
     const totalCards = computed(() => deck.value.length);
+    const pendingQty = meta => (meta?.unresolved || []).reduce((n, row) => n + row.qty, 0);
+    const canvasTotal = computed(() => totalCards.value + pendingQty(activeDeckTab.value?.meta));
 
     const getCountColorClass = computed(() =>
         isStandardMode.value
-            ? (totalCards.value === 60 ? 'text-green-400' : totalCards.value > 60 ? 'text-red-400' : 'text-white')
+            ? (canvasTotal.value === 60 ? 'text-green-400' : canvasTotal.value > 60 ? 'text-red-400' : 'text-white')
             : 'text-purple-400'
     );
 
@@ -369,65 +380,262 @@ function useDeckManager() {
         return [...keys].reduce((n, key) => n + (counts.get(key) || 0), 0);
     };
     const getDeckDisplayGroup = (card) => {
-        const cardType = String(card && card.card_type || '').toLowerCase();
-        const subType = String(card && card.sub_type || '').toLowerCase();
+        if (card.catalogMissing) return 'pending';
+        const cardType = String(card.card_type || card.card_supertype || card.supertype || '').toLowerCase();
+        const subType = String(card.sub_type || card.card_subtype || card.subtype || '').toLowerCase();
         const text = `${cardType} ${subType}`;
-
-        if (text.includes('energy')) return 'Energy';
-        // 寶可夢判斷只看 card_type：sub_type 的「Pokémon Tool（寶可夢道具）」
-        // 是道具不是寶可夢，若一起判斷會把所有道具卡誤丟進寶可夢區
-        if (cardType.includes('pokemon') || cardType.includes('pokémon')) return 'Pokemon';
-        if (text.includes('supporter') || text.includes('支援者')) return '支援者';
-        if (text.includes('item') || text.includes('物品')) return '物品';
-        // 道具與場地合併為一區（佔牌組比例較少，與使用者確認的顯示方式）
-        if (text.includes('tool') || text.includes('道具') || text.includes('stadium') || text.includes('競技場')) return '道具・場地';
-        return '其他訓練家';
+        // 「寶可夢道具」不是寶可夢。未補面的印刷亦不能算作訓練家。
+        if (/tool|道具|stadium|競技場|場地|スタジアム|どうぐ/.test(text)) return '道具・場地';
+        if (/pok[eé]mon|寶可夢|ポケモン/.test(cardType)) return 'Pokemon';
+        if (/supporter|支援者|サポート/.test(text)) return '支援者';
+        if (/item|物品|グッズ/.test(text)) return '物品';
+        if (/trainer|訓練家|トレーナー/.test(cardType)) return '其他訓練家';
+        if (/energy|能量|エネルギー/.test(text)) return 'Energy';
+        return 'pending';
     };
-    const sortCardsForDisplay = (a, b) => {
-        const countDiff = getSameNameCount(b) - getSameNameCount(a);
-        if (countDiff !== 0) return countDiff;
-        const nameDiff = getCardDisplayName(a).localeCompare(getCardDisplayName(b), 'zh-Hant');
-        if (nameDiff !== 0) return nameDiff;
-        return String(a.card_id || a.id || '').localeCompare(String(b.card_id || b.id || ''));
-    };
-    const groupedDeckDisplay = computed(() => {
-        const order = ['Pokemon', '支援者', '物品', '道具・場地', '其他訓練家', 'Energy'];
-        const buckets = Object.fromEntries(order.map(key => [key, []]));
-        deck.value.forEach(card => {
-            buckets[getDeckDisplayGroup(card)].push(card);
-        });
-
-        const groups = {};
-        order.forEach(key => {
-            if (buckets[key].length) groups[key] = buckets[key].slice().sort(sortCardsForDisplay);
-        });
-        return groups;
+    const normPrintId = id => String(id || '').trim().replace(/^tw:/, '');
+    const printKey = card => normPrintId(codec.printingId(card));
+    // One index per edit, shared by search, the inspector and both compact views.
+    const prints = computed(() => {
+        const map = new Map();
+        for (const card of deck.value) {
+            const id = printKey(card);
+            if (!map.has(id)) map.set(id, []);
+            map.get(id).push(card);
+        }
+        return map;
     });
-
+    const getCardCountById = cardId => prints.value.get(normPrintId(cardId))?.length || 0;
+    const printCount = card => getCardCountById(printKey(card));
+    const removePrint = card => {
+        const last = prints.value.get(printKey(card))?.at(-1);
+        return last ? removeCardInstance(last.uniqueId) : false;
+    };
+    const displayGroups = {
+        Pokemon: ['寶可夢', 'pets', 'pokemon'], '支援者': ['支援者', 'person', 'trainers'],
+        '物品': ['物品', 'inventory_2', 'trainers'], '道具・場地': ['道具・場地', 'stadium', 'trainers'],
+        '其他訓練家': ['其他訓練家', 'school', 'trainers'], Energy: ['能量', 'bolt', 'energy'],
+        pending: ['待核對印刷', 'help', 'unresolved']
+    };
+    const orderedCanvas = computed(previous => {
+        const epoch = activeDeckTab.value?.historyToken;
+        const buckets = Object.fromEntries(Object.keys(displayGroups).map(key => [key, []]));
+        for (const card of deck.value) buckets[getDeckDisplayGroup(card)].push(card);
+        const groups = {};
+        for (const [key, bucket] of Object.entries(buckets)) {
+            if (!bucket.length) continue;
+            // 同一組仍是原來的印刷時，加減不要即時重排，以免連按時改到鄰卡。
+            const old = previous?.epoch === epoch ? previous?.groups[key] : null;
+            const rank = new Map(old?.map((card, index) => [printKey(card), index]));
+            if (old && rank.size === new Set(bucket.map(printKey)).size && bucket.every(c => rank.has(printKey(c)))) {
+                groups[key] = bucket.sort((a, b) => rank.get(printKey(a)) - rank.get(printKey(b)));
+                continue;
+            }
+            const counts = new Map();
+            for (const card of bucket) if (!counts.has(printKey(card))) counts.set(printKey(card), getSameNameCount(card));
+            groups[key] = bucket.sort((a, b) => counts.get(printKey(b)) - counts.get(printKey(a)) ||
+                getCardDisplayName(a).localeCompare(getCardDisplayName(b), 'zh-Hant') ||
+                printKey(a).localeCompare(printKey(b)));
+        }
+        return { epoch, groups };
+    });
+    const groupedDeckDisplay = computed(() => orderedCanvas.value.groups);
     const stats = computed(() => {
         const s = { pokemon: 0, trainers: 0, energy: 0 };
-        deck.value.forEach(c => {
-            const type = c.card_type ? c.card_type.toLowerCase() : '';
-            if (type.includes('pokemon') || type.includes('pokémon')) s.pokemon++;
-            else if (type.includes('energy')) s.energy++;
-            else s.trainers++;
-        });
+        for (const [type, cards] of Object.entries(groupedDeckDisplay.value)) {
+            if (type !== 'pending') s[displayGroups[type][2]] += cards.length;
+        }
         return s;
     });
-
-    const getGroupCount = (arr) => arr.length;
-    const getCardCountInDeck = name => getSameNameCount(typeof name === 'object' ? name : { name });
-    const normPrintId = id => String(id || '').trim().replace(/^tw:/, '');
-    const getCardCountById = cardId => {
-        const target = normPrintId(cardId);
-        return target ? deck.value.filter(c => normPrintId(codec.printingId(c)) === target).length : 0;
+    const unknownCount = computed(() => groupedDeckDisplay.value.pending?.length || 0);
+    // Hints only: server validation (including reprints) remains authoritative.
+    const specialRule = card => {
+        const tags = [card.sub_type, card.card_subtype, card.card_type, card.rule_text, card.rarity].join(' ');
+        if (card.ace_spec || card.is_ace_spec || card.aceSpec || card.rarity === 'ACE' ||
+            /ace[ -]?spec|エーススペック|ace規格/i.test(tags) ||
+            /^(極限腰帶|能量輸送PRO|遺產能量|不公印章|新衝天能量|ネオアッパーエネルギー|Neo Upper Energy|大師球|頂尖捕捉器|英雄斗篷)$/.test(card.name)) return 'ACE SPEC';
+        if (getDeckDisplayGroup(card) === 'Pokemon' && (card.radiant || card.is_radiant ||
+            [card.name, card.sub_type, card.japanese_name, card.chinese_name].some(n => /^(光輝|輝耀|かがやく|radiant)/i.test(n)))) return '光輝';
+        return '';
     };
+    const deckProfile = computed(() => {
+        const profile = { '基礎': 0, '一階': 0, '二階': 0, 'ACE SPEC': 0, '光輝': 0 };
+        for (const card of deck.value) {
+            const type = getDeckDisplayGroup(card);
+            if (type === 'pending') continue;
+            const rule = specialRule(card);
+            if (rule) profile[rule]++;
+            if (type !== 'Pokemon') continue;
+            const stage = [card.sub_type, card.card_subtype, card.evolution_stage, card.stage].join(' ').normalize('NFKC');
+            if (/basic|基礎|たね/i.test(stage)) profile['基礎']++;
+            else if (/stage ?1|[１1一]階|1進化/i.test(stage)) profile['一階']++;
+            else if (/stage ?2|[２2二]階|2進化/i.test(stage)) profile['二階']++;
+        }
+        return profile;
+    });
+
+    // The face lookup already validates the requested printings. Keep that result,
+    // using actual quantities but never sending order, titles, notes or unresolved text.
+    const quantities = cards => {
+        const counts = new Map();
+        for (const card of cards) {
+            const id = codec.printingId(card);
+            counts.set(id, (counts.get(id) || 0) + 1);
+        }
+        return counts;
+    };
+    const hydrateCanvas = async cards => {
+        const counts = quantities(cards);
+        if (counts.size > 256) return { cards: await codec.hydrate(cards) }; // already oversized
+        const content = Array.from(counts, ([printingId, qty]) => ({ printingId, qty }));
+        const response = await fetch('/api/deck/validate', { method: 'POST', cache: 'no-store',
+            headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ content, include_faces: true }) });
+        const data = await response.json();
+        const record = obj => obj && typeof obj === 'object' && !Array.isArray(obj);
+        if (!response.ok || data?.success !== true || !record(data.faces) || !record(data.validation)) throw Error('未能核對卡庫');
+        const faces = new Map();
+        for (const id of counts.keys()) {
+            const face = data.faces[id];
+            if (face?.printingId === id) faces.set(id, codec.instance(face));
+        }
+        return { validation: data.validation, cards: cards.map(card => {
+            const printingId = codec.printingId(card), face = faces.get(printingId);
+            return face ? { ...card, ...face, uniqueId: card.uniqueId, catalogMissing: false } :
+                { ...card, printingId, name: card.name || printingId, catalogMissing: true };
+        }) };
+    };
+
+    // Ephemeral, tab-local evidence only. A rotation follows an exact printing
+    // through undo/redo; a deck-wide violation must match ALL quantities.
+    const canvasMarks = ref('');
+    const evidence = Vue.reactive(new WeakMap());
+    const signature = counts => JSON.stringify([...counts.keys()].sort().map(id => [id, counts.get(id)]));
+    const currentEvidence = tab => {
+        const saved = evidence.get(tab);
+        if (saved && saved.epoch === tab.historyToken && saved.session === tab.sessionId &&
+            saved.marks === canvasMarks.value) return saved;
+    };
+    const acceptFormatReport = (cards, report, tab = activeDeckTab.value) => {
+        if (!tab || tab.readOnly || !cards?.length || report?.format !== 'standard' || report.structure_ok !== true ||
+            typeof report.ok !== 'boolean' || !Array.isArray(report.violations) || !Array.isArray(report.unverified_cards) ||
+            (report.ok && (report.violations.length || report.unverified_cards.length))) return;
+        const counts = quantities(cards), inTab = cards === tab.deck ? counts : quantities(tab.deck);
+        const pending = report.total_cards - cards.length;
+        if (!Number.isSafeInteger(report.total_cards) || pending < 0 || pending > pendingQty(tab.meta) ||
+            [...counts].some(([id, n]) => !id || (inTab.get(id) || 0) < n)) return;
+        if (report.lines != null) {
+            if (!Array.isArray(report.lines)) return;
+            const remaining = new Map(counts);
+            remaining.set('', pending);
+            for (const row of report.lines) {
+                if (!Number.isSafeInteger(row?.qty) || row.qty < 1 || !remaining.has(row.printingId)) return;
+                remaining.set(row.printingId, remaining.get(row.printingId) - row.qty);
+            }
+            if ([...remaining.values()].some(n => n !== 0)) return;
+        }
+        const season = /:standard:([A-Z]*)$/.exec(report.rules_version);
+        if (season) {
+            // A slow background tab must not roll the active tab back to a different season.
+            if (!season[1] || (tab !== activeDeckTab.value && canvasMarks.value && season[1] !== canvasMarks.value)) return;
+            canvasMarks.value = season[1];
+        }
+        const saved = currentEvidence(tab) || { epoch: tab.historyToken, session: tab.sessionId,
+            marks: canvasMarks.value, prints: new Map(), complete: new Map() };
+        const unknown = new Set(report.unverified_cards.map(row => row?.printingId));
+        const rotated = new Set(report.violations.filter(v => v?.code === 'rotation').map(v => v.printingId));
+        for (const id of counts.keys()) saved.prints.set(id, unknown.has(id) ? 'unknown' : rotated.has(id) ? 'rotation' : 'checked');
+        if (cards.length === 60 && !pending) {
+            const violation = report.violations.some(v => {
+                if (v?.code === 'no_basic_pokemon') return !unknown.size;
+                if (v?.code === 'max_copies') return counts.has(v.printingId) && !unknown.has(v.printingId);
+                return v?.code === 'ace_spec_limit' || v?.code === 'radiant_limit';
+            });
+            saved.complete.set(signature(counts), violation);
+            if (saved.complete.size > 50) saved.complete.delete(saved.complete.keys().next().value);
+        }
+        evidence.set(tab, saved);
+    };
+    const canvasFormat = computed(() => {
+        const tab = activeDeckTab.value;
+        const result = { warning: false, needsMarks: false, candidates: [] };
+        if (!tab || tab.readOnly || tab.hydrating) return result;
+        if (canvasTotal.value > 60) return { ...result, warning: true };
+        const saved = currentEvidence(tab), marks = canvasMarks.value;
+        const seen = new Set();
+        let certain = !tab.hydrateIssue && !unknownCount.value;
+        for (const card of tab.deck) {
+            const id = codec.printingId(card);
+            if (seen.has(id)) continue;
+            seen.add(id);
+            const status = saved?.prints.get(id);
+            if (status === 'rotation') result.warning = true;
+            if (status === 'unknown') certain = false;
+            if (status || card.catalogMissing || codec.isBasicEnergy(card)) continue;
+            const foreign = card.language === 'jp' || ['provisional', 'tcgdex'].includes(card.source) ||
+                [id, card.card_id, card.legacy_card_id].some(s => /^(jp|prov_|prov:)/i.test(s));
+            if (foreign && card.legality_verified !== true) { certain = false; continue; }
+            if (typeof card.rotation === 'boolean') { result.warning ||= card.rotation; continue; }
+            const siblings = Array.isArray(card.regulation_marks) ? card.regulation_marks : null;
+            // Foreign faces can have a different printed letter. Only their
+            // official same-rule TW siblings count towards this format.
+            const letters = (foreign ? siblings || [] : [card.regulation_mark, card.regulationMark, ...(siblings || [])])
+                .map(m => String(m || '').trim().toUpperCase()).filter(m => /^[A-Z]$/.test(m));
+            if (!letters.length) { certain = false; continue; }
+            if (!marks) { result.needsMarks = true; continue; }
+            if (letters.some(m => marks.includes(m))) continue;
+            // A slim search face has only its own mark. A same-rule official
+            // reprint can still make it legal; never infer this from the name.
+            if (siblings) result.warning = true;
+            else result.candidates.push(id);
+        }
+        if (tab.deck.length === 60) {
+            const violation = saved?.complete.get(signature(quantities(tab.deck)));
+            if (violation != null) result.warning ||= violation;
+            else if (certain) {
+                const p = deckProfile.value;
+                result.warning ||= p['ACE SPEC'] > 1 || p['光輝'] > 1 ||
+                    [...copyCounts.value.limited.values()].some(n => n > 4) ||
+                    (!p['基礎'] && stats.value.pokemon === p['一階'] + p['二階']);
+            }
+        }
+        return result;
+    });
+
+    const addLimit = card => {
+        if (!canvasEditable.value) return activeDeckTab.value?.locked ? '處理中，請稍候' : '唯讀';
+        if (!card || card.missing || card.catalogMissing || !codec.printingId(card)) return '請先核對印刷編號';
+        if (activeDeckTab.value.hydrating && getDeckDisplayGroup(card) === 'pending') return '正在載入卡面';
+        if (canvasTotal.value >= 10000) return '已達可儲存的張數上限';
+        if (!isStandardMode.value) return '';
+        if (canvasTotal.value >= 60) return '牌組已滿 60 張';
+        if (!codec.isBasicEnergy(card) && getSameNameCount(card) >= 4) return '同名已滿 4 張';
+        return '';
+    };
+    const deckView = ref('grid');
+    const viewOptions = { grid: ['逐張卡圖', 'grid_view'], stack: ['按印刷合併', 'stacks'], list: ['緊湊清單', 'view_list'] };
+    const visibleLimit = ref(120);
+    const canvasGroups = computed(() => {
+        const groups = {};
+        for (const [type, group] of Object.entries(groupedDeckDisplay.value)) {
+            const cards = deckView.value === 'grid' ? group : group.filter(card => prints.value.get(printKey(card))[0] === card);
+            if (cards.length) groups[type] = { cards: cards.slice(0, visibleLimit.value), more: Math.max(0, cards.length - visibleLimit.value) };
+        }
+        return groups;
+    });
+    const draggingDeck = ref(false);
+    let drag = null;
+    const endDrag = () => {
+        drag = null;
+        draggingDeck.value = isDragOver.value = isLeftDragOver.value = false;
+    };
+    const getGroupCount = arr => arr.length;
+    const getCardCountInDeck = name => getSameNameCount(typeof name === 'object' ? name : { name });
     const getCardLimitLabel = card => {
         const limit = codec.isBasicEnergy(card) || !isStandardMode.value ? '' : ' / 4';
         return `本印刷 ${getCardCountById(codec.printingId(card))} · 同名 ${getSameNameCount(card)}${limit}`;
     };
     const checkDeckLimits = (cards, meta = state()?.meta) => {
-        const total = cards.length + (meta?.unresolved || []).reduce((n, row) => n + row.qty, 0);
+        const total = cards.length + pendingQty(meta);
         if (total > 10000) return '牌組超出可儲存的張數。';
         if (meta?.format === 'free') return '';
         if (total > 60) return '標準牌組最多 60 張（包括未解行）。';
@@ -457,12 +665,12 @@ function useDeckManager() {
     const addCopies = (card, count, afterId = null, action = '') => {
         const tab = activeDeckTab.value;
         if (!editable(tab)) return reject('目前分頁不能編輯。');
-        if (!card || card.missing || !codec.printingId(card)) return reject('未能辨識卡片的印刷 ID。');
+        if (!card || card.missing || card.catalogMissing || !codec.printingId(card)) return reject('未能辨識卡片的印刷 ID。');
         const cards = state().deck.slice();
         const index = afterId == null ? cards.length : cards.findIndex(c => c.uniqueId === afterId) + 1;
         if (afterId != null && !index) return reject();
         if (!Number.isSafeInteger(count) || count < 1 || cards.length + count > 10000) return reject('張數無效。');
-        if (state().meta.format !== 'free' && cards.length + count > 60) return reject('標準牌組最多 60 張。');
+        if (state().meta.format !== 'free' && cards.length + count + pendingQty(state().meta) > 60) return reject('標準牌組最多 60 張（包括未解行）。');
         const added = Array.from({ length: count }, () => codec.instance(card));
         cards.splice(index, 0, ...added);
         const error = checkDeckLimits(cards);
@@ -483,6 +691,7 @@ function useDeckManager() {
         if (key(source) && key(card)) return key(source) === key(card);
         return card?.same_rules === true || card?.sameRules === true;
     };
+    let replacementSeq = 0;
     const replacePrinting = (tabId, instanceId, targetPrintingId, targetCard = null) => {
         const tab = activeDeckTab.value;
         if (!editable(tab) || tab.id !== tabId) return reject('分頁已切換或不能編輯。');
@@ -490,16 +699,21 @@ function useDeckManager() {
         if (index < 0) return reject('原卡已不存在。');
         const original = state().deck[index];
         const id = typeof targetPrintingId === 'object' ? codec.printingId(targetPrintingId) : String(targetPrintingId || '').trim();
-        if (!id || id === codec.printingId(original)) return reject();
+        const request = ++replacementSeq;
+        if (!id || normPrintId(id) === printKey(original)) return reject();
         const card = targetCard || (typeof targetPrintingId === 'object' ? targetPrintingId : null);
         if (!card) {
+            if (batch) return reject('批次操作前請先載入卡面。');
             const target = captureTarget();
             const visit = activationSeq;
-            return codec.hydrate([codec.instance({ printingId: id })]).then(([fresh]) => {
-                if (visit !== activationSeq || !matchesTarget(target)) return false;
+            const current = () => request === replacementSeq && visit === activationSeq && matchesTarget(target) && editable(tab);
+            return hydrateCanvas([codec.instance({ printingId: id })]).then(({ cards: [fresh], validation }) => {
+                if (!current()) return false;
                 if (!fresh?.name || fresh.catalogMissing) return reject('未能取得指定印刷。');
-                return replacePrinting(tabId, instanceId, id, fresh);
-            }).catch(error => visit === activationSeq && matchesTarget(target) && reject(error.message));
+                const replaced = replacePrinting(tabId, instanceId, id, fresh);
+                if (replaced) acceptFormatReport([fresh], validation);
+                return replaced;
+            }).catch(error => current() && reject(error.message));
         }
         if (card.missing || card.catalogMissing || codec.printingId(card) !== id) return reject('指定印刷與卡面不符。');
         const cards = state().deck.slice();
@@ -533,45 +747,236 @@ function useDeckManager() {
         return commit(tab, { deck: [], meta: { ...state().meta, unresolved: [] } }, '清空牌組');
     };
 
-    const toggleSelection = (uniqueId) => {
+    // 只有畫布處理焦點和鍵盤；分頁啟用及關閉仍由工作區執行。
+    const canvasRoot = ref(null);
+    const find = selector => canvasRoot.value?.querySelector(selector);
+    const failedArt = ref(new Set());
+    const artFailed = (event, card) => {
+        if (canvasRoot.value?.contains(event.target)) failedArt.value.add(card.image_url);
+    };
+    const canvasButtons = () => Array.from(canvasRoot.value?.querySelectorAll('.tile-open') || []);
+    const afterRender = fn => {
+        const visit = activationSeq;
+        Vue.nextTick(() => { if (visit === activationSeq && canvasRoot.value) fn(); });
+    };
+    const navigateCanvasTabs = (event, tab, activate) => {
+        const tabs = deckTabsForDisplay.value;
+        const index = tabs.indexOf(tab);
+        const next = { Home: 0, End: tabs.length - 1, ArrowLeft: (index + tabs.length - 1) % tabs.length,
+            ArrowRight: (index + 1) % tabs.length }[event.key];
+        if (!Number.isInteger(next) || event.altKey || event.ctrlKey || event.metaKey) return;
+        event.preventDefault();
+        activate(tabs[next].id);
+        afterRender(() => find('.deck-tab.current .tab-open')?.focus());
+    };
+    const closeCanvasTab = async (tab, close) => {
+        if (tab.locked) return;
+        const owner = tab.sessionId;
+        await close(tab.id);
+        if (owner !== activeDeckTab.value?.sessionId || !canvasRoot.value) return;
+        afterRender(() => {
+            if (document.activeElement === document.body || document.activeElement?.closest('.tab-x')) {
+                find('.deck-tab.current .tab-open')?.focus();
+            }
+        });
+    };
+    const focusSurvivor = (id, index) => afterRender(() => {
+        const nodes = canvasButtons();
+        const focus = nodes.find(el => el.dataset.instance === id) || nodes[Math.min(index, nodes.length - 1)];
+        (focus || find('.empty-deck button, .pending-lines button') || find('.tab-open[aria-current]'))?.focus();
+    });
+
+    // 逐張檢視選實例，合併檢視選同一印刷的整疊。跨檢視仍以實例記錄。
+    const choosing = ref(false);
+    const canvasSelecting = computed(() => canvasEditable.value && (choosing.value || selectedCards.value.size > 0));
+    const selectedPrints = computed(() => {
+        const map = new Map();
+        for (const card of deck.value) {
+            if (!selectedCards.value.has(card.uniqueId)) continue;
+            const key = printKey(card);
+            map.set(key, (map.get(key) || 0) + 1);
+        }
+        return map;
+    });
+    const selectedCount = card => deckView.value === 'grid' ? Number(selectedCards.value.has(card.uniqueId)) :
+        selectedPrints.value.get(printKey(card)) || 0;
+    const tileCount = card => deckView.value === 'grid' ? 1 : printCount(card);
+    const toggleSelection = uniqueId => {
+        if (!canvasEditable.value || !deck.value.some(c => c.uniqueId === uniqueId)) return;
         if (selectedCards.value.has(uniqueId)) selectedCards.value.delete(uniqueId);
         else selectedCards.value.add(uniqueId);
     };
-
+    const toggleTile = card => {
+        if (!canvasEditable.value) return;
+        if (deckView.value === 'grid') return toggleSelection(card.uniqueId);
+        const copies = prints.value.get(printKey(card));
+        if (!copies?.some(c => c.uniqueId === card.uniqueId)) return;
+        const remove = selectedCount(card) === copies.length;
+        for (const c of copies) {
+            if (remove) selectedCards.value.delete(c.uniqueId);
+            else selectedCards.value.add(c.uniqueId);
+        }
+    };
+    const toggleAllCards = () => {
+        if (!canvasSelecting.value) return;
+        choosing.value = true;
+        selectedCards.value = new Set(selectedCards.value.size === totalCards.value ? [] : deck.value.map(c => c.uniqueId));
+    };
+    const clearSelection = () => {
+        choosing.value = false;
+        selectedCards.value.clear();
+    };
+    const setCanvasSelection = enabled => {
+        if (enabled && canvasEditable.value) {
+            choosing.value = true;
+            afterRender(() => find('.canvas-cancel')?.focus({ preventScroll: true }));
+        } else {
+            clearSelection();
+            afterRender(() => find('.canvas-select')?.focus({ preventScroll: true }));
+        }
+    };
     const handleCardClick = (card, openModalCallback) => {
-        if (isLongPressEvent) {
-            isLongPressEvent = false;
+        if (pressedId === card.uniqueId) {
+            pressedId = null;
             return;
         }
-
-        if (selectedCards.value.size > 0) {
-            toggleSelection(card.uniqueId);
-        } else if (openModalCallback) {
-            openModalCallback(card);
-        }
+        if (canvasSelecting.value) toggleTile(card);
+        else if (deck.value.some(c => c.uniqueId === card.uniqueId)) openModalCallback?.(card);
     };
-
-    const handleMouseDown = (uniqueId) => {
+    const handleMouseDown = uniqueId => {
         handleMouseUp();
+        pressedId = null;
+        if (!canvasEditable.value || canvasSelecting.value) return;
         const tab = activeDeckTab.value;
-        isLongPressEvent = false;
         longPressTimer = setTimeout(() => {
-            if (!editable(tab) || !tab.deck.some(c => c.uniqueId === uniqueId)) return;
-            if (!selectedCards.value.has(uniqueId)) toggleSelection(uniqueId);
-            isLongPressEvent = true;
-            if (navigator.vibrate) navigator.vibrate(50);
+            const card = tab.deck.find(c => c.uniqueId === uniqueId);
+            if (!editable(tab) || !card) return;
+            toggleTile(card);
+            pressedId = uniqueId;
+            navigator.vibrate?.(30);
         }, 500);
     };
-
     const handleMouseUp = () => {
-        if (longPressTimer) {
-            clearTimeout(longPressTimer);
-            longPressTimer = null;
+        if (longPressTimer) clearTimeout(longPressTimer);
+        longPressTimer = null;
+    };
+    const removeCanvasCard = (card, alwaysAsk = false) => {
+        const tab = activeDeckTab.value;
+        if (!editable(tab) || !tab.deck.includes(card)) return false;
+        if ((alwaysAsk || printCount(card) === 1) &&
+            !confirm(`從「${tab.title}」移除 1 張「${getCardDisplayName(card)}」（${codec.printingId(card)}）？`)) return false;
+        const index = canvasButtons().findIndex(el => el.dataset.instance === card.uniqueId);
+        if (!removeCardInstance(card.uniqueId)) return false;
+        if (index >= 0) focusSurvivor(card.uniqueId, index);
+        return true;
+    };
+    const deleteSelection = () => {
+        const tab = activeDeckTab.value;
+        if (!editable(tab) || !tab.selectedCards.size) return false;
+        const cards = tab.deck.filter(c => !tab.selectedCards.has(c.uniqueId));
+        const count = tab.deck.length - cards.length;
+        if (!count || !confirm(`從「${tab.title}」移除所選的 ${count} 張？移除後餘下 ${cards.length + pendingQty(tab.meta)} 張。`)) return false;
+        const index = canvasButtons().findIndex(el => tab.selectedCards.has(el.dataset.instance));
+        if (!commit(tab, { deck: cards }, `移除所選的 ${count} 張`)) return false;
+        clearSelection();
+        focusSurvivor(null, Math.max(0, index));
+        return true;
+    };
+
+    // 清單直接輸入最終張數。減量只移除最後的實例，保留其他卡的相對次序。
+    const amount = Vue.reactive({ id: null, text: '', error: '' });
+    const cancelAmount = (focus = true) => {
+        const id = amount.id;
+        amount.id = null;
+        if (focus && id) focusSurvivor(id, 0);
+    };
+    const editAmount = card => {
+        if (!canvasEditable.value || canvasSelecting.value || !deck.value.includes(card)) return;
+        Object.assign(amount, { id: card.uniqueId, text: String(printCount(card)), error: '' });
+        afterRender(() => {
+            const input = find('.amount-form input');
+            input?.focus();
+            input?.select();
+        });
+    };
+    const applyAmount = card => {
+        if (!canvasEditable.value || amount.id !== card.uniqueId || !deck.value.includes(card)) return;
+        const input = amount.text.trim();
+        const n = Number(input), before = printCount(card);
+        if (!/^\d+$/.test(input) || !Number.isSafeInteger(n) || n > 10000) {
+            amount.error = '請輸入 0 至 10000 的整數。';
+            return;
+        }
+        if (n === before) return cancelAmount();
+        const delta = n - before;
+        const index = canvasButtons().findIndex(el => el.dataset.instance === card.uniqueId);
+        if (delta > 0) {
+            amount.error = addLimit(card) || checkDeckLimits(deck.value.concat(Array(delta).fill(card)));
+            if (amount.error || !addCopies(card, delta, card.uniqueId)) return;
+        } else {
+            if (!confirm(`「${getCardDisplayName(card)}」（${codec.printingId(card)}）由 ${before} 張減至 ${n} 張？`)) return;
+            const removed = new Set(prints.value.get(printKey(card)).slice(n).map(c => c.uniqueId));
+            if (!commit(activeDeckTab.value, { deck: deck.value.filter(c => !removed.has(c.uniqueId)) },
+                `移除 ${-delta} 張 ${getCardDisplayName(card)}`)) return;
+        }
+        focusSurvivor(card.uniqueId, index);
+    };
+
+    // 未解行仍保留原文及數量。只認玩家明確輸入、卡庫能逐一核實的印刷編號。
+    const pendingEdit = ref(null);
+    const startPending = row => {
+        const tab = activeDeckTab.value;
+        if (!editable(tab) || !tab.meta.unresolved?.includes(row)) return;
+        pendingEdit.value = { row, id: '', busy: false, error: '', face: null };
+        afterRender(() => find('.pending-form input')?.focus());
+    };
+    const checkPending = async () => {
+        const edit = pendingEdit.value;
+        if (!edit || edit.busy || !canvasEditable.value) return;
+        const id = edit.id.trim();
+        if (!id) return;
+        edit.busy = true;
+        edit.error = '';
+        try {
+            const { cards: [card], validation } = await hydrateCanvas([codec.instance({ printingId: id })]);
+            if (pendingEdit.value !== edit || !canvasEditable.value) return;
+            if (card?.catalogMissing || card?.missing || !card?.name || codec.printingId(card) !== id) {
+                edit.error = '找不到這個印刷編號，請核對後再試。';
+            } else { edit.face = card; edit.validation = validation; }
+        } catch {
+            edit.error = '未能連接卡庫。原文已保留，請重試。';
+        } finally { edit.busy = false; }
+    };
+    const finishPending = (row, remove = false) => {
+        const tab = activeDeckTab.value;
+        if (!editable(tab) || !tab.meta.unresolved?.includes(row)) return;
+        const meta = { ...tab.meta, unresolved: tab.meta.unresolved.filter(r => r !== row) };
+        let cards = tab.deck;
+        const edit = pendingEdit.value;
+        if (remove) {
+            if (!confirm(`從「${tab.title}」移除待核對的「${row.name}」共 ${row.qty} 張？`)) return;
+        } else {
+            if (edit?.row !== row || !edit.face || edit.busy || edit.id.trim() !== codec.printingId(edit.face)) return;
+            cards = cards.concat(Array.from({ length: row.qty }, () => codec.instance(edit.face)));
+            edit.error = checkDeckLimits(cards, meta);
+            if (edit.error) return;
+        }
+        if (commit(tab, { deck: cards, meta }, `${remove ? '移除未解行' : '配對印刷'}：${row.name} × ${row.qty}`)) {
+            if (!remove) acceptFormatReport([edit.face], edit.validation);
+            afterRender(() => (find('.pending-lines button') || find('.tile-open') || find('.empty-deck button'))?.focus());
         }
     };
 
-    const clearSelection = () => {
-        selectedCards.value.clear();
+    const locatePrinting = id => {
+        const card = prints.value.get(normPrintId(id))?.[0];
+        if (!card) return;
+        const group = groupedDeckDisplay.value[getDeckDisplayGroup(card)];
+        visibleLimit.value = Math.max(visibleLimit.value, group.indexOf(card) + 1);
+        afterRender(() => {
+            const node = canvasButtons().find(el => el.dataset.instance === card.uniqueId);
+            node?.scrollIntoView({ block: 'center' });
+            node?.focus({ preventScroll: true });
+        });
     };
 
     const deckContextMenu = Vue.reactive({
@@ -584,11 +989,14 @@ function useDeckManager() {
     });
     const openDeckContextMenu = (event, card, index) => {
         event?.stopPropagation();
+        if (event.pointerType === 'touch') return;
         handleMouseUp();
-        if (!editable(activeDeckTab.value)) return;
+        if (!canvasEditable.value || !deck.value.includes(card)) return;
+        const rect = event.currentTarget?.getBoundingClientRect();
         Object.assign(deckContextMenu, { visible: true, card, index, tabId: activeDeckTabId.value,
-            x: Math.max(0, Math.min(event.clientX, window.innerWidth - 180)),
-            y: Math.max(0, Math.min(event.clientY, window.innerHeight - 190)) });
+            x: Math.max(8, Math.min(event.clientX || rect?.left || 0, window.innerWidth - 232)),
+            y: Math.max(8, Math.min(event.clientY || rect?.top || 0, window.innerHeight - 240)) });
+        afterRender(() => find('.canvas-menu button:not(:disabled)')?.focus({ preventScroll: true }));
     };
     const closeDeckContextMenu = () => {
         Object.assign(deckContextMenu, { visible: false, card: null, index: -1, tabId: null });
@@ -600,13 +1008,12 @@ function useDeckManager() {
         if (!editable(tab) || tab.id !== tabId || !menuCard) return false;
         const card = tab.deck.find(c => c.uniqueId === menuCard.uniqueId);
         if (!card || codec.printingId(card) !== codec.printingId(menuCard)) return false;
+        focusSurvivor(card.uniqueId, 0);
         switch (action) {
             case 'delete': {
-                const selected = tab.selectedCards;
-                if (!selected.has(card.uniqueId)) return removeCardInstance(card.uniqueId);
-                if (!confirm(`刪除選取的 ${selected.size} 張卡片？`)) return false;
-                return commit(tab, { deck: tab.deck.filter(c => !selected.has(c.uniqueId)) }, '移除選取卡片');
+                return selectedCount(card) ? deleteSelection() : removeCanvasCard(card, true);
             }
+            case 'select': return toggleTile(card);
             case 'addOne': return addCopies(card, 1, card.uniqueId);
             case 'addMultiple': {
                 const input = prompt(`要新增幾張 ${getCardDisplayName(card)}？`, '3');
@@ -617,25 +1024,92 @@ function useDeckManager() {
             default: return false;
         }
     };
+    const canvasKey = (event, card) => {
+        if (event.altKey || event.metaKey || event.ctrlKey || event.isComposing) return;
+        pressedId = null;
+        const key = event.key;
+        if (['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Home', 'End'].includes(key)) {
+            event.preventDefault();
+            const nodes = canvasButtons(), from = event.currentTarget;
+            const i = nodes.indexOf(from);
+            const cols = from.closest('.deck-grid').querySelectorAll('.tile-open');
+            let width = 1;
+            while (width < cols.length && cols[width].parentElement.offsetTop === cols[0].parentElement.offsetTop) width++;
+            const to = { ArrowLeft: i - 1, ArrowRight: i + 1, ArrowUp: i - width, ArrowDown: i + width,
+                Home: 0, End: nodes.length - 1 }[key];
+            nodes[Math.max(0, Math.min(to, nodes.length - 1))]?.focus();
+            return;
+        }
+        if (key === ' ') event.preventDefault();
+        if (!canvasEditable.value) return;
+        if (key === 'ContextMenu' || (event.shiftKey && key === 'F10')) {
+            event.preventDefault();
+            return openDeckContextMenu(event, card, deck.value.indexOf(card));
+        }
+        if (![' ', 'Delete', '+', '-'].includes(key)) return;
+        event.preventDefault();
+        if (event.repeat) return;
+        if (key === ' ') toggleTile(card);
+        else if (key === 'Delete') {
+            if (canvasSelecting.value) deleteSelection();
+            else removeCanvasCard(card, true);
+        } else if (!canvasSelecting.value) {
+            if (key === '-') removeCanvasCard(card);
+            else if (!addLimit(card)) addCopies(card, 1, card.uniqueId);
+        }
+    };
+    const escapeCanvas = event => {
+        if (event.isComposing) return;
+        if (deckContextMenu.visible) {
+            focusSurvivor(deckContextMenu.card.uniqueId, 0);
+            closeDeckContextMenu();
+        } else if (amount.id) cancelAmount();
+        else if (pendingEdit.value) pendingEdit.value = null;
+        else if (canvasSelecting.value) setCanvasSelection(false);
+        else return;
+        event.preventDefault();
+    };
+
     const handleDragStart = (e, card, source) => {
         handleMouseUp();
-        e.dataTransfer.setData('application/json', JSON.stringify({ card, source, target: captureTarget(), visit: activationSeq }));
+        if (!canvasEditable.value || (source === 'deck' && (canvasSelecting.value || !deck.value.includes(card)))) {
+            e.preventDefault?.();
+            return;
+        }
+        // 拖曳只傳一次性代號；不接受其他視窗送來的卡片或刪除指令。
+        drag = { token: makeId(), source, card, target: captureTarget() };
+        e.dataTransfer.setData('application/json', JSON.stringify({ token: drag.token, source }));
+        draggingDeck.value = source === 'deck';
         e.dataTransfer.effectAllowed = source === 'deck' ? 'move' : 'copy';
     };
     const droppedCard = (e, expected) => {
         try {
-            const { card, source, target, visit } = JSON.parse(e.dataTransfer.getData('application/json'));
-            return source === expected && visit === activationSeq && matchesTarget(target) ? card : null;
-        } catch { return null; }
+            const { token, source } = JSON.parse(e.dataTransfer.getData('application/json'));
+            return drag && drag.token === token && drag.source === expected && source === expected &&
+                canvasEditable.value && matchesTarget(drag.target) ? drag.card : null;
+        } catch { return null; } finally { endDrag(); }
     };
-    Vue.watch(activeDeckTab, () => {
+    Vue.watch([activeDeckTab, () => activeDeckTab.value?.historyToken, () => activeDeckTab.value?.sessionId, canvasEditable], () => {
         ++activationSeq;
+        endDrag();
         handleMouseUp();
-        isLongPressEvent = isDragOver.value = isLeftDragOver.value = false;
+        pressedId = pendingEdit.value = null;
+        choosing.value = false;
+        cancelAmount(false);
         closeDeckContextMenu();
     }, { flush: 'sync' });
+    Vue.watch([activeDeckTab, deckView], () => {
+        visibleLimit.value = 120;
+        failedArt.value.clear();
+        closeDeckContextMenu();
+    }, { flush: 'sync' });
+    Vue.watch([() => activeDeckTab.value?.editSeq, deckView, canvasSelecting], () => {
+        pendingEdit.value = null;
+        cancelAmount(false);
+    }, { flush: 'sync' });
+    Vue.onUnmounted?.(handleMouseUp);
 
-    const handleDragOver = () => { isDragOver.value = true; };
+    const handleDragOver = () => { isDragOver.value = drag?.source === 'search' && canvasEditable.value; };
     const handleDragLeave = () => { isDragOver.value = false; };
 
     const handleDrop = (e) => {
@@ -653,13 +1127,18 @@ function useDeckManager() {
     const handleLeftDrop = (e) => {
         isLeftDragOver.value = false;
         const card = droppedCard(e, 'deck');
-        if (card) removeCardInstance(card.uniqueId);
+        if (card) removeCanvasCard(card, true);
     };
 
     return {
-        createDeckTab, onEdit, captureTarget, matchesTarget,
+        canvasRoot, canvasTotal, canvasEditable, unknownCount, getCardDisplayName, navigateCanvasTabs, closeCanvasTab, failedArt, artFailed,
+        canvasSelecting, selectedCount, tileCount, toggleAllCards, setCanvasSelection, removeCanvasCard, canvasKey, escapeCanvas,
+        amount, editAmount, applyAmount, cancelAmount, pendingEdit, startPending, checkPending, finishPending,
+        canvasFormat, acceptFormatReport, canvasMarks, hydrateCanvas, locatePrinting,
+        createDeckTab, onEdit, captureTarget, matchesTarget, adoptDocumentTitle,
         addCopies, appendInstances, replacePrinting, samePrintingRules, checkDeckLimits, applyDeckDiff,
-        getCardLimitLabel, getSameNameCount,
+        getCardLimitLabel, getSameNameCount, printCount, removePrint, specialRule, addLimit, deckProfile,
+        displayGroups, deckView, viewOptions, canvasGroups, visibleLimit, draggingDeck, endDrag, droppedCard,
         deckTabs,
         deckTabsForDisplay,
         activeDeckTabId,
@@ -688,7 +1167,7 @@ function useDeckManager() {
         handleCardClick,
         handleMouseDown,
         handleMouseUp,
-        clearSelection,
+        clearSelection, deleteSelection,
         handleDragStart,
         handleDrop,
         handleDragOver,

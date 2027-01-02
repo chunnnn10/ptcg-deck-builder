@@ -161,7 +161,7 @@ export async function initLobby(request, run) {
     updateBridge(new URLSearchParams(location.search).get('from') === 'builder');
     const c = demo.catalog;
     const sourceNote = c.is_fallback_fixture ? '　·　開發測試卡池（未載入完整卡庫）' : '';
-    $('catalog').textContent = `離線卡池　/　${c.logical_card_count} 種卡牌　·　${c.printing_count} 個印刷版本${sourceNote}`;
+    $('catalog').textContent = `對戰卡池　/　${c.logical_card_count} 種卡牌　·　${c.printing_count} 個印刷版本${sourceNote}`;
     $('start').disabled = false;
 }
 

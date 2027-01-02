@@ -168,7 +168,10 @@ class WiringCase(unittest.TestCase):
         self.enterContext(patch.object(repository, '_schema_ready', True))
         self.enterContext(patch.object(resolver, '_MAPPING_COLUMNS_READY', True))
         self.tcgdex = self.enterContext(patch.object(repository, 'get_tcgdex_client', side_effect=AssertionError('HTTP')))
-        self.post = self.enterContext(patch.object(routes.requests, 'post', side_effect=AssertionError('HTTP')))
+        # The route now goes through the shared HTTP budget. The stdlib-only
+        # requests stub cannot prepare URLs, stream bytes or maintain a Session.
+        self.direct_post = self.enterContext(patch.object(routes.requests, 'post', side_effect=AssertionError('HTTP')))
+        self.post = self.enterContext(patch.object(routes.update_http, 'request', side_effect=AssertionError('HTTP')))
         self.get = self.enterContext(patch.object(routes.requests, 'get', side_effect=AssertionError('HTTP')))
         self.session = self.enterContext(patch.object(routes.requests, 'Session')).return_value
         self.session.get.side_effect = AssertionError('HTTP')
@@ -192,7 +195,13 @@ class WiringCase(unittest.TestCase):
 
     def live(self, deck):
         routes.request.json = {'deck': deck}
-        return HANDLERS['POST', LIVE]()
+        result = HANDLERS['POST', LIVE]()
+        self.direct_post.assert_not_called()
+        for sent in self.post.call_args_list:
+            self.assertEqual(sent.kwargs['method'], 'post')
+            self.assertIs(sent.kwargs['session'], routes.requests)
+            self.assertEqual(sent.kwargs['attempts'], 1)
+        return result
 
     def remote(self, text='', missing=(), status=200):
         response = Mock(status_code=status)

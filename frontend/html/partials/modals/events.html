@@ -1,0 +1,311 @@
+<!-- Limitless: on narrow screens, only fetch rankings and cards after selection. -->
+<div v-if="showLimitlessDeckLibrary" data-layer="Limitless" class="studio-events fixed inset-0 z-[65]"
+     :style="studioEvents.viewport" :class="{'ev-short': studioEvents.shortView}" :inert="showImportModal || null" @click.self="!studioEventBrief.row && (showLimitlessDeckLibrary = false)">
+    <section class="modal-panel ev-sheet" :inert="!!studioEventBrief.row || null" :data-step="studioEvents.step">
+        <header class="ev-bar">
+            <button v-if="!studioEvents.meta && studioEvents.step !== 'tournaments'" class="btn ev-back" @click="studioEvents.back">
+                <span class="ms" aria-hidden="true">arrow_back</span>返回[[ studioEvents.step === 'detail' ? '排名' : '賽事' ]]
+            </button>
+            <h2><span class="ms" aria-hidden="true">emoji_events</span>Limitless</h2>
+            <button class="btn ev-meta-toggle" :aria-pressed="studioEvents.meta" @click="studioEvents.toggleMeta">
+                <span class="ms" aria-hidden="true">[[ studioEvents.meta ? 'arrow_back' : 'bar_chart' ]]</span>
+                [[ studioEvents.meta ? '返回賽事' : '30 日概覽' ]]
+            </button>
+            <form v-if="!studioEvents.meta" class="ev-search" role="search" @submit.prevent="studioEvents.search()">
+                <input v-model="studioEvents.query" aria-label="搜尋 Limitless" type="search" enterkeyhint="search" autocomplete="off"
+                       placeholder="賽事、選手、牌型、卡名或系列" @keydown.enter="$event.isComposing && $event.preventDefault()">
+                <button type="submit" class="btn outline" :disabled="limitlessTournamentsLoading && studioEvents.query.trim() === studioEvents.submitted"><span class="ms" aria-hidden="true">search</span>搜尋</button>
+            </form>
+            <button data-dismiss class="icon-btn" aria-label="關閉賽事" @click="showLimitlessDeckLibrary = false"><span class="ms" aria-hidden="true">close</span></button>
+        </header>
+
+        <div v-show="!studioEvents.meta" class="ev-columns">
+            <section class="ev-pane" data-event-pane="tournaments" tabindex="0" aria-label="賽事">
+                <header class="ev-head">
+                    <h3>賽事</h3>
+                    <select aria-label="地區" v-model="limitlessDeckRegion" @change="studioEvents.search()">
+                        <option value="">全部地區</option><option value="global">國際賽事</option><option value="jp">日本城市聯賽</option>
+                    </select>
+                </header>
+                <div class="ev-scroll" :aria-busy="limitlessTournamentsLoading">
+                    <div v-if="studioEvents.submitted" class="ev-filter">
+                        <span>「[[ studioEvents.submitted ]]」</span>
+                        <button class="icon-btn" aria-label="清除搜尋" @click="studioEvents.search(1, '')"><span class="ms" aria-hidden="true">close</span></button>
+                    </div>
+                    <div v-if="limitlessTournamentsLoading" class="ev-message" role="status">
+                        <span class="ms animate-spin" aria-hidden="true">progress_activity</span>正在載入賽事…
+                        <button v-if="studioEvents.slow === 'tournaments'" class="btn outline" @click="studioEvents.retry">重新載入賽事</button>
+                    </div>
+                    <div v-else-if="limitlessError && studioEvents.stage === 'tournaments'" class="ev-message" role="alert">
+                        <strong>未能載入賽事</strong>[[ limitlessError ]]<button class="btn outline" @click="studioEvents.retry">重試</button>
+                    </div>
+                    <div v-else-if="!limitlessTournaments.length" class="ev-message" role="status">
+                        <span class="ms" aria-hidden="true">event_busy</span>[[ studioEvents.submitted || limitlessDeckRegion ? '找不到符合條件的賽事' : '暫時沒有賽事' ]]
+                        <button class="btn outline" @click="studioEvents.reset">[[ studioEvents.submitted || limitlessDeckRegion ? '清除篩選' : '重新載入' ]]</button>
+                    </div>
+                    <button v-for="t in limitlessTournaments" :key="t.tournament_id" class="ev-row" @click="studioEvents.selectTournament(t)"
+                            :aria-current="studioEvents.tournament?.tournament_id === t.tournament_id ? 'true' : null">
+                        <span class="ev-lines">
+                            <strong>[[ t.title || '未命名賽事' ]]</strong>
+                            <span>[[ [t.date || '日期未詳', studioEvents.regionName(t.source_region), t.location, studioEvents.formatName(t.format)].filter(Boolean).join(' · ') ]]</span>
+                            <span v-if="t.detail_synced === false" class="ev-attention">賽事詳情尚未同步</span>
+                            <span v-else-if="t.deck_count != null">[[ t.deck_count ]] 筆排名<span v-if="t.fetched_deck_count != null"> · 已同步 [[ t.fetched_deck_count ]] 副牌表</span></span>
+                        </span>
+                        <span class="ms" aria-hidden="true">chevron_right</span>
+                    </button>
+                </div>
+                <footer class="ev-page" v-if="!limitlessTournamentsLoading && limitlessTournamentTotalPages > 1 && !(limitlessError && studioEvents.stage === 'tournaments')">
+                    <button class="icon-btn" aria-label="上一頁" :disabled="limitlessTournamentPage <= 1" @click="studioEvents.search(limitlessTournamentPage - 1, studioEvents.submitted)"><span class="ms" aria-hidden="true">chevron_left</span></button>
+                    <span aria-live="polite">[[ limitlessTournamentPage ]] / [[ limitlessTournamentTotalPages ]] 頁</span>
+                    <button class="icon-btn" aria-label="下一頁" :disabled="limitlessTournamentPage >= limitlessTournamentTotalPages" @click="studioEvents.search(limitlessTournamentPage + 1, studioEvents.submitted)"><span class="ms" aria-hidden="true">chevron_right</span></button>
+                </footer>
+            </section>
+
+            <section class="ev-pane" data-event-pane="decks" tabindex="0" aria-label="排名">
+                <header class="ev-head">
+                    <h3>排名<span v-if="limitlessDecks.length">[[ limitlessDecks.length ]]</span></h3>
+                    <select aria-label="排序" v-model="studioEvents.order" :disabled="!limitlessDecks.length">
+                        <option value="placement">按名次</option><option value="player">按選手</option><option value="fetched">最近同步</option>
+                    </select>
+                </header>
+                <div class="ev-scroll" :aria-busy="limitlessDecksLoading">
+                    <div class="ev-context" v-if="studioEvents.tournament">
+                        <strong>[[ studioEvents.tournament.title || '未命名賽事' ]]</strong>
+                        <span v-if="studioEvents.tournament.players"> · [[ studioEvents.tournament.players ]] 人參賽</span>
+                    </div>
+                    <div v-if="limitlessDecksLoading" class="ev-message" role="status">
+                        <span class="ms animate-spin" aria-hidden="true">progress_activity</span>正在載入排名…
+                        <button v-if="studioEvents.slow === 'decks'" class="btn outline" @click="studioEvents.retry">重新載入排名</button>
+                    </div>
+                    <div v-else-if="limitlessError && studioEvents.stage === 'decks'" class="ev-message" role="alert">
+                        <strong>未能載入排名</strong>[[ limitlessError ]]<button class="btn outline" @click="studioEvents.retry">重試排名</button>
+                    </div>
+                    <template v-else-if="selectedLimitlessTournament">
+                        <div v-if="limitlessDeckSearchQuery" class="ev-filter">
+                            <span>[[ limitlessDecks.length ? '符合搜尋的排名' : '排名未有相符結果' ]]</span>
+                            <button class="btn" @click="studioEvents.selectTournament(selectedLimitlessTournament, '')">全部排名</button>
+                        </div>
+                        <div v-else-if="!limitlessDecks.length" class="ev-message" role="status">
+                            <span class="ms" aria-hidden="true">leaderboard</span>[[ selectedLimitlessTournament.detail_synced === false ? '賽事詳情尚未同步，請稍後再看。' : '這場賽事暫未收錄排名。' ]]
+                            <button class="btn outline" @click="studioEvents.retry">重新載入排名</button>
+                        </div>
+                        <button v-for="(d,i) in studioEvents.rankings" :key="d.entry_id ?? d.deck_id ?? i" class="ev-row ev-entry"
+                                :disabled="!d.deck_id" :aria-current="studioEvents.active(d) ? 'true' : null" @click="studioEvents.selectDeck(d)">
+                            <span class="ev-place">[[ d.placement ? '#' + d.placement : '—' ]]</span>
+                            <span class="ev-lines"><strong>[[ getLimitlessDeckName(d) ]]</strong><span>[[ d.player_name || '選手未詳' ]]</span>
+                                <span v-if="!d.deck_id || d.fetched_at === null" class="ev-attention">[[ d.deck_id ? '牌表待同步' : '未提供牌表' ]]</span>
+                            </span>
+                            <span v-if="d.deck_id" class="ms" aria-hidden="true">chevron_right</span>
+                        </button>
+                    </template>
+                    <div v-else class="ev-message">請先選擇賽事</div>
+                </div>
+            </section>
+
+            <section class="ev-pane ev-detail" data-event-pane="detail" tabindex="0" aria-label="牌表">
+                <div v-if="limitlessDetailLoading" class="ev-message" role="status">
+                    <span class="ms animate-spin" aria-hidden="true">progress_activity</span>正在載入[[ selectedLimitlessEntry?.player_name ]]的牌表…
+                    <button v-if="studioEvents.slow === 'detail'" class="btn outline" @click="studioEvents.retry">重新載入牌表</button>
+                </div>
+                <div v-else-if="limitlessError && studioEvents.stage === 'detail'" class="ev-message" role="alert">
+                    <strong>未能載入牌表</strong>[[ limitlessError ]]<button class="btn outline" @click="studioEvents.retry">重試牌表</button>
+                </div>
+                <div v-else-if="!selectedLimitlessDeck" class="ev-message"><span class="ms" aria-hidden="true">style</span>請在排名選擇牌表</div>
+                <template v-else>
+                    <div class="ev-scroll">
+                        <div class="ev-profile">
+                            <div class="ev-owner">
+                                <span>[[ selectedLimitlessDeck.deck.placement ? '#' + selectedLimitlessDeck.deck.placement : '名次未詳' ]]</span>
+                                <b>[[ selectedLimitlessDeck.deck.player_name || '選手未詳' ]]</b>
+                                <span>[[ selectedLimitlessDeck.deck.tournament_title ]]</span>
+                            </div>
+                            <h3>[[ studioEvents.deckName ]]</h3>
+                            <div class="ev-combo">
+                                <span v-if="(selectedLimitlessDeck.deck.archetype || selectedLimitlessDeck.deck.title || studioEvents.deckName) !== studioEvents.deckName">[[ selectedLimitlessDeck.deck.archetype || selectedLimitlessDeck.deck.title ]]</span>
+                                <button v-if="selectedLimitlessCombo?.combo_key" class="ev-link" aria-label="組合摘要" @click="studioEventBrief.open(selectedLimitlessCombo)">
+                                    <span class="ms" aria-hidden="true">menu_book</span>組合摘要 · [[ studioEvents.label(selectedLimitlessCombo) ]]
+                                </button>
+                                <span v-else-if="limitlessComboLoading" role="status">正在載入組合分析…</span>
+                                <template v-else-if="limitlessComboError">
+                                    <span role="status">[[ limitlessComboError ]]</span>
+                                    <button class="ev-link" @click="retryLimitlessCombo">重試組合分析</button>
+                                </template>
+                                <span v-else>暫未取得組合分析</span>
+                            </div>
+                            <div class="ev-options">
+                                <div role="group" aria-label="預覽語言">
+                                    <button v-for="(name,lang) in studioEvents.langNames" :key="lang" :disabled="!hasLimitlessVersion(lang)"
+                                            :aria-pressed="limitlessLang === lang && hasLimitlessVersion(lang)" @click="setLimitlessLang(lang)">[[ name ]]</button>
+                                </div>
+                                <div role="group" aria-label="印刷版本">
+                                    <button v-for="(name,mode) in studioEvents.modeNames" :key="mode" :disabled="!hasLimitlessPreview(mode)"
+                                            :aria-pressed="limitlessMode === mode && hasLimitlessPreview(mode)" @click="setLimitlessMode(mode)">[[ name ]]</button>
+                                </div>
+                            </div>
+                        </div>
+                        <div v-if="limitlessCardsLoading" class="ev-message" role="status">
+                            <span class="ms animate-spin" aria-hidden="true">progress_activity</span>正在載入[[ studioEvents.langNames[limitlessLang] ]]牌表…
+                            <button v-if="studioEvents.slow === 'cards'" class="btn outline" @click="loadLimitlessCards">重新載入卡牌</button>
+                        </div>
+                        <div v-else-if="limitlessError || studioEvents.preview.invalid" class="ev-message" role="alert">
+                            [[ limitlessError || '牌表張數與來源不符，暫時不能匯入。' ]]<button class="btn outline" @click="studioEvents.retry">重試卡牌</button>
+                        </div>
+                        <div v-else-if="!studioEvents.preview.count" class="ev-message" role="status">
+                            <span class="ms" aria-hidden="true">style</span>[[ hasLimitlessPreview(limitlessMode) ? '這個版本暫時沒有卡牌。' : '這副牌表尚未同步。' ]]
+                            <button class="btn outline" @click="studioEvents.retry">重新載入牌表</button>
+                        </div>
+                        <div v-else class="ev-cards" :class="{'ev-text':studioEvents.listView}">
+                            <header>
+                                <strong aria-live="polite">牌表 · [[ studioEvents.preview.count ]] 張</strong>
+                                <button class="ev-link" :aria-pressed="studioEvents.listView" @click="studioEvents.listView = !studioEvents.listView">
+                                    <span class="ms" aria-hidden="true">[[ studioEvents.listView ? 'image' : 'view_list' ]]</span>[[ studioEvents.listView ? '顯示卡圖' : '純文字' ]]
+                                </button>
+                            </header>
+                            <p class="ev-attention" v-if="studioEvents.preview.missing">[[ studioEvents.preview.missing ]] 張未配對中文印刷，匯入時會再核對。</p>
+                            <section v-for="group in studioEvents.preview.groups" :key="group.id">
+                                <h4>[[ group.name ]]　[[ group.count ]]</h4>
+                                <ul>
+                                    <li v-for="(card,i) in group.cards" :key="[limitlessLang,limitlessMode,card.id,i].join(':')">
+                                        <span v-if="!studioEvents.listView" class="ev-art" aria-hidden="true">
+                                            <span class="ms">style</span>
+                                            <img v-if="card.image_url || card.limitless_image_url" :src="card.image_url || card.limitless_image_url" alt="" loading="lazy" @error="$event.target.hidden = true">
+                                        </span>
+                                        <span class="ev-lines"><strong>[[ card.card_name || card.name || card.jp_card_name || '卡名未詳' ]]</strong>
+                                            <span>[[ card.set_code ]] [[ card.set_number ]]<span v-if="card.jp_set_code && !card.missing"> · JP [[ card.jp_set_code ]] [[ card.jp_set_number ]]</span></span>
+                                            <span class="ev-attention" v-if="card.missing">未配對中文印刷</span>
+                                        </span>
+                                        <b>×[[ card.count ]]</b>
+                                    </li>
+                                </ul>
+                            </section>
+                        </div>
+                    </div>
+                    <footer class="ev-import">
+                        <p>[[ studioEvents.preview.hint ]]</p>
+                        <button v-if="isAuthenticated === false && studioEvents.preview.available" class="btn primary" @click="openAuthModal('login')" :disabled="!studioEvents.preview.canImport">登入後匯入</button>
+                        <button v-else class="btn primary" :disabled="!studioEvents.preview.canImport" @click="studioEvents.bringIn">
+                            <span class="ms" aria-hidden="true">[[ studioEvents.preview.available ? 'input' : 'visibility' ]]</span>
+                            [[ limitlessImporting ? '正在核對…' : studioEvents.preview.action ]]
+                        </button>
+                    </footer>
+                </template>
+            </section>
+        </div>
+
+        <section v-if="studioEvents.meta" class="ev-field ev-scroll" data-event-pane="field" tabindex="0" aria-label="30 日概覽">
+            <header>
+                <div><h3>近 30 日標準賽</h3>
+                    <p>所有地區<span v-if="studioEvents.field?.window?.from"> · [[ studioEvents.field.window.from ]] 至 [[ studioEvents.field.window.to ]]</span></p>
+                </div>
+                <button class="btn outline" :disabled="limitlessFieldLoading && studioEvents.slow !== 'field'" @click="loadLimitlessField">
+                    <span class="ms" :class="{'animate-spin':limitlessFieldLoading}" aria-hidden="true">refresh</span>重新載入
+                </button>
+            </header>
+            <p v-if="limitlessFieldLoading" role="status">[[ studioEvents.field ? '正在核對摘要…' : '正在統計賽事…' ]]</p>
+            <p v-if="fieldError" role="alert">[[ studioEvents.field ? '未能取得摘要清單。' : '未能載入概覽。' ]] [[ fieldError ]]</p>
+            <template v-if="studioEvents.field?.tournaments">
+                <dl class="ev-totals">
+                    <div><dt>賽事</dt><dd>[[ studioEvents.field.tournaments.count ?? '—' ]]</dd></div>
+                    <div><dt>已分類牌表</dt><dd>[[ studioEvents.field.decks ?? '—' ]]</dd></div>
+                    <div><dt>參賽人次</dt><dd>[[ studioEvents.field.tournaments.total_players ?? '—' ]]</dd></div>
+                    <div><dt>參賽人數中位數</dt><dd>[[ studioEvents.field.tournaments.median_players ?? '—' ]]</dd></div>
+                </dl>
+                <div class="ev-breakdown">
+                    <section>
+                        <h4>組合佔比</h4>
+                        <p>按牌表推算<span v-if="studioEvents.field.unparsed_decks">，另有 [[ studioEvents.field.unparsed_decks ]] 副未能分類</span>。</p>
+                        <div v-if="!studioEvents.combinations.length" class="ev-message">未有可供分析的牌表</div>
+                        <button v-for="(row,i) in studioEvents.combinations" :key="row.combo_key || i" class="ev-row" :disabled="!row.combo_key" @click="studioEventBrief.open(row)">
+                            <span class="ev-place">[[ i + 1 ]]</span>
+                            <span class="ev-lines">
+                                <strong>[[ studioEvents.label(row) ]]</strong>
+                                <span>[[ row.n ]] 副<span v-if="row.events"> · [[ row.events ]] 場</span> · [[ row.has_brief || studioEvents.briefIndex.has(row.combo_key) ? '查看摘要' : '查看組合' ]]</span>
+                                <span class="ev-track" aria-hidden="true"><span :style="{width:studioEvents.pct(row) + '%'}"></span></span>
+                            </span>
+                            <strong>[[ row.share_pct || studioEvents.pct(row).toFixed(1) + '%' ]]</strong><span class="ms" aria-hidden="true">chevron_right</span>
+                        </button>
+                    </section>
+                    <section>
+                        <h4>賽事人數</h4>
+                        <p v-if="studioEvents.field.tournaments.count > studioEvents.field.tournaments.items?.length">最近 [[ studioEvents.field.tournaments.items.length ]] 場</p>
+                        <div v-if="!studioEvents.field.tournaments.items?.length" class="ev-message">這段期間未有賽事記錄</div>
+                        <div v-for="t in studioEvents.field.tournaments.items" :key="t.tournament_id" class="ev-row">
+                            <span class="ev-lines"><strong>[[ t.title || '未命名賽事' ]]</strong><span>[[ t.date ]] · [[ t.location || studioEvents.regionName(t.source_region) ]] · [[ t.decks ]] 副</span></span>
+                            <strong>[[ t.players || '—' ]] 人</strong>
+                        </div>
+                    </section>
+                </div>
+            </template>
+            <div v-else-if="!limitlessFieldLoading && !fieldError" class="ev-message" role="status">暫時沒有統計資料</div>
+        </section>
+    </section>
+
+    <div v-if="studioEventBrief.row" data-layer="組合摘要" class="ev-summary" @click.self="studioEventBrief.close">
+        <section class="modal-panel" v-for="brief in [studioEventBrief.state]" :key="brief.row.combo_key">
+            <header class="ev-bar">
+                <h2>[[ brief.editing ? '編輯摘要' : '組合摘要' ]]</h2>
+                <button data-dismiss class="icon-btn" @click="studioEventBrief.close" aria-label="關閉摘要"><span class="ms" aria-hidden="true">close</span></button>
+            </header>
+            <div class="ev-scroll" tabindex="0">
+                <h3>[[ studioEventBrief.original.label_zh ]]</h3>
+                <p v-if="brief.row.share_pct">[[ brief.row.share_pct ]] · [[ brief.row.n ]] 副牌表 · [[ brief.row.events ]] 場賽事</p>
+                <p v-if="studioEvents.titles(brief.row)">常見牌型：[[ studioEvents.titles(brief.row) ]]</p>
+                <p v-if="brief.row.families?.length">牌表推算：[[ brief.row.families.map(f => (f.zh || f.en) + ' ×' + f.count).join('、') ]]</p>
+                <p v-if="brief.busy" role="status">[[ brief.progress || brief.busy + '…' ]]</p>
+                <div v-if="brief.error" role="alert" tabindex="-1">[[ brief.error ]]
+                    <button v-if="!brief.denied" class="btn outline" @click="studioEventBrief.open(brief.row)">重新讀取</button>
+                </div>
+                <p v-if="brief.notice" class="ev-notice" role="status">[[ brief.notice ]]</p>
+                <template v-if="brief.loaded">
+                    <p v-if="brief.brief" class="ev-provenance">
+                        [[ brief.brief.verified === true ? '已人手核實' : '未經人手核實' ]]<span v-if="brief.brief.revision"> · 第 [[ brief.brief.revision ]] 版</span>
+                    </p>
+                    <template v-if="!brief.editing">
+                        <div v-if="!studioEventBrief.content.length" class="ev-message">這個組合暫時沒有摘要</div>
+                        <section v-for="f in studioEventBrief.content" :key="f.key" class="ev-paragraph">
+                            <h4>[[ f.label ]]</h4><p>[[ studioEventBrief.original[f.key] ]]</p>
+                        </section>
+                    </template>
+                    <fieldset v-else-if="studioEventBrief.canEdit(user)" :disabled="!!brief.busy" class="ev-form">
+                        <label>顯示名稱<input type="text" v-model="brief.draft.label_zh" required></label>
+                        <p>清單每行一項。儲存後會標記為人手核實。</p>
+                        <label v-for="f in studioEventBrief.fields" :key="f.key">[[ f.label ]]
+                            <textarea v-model="brief.draft[f.key]" :rows="f.key === 'combo_lines' ? 6 : 3"></textarea>
+                        </label>
+                        <section v-if="brief.brief" class="ev-ai">
+                            <h4>AI 提案</h4>
+                            <p>AI 提案須由你覆核及儲存。按目錄整理時，如有適用的人手範本，可直接更新摘要。</p>
+                            <p v-if="studioEventBrief.dirty">請先儲存修改，才產生新提案。</p>
+                            <div v-for="(turn,i) in brief.history" :key="i" class="ev-paragraph">
+                                <b>你：[[ turn.message ]]</b><p>AI：[[ turn.reply ]]</p>
+                            </div>
+                            <form @submit.prevent="studioEventBrief.run('revise', user)">
+                                <input type="text" v-model="brief.message" aria-label="修改要求" placeholder="輸入修改要求" enterkeyhint="send" @keydown.enter="$event.isComposing && $event.preventDefault()">
+                                <button class="btn outline" :disabled="!studioEventBrief.canGenerate(user) || !brief.message.trim()">產生提案</button>
+                            </form>
+                            <button type="button" class="ev-link" :disabled="!studioEventBrief.canGenerate(user)" @click="studioEventBrief.run('annotate', user)">按目錄整理角色、打法及斬殺線</button>
+                            <div v-if="studioEventBrief.proposal" tabindex="-1" class="ev-proposal">
+                                <h4>待審提案</h4>
+                                <p v-if="studioEventBrief.stale" class="ev-attention">提案與摘要版本不符，請重新產生。</p>
+                                <template v-else>
+                                    <p v-if="!studioEventBrief.changes.length">提案沒有更改以上欄位。</p>
+                                    <section v-for="f in studioEventBrief.changes" :key="f.key" class="ev-paragraph">
+                                        <b>[[ f.label ]]</b><p>[[ studioEventBrief.text(studioEventBrief.proposal[f.key]) || '（清空）' ]]</p>
+                                    </section>
+                                    <button class="btn outline" v-if="studioEventBrief.changes.length" :disabled="!studioEventBrief.canGenerate(user)" @click="studioEventBrief.review(user)">帶入草稿覆核</button>
+                                </template>
+                            </div>
+                        </section>
+                    </fieldset>
+                </template>
+            </div>
+            <footer v-if="studioEventBrief.canEdit(user)" class="ev-import">
+                <template v-if="brief.editing">
+                    <span role="status">[[ brief.progress || brief.busy || (brief.conflict ? '版本衝突' : studioEventBrief.dirty ? '未儲存' : '') ]]</span>
+                    <button class="btn primary" :disabled="!studioEventBrief.canSave(user)" @click="studioEventBrief.run('save', user)">儲存摘要</button>
+                </template>
+                <button v-else class="btn outline" @click="studioEventBrief.edit(user)">[[ brief.brief ? '編輯摘要' : '建立摘要' ]]</button>
+            </footer>
+        </section>
+    </div>
+</div>

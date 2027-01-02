@@ -18,7 +18,7 @@ variables before running this script:
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 
-Write-Warning 'DEPRECATED: .github/workflows/deploy.yml is the canonical deployment workflow.'
+Write-Warning 'DEPRECATED: .github/workflows/deploy.yml was removed. See deploy/auto-deploy.md for the pull-deploy timer.'
 
 $ProjectRoot = Resolve-Path (Join-Path $PSScriptRoot '..')
 Push-Location $ProjectRoot

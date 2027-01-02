@@ -1,137 +1,117 @@
-<!-- === 登入/註冊彈窗 === -->
-
-    <div v-if="showAuthModal" class="fixed inset-0 z-[130] flex items-center justify-center bg-black bg-opacity-95 backdrop-blur p-4">
-        <div class="modal-panel bg-gray-800 rounded-xl w-full max-w-md border border-gray-700 shadow-2xl overflow-hidden flex flex-col p-6">
-            <div class="flex justify-between items-center mb-6">
-                <h2 class="text-2xl font-bold text-white">
-                    <span v-if="authMode === 'login'">登入帳號</span>
-                    <span v-else>註冊新帳號</span>
-                </h2>
-                <button :disabled="isLoading" @click="showAuthModal = false" class="text-gray-400 hover:text-white"><span class="ms ms-lg" aria-hidden="true">close</span></button>
-            </div>
-
-            <p v-if="!isAuthenticated" class="text-sm mb-3 text-blue-200">登入後，訪客草稿仍存於本機。你可在工作區自行選擇另存至帳戶，不會自動上載。</p>
-            <div v-if="authNotice" class="mb-4 px-4 py-3 bg-yellow-900/40 border border-yellow-700 rounded-lg text-yellow-300 text-sm">
-                [[ authNotice ]]
-            </div>
-
-            <div class="space-y-4">
-                <div>
-                    <label class="block text-gray-400 text-sm font-bold mb-1">
-                        [[ authMode === 'login' ? '使用者名稱 / Email' : '使用者名稱' ]]
-                    </label>
-                    <div class="relative">
-                        <span class="absolute inset-y-0 left-0 flex items-center pl-3 text-gray-500"><span class="ms" aria-hidden="true">person</span></span>
-                        <input v-model="authForm.username" type="text" class="w-full bg-gray-900 border border-gray-600 rounded px-3 py-2 pl-10 text-white focus:border-blue-500 outline-none" :placeholder="authMode === 'login' ? 'Username or Email' : 'Username'" @keyup.enter="authMode === 'login' ? login() : register()">
-                    </div>
-                </div>
-                
-                <div v-if="authMode === 'register'">
-                    <label class="block text-gray-400 text-sm font-bold mb-1">Email (需驗證)</label>
-                    <div class="relative">
-                        <span class="absolute inset-y-0 left-0 flex items-center pl-3 text-gray-500"><span class="ms" aria-hidden="true">mail</span></span>
-                        <input v-model="authForm.email" type="email" class="w-full bg-gray-900 border border-gray-600 rounded px-3 py-2 pl-10 text-white focus:border-blue-500 outline-none" placeholder="example@email.com">
-                    </div>
-                </div>
-
-                <div>
-                    <label class="block text-gray-400 text-sm font-bold mb-1">密碼</label>
-                    <div class="relative">
-                        <span class="absolute inset-y-0 left-0 flex items-center pl-3 text-gray-500"><span class="ms" aria-hidden="true">lock</span></span>
-                        <input v-model="authForm.password" type="password" class="w-full bg-gray-900 border border-gray-600 rounded px-3 py-2 pl-10 text-white focus:border-blue-500 outline-none" placeholder="Password" @keyup.enter="authMode === 'login' ? login() : register()">
-                    </div>
-                </div>
-            </div>
-
-            <button v-if="authMode === 'login'" @click="login" :disabled="isLoading" class="mt-6 w-full bg-blue-600 hover:bg-blue-500 disabled:bg-gray-600 text-white py-3 rounded-lg font-bold transition flex justify-center items-center shadow-lg">
-                <span v-if="isLoading"><span class="ms animate-spin mr-2" aria-hidden="true">progress_activity</span> 登入中...</span>
-                <span v-else>登入</span>
+<!-- Keep one layer while moving between forms so the shell retains the original trigger. -->
+<div v-if="authView" class="auth-layer" :data-layer="showForgotModal ? '重設密碼' : '帳戶'" :style="authViewport">
+    <section class="modal-panel" role="dialog" aria-modal="true" aria-labelledby="studio-auth-title" aria-describedby="auth-guide" @click.stop>
+        <div class="auth-heading">
+            <span class="ms" aria-hidden="true">[[ authPage.icon ]]</span>
+            <h2 id="studio-auth-title" tabindex="-1">
+                <template v-if="authView === 'login' && sessionExpired">重新登入</template>
+                <template v-else-if="authView === 'verify' && authNotice">未能寄出驗證電郵</template>
+                <template v-else>[[ authPage.title ]]</template>
+            </h2>
+            <button type="button" class="icon-btn" data-dismiss @click="closeAuthModal" aria-label="關閉">
+                <span class="ms" aria-hidden="true">close</span>
             </button>
-            <button v-else @click="register" :disabled="isLoading" class="mt-6 w-full bg-green-600 hover:bg-green-500 disabled:bg-gray-600 text-white py-3 rounded-lg font-bold transition flex justify-center items-center shadow-lg">
-                <span v-if="isLoading"><span class="ms animate-spin mr-2" aria-hidden="true">progress_activity</span> 註冊中...</span>
-                <span v-else>註冊</span>
-            </button>
+        </div>
 
-            <div class="mt-4 text-center text-sm text-gray-400">
-                <span v-if="authMode === 'login'">還沒有帳號？ <a @click="authMode = 'register'" class="text-blue-400 hover:text-blue-300 cursor-pointer underline">立即註冊</a></span>
-                <span v-else>已有帳號？ <a @click="authMode = 'login'" class="text-blue-400 hover:text-blue-300 cursor-pointer underline">返回登入</a></span>
+        <div id="studio-auth-body" class="auth-body">
+            <div id="auth-guide" class="auth-guide">
+                <template v-if="authView === 'login'">
+                    <p v-if="sessionExpired">同步已暫停。請用原來的帳戶重新登入，再到工作區核對未同步的草稿。</p>
+                    <p v-else-if="isAuthenticated">登入另一個帳戶前，未同步的草稿會先留在本機。請用原來的帳戶復原。</p>
+                    <p v-else>訪客草稿只留在此瀏覽器，不會自動上載。登入後可在工作區開啟副本。</p>
+                </template>
+                <p v-else-if="authView === 'register'">註冊後，請先驗證電郵地址再登入。</p>
+                <template v-else-if="authView === 'verify'">
+                    <p v-if="authNotice">[[ authNotice ]]</p>
+                    <template v-else>
+                        <p>帳戶已建立。請在一小時內開啟電郵中的驗證連結，再回來登入。</p>
+                        <p>收不到電郵？請檢查垃圾郵件。如連結已過期或仍未收到，請聯絡管理員。</p>
+                    </template>
+                </template>
+                <p v-else-if="authView === 'email'">請輸入登記時使用的電郵地址，我們會寄出重設密碼的連結。</p>
+                <template v-else-if="authView === 'sent'">
+                    <p>[[ forgotMessage ]]</p>
+                    <p>找不到電郵？請檢查垃圾郵件，或核對電郵地址後再試。</p>
+                </template>
+                <p v-else-if="authView === 'reset'">新密碼最少要有 6 個字元。</p>
+                <p v-else-if="authView === 'expired'">連結無效或已過期。請重新索取連結，並在收到電郵後 30 分鐘內開啟。</p>
+                <template v-else-if="authView === 'logout'">
+                    <p>登出 <strong>[[ user?.username ]]</strong> 後，未同步的草稿只會留在此瀏覽器。用同一帳戶登入即可復原。</p>
+                    <p>處理中的操作可能已提交，請在下次登入時核對。</p>
+                </template>
             </div>
 
-            <div v-if="authMode === 'login'" class="mt-3 text-center">
-                <a @click="openForgotModal" class="text-gray-500 hover:text-gray-300 text-sm cursor-pointer underline">忘記密碼？</a>
+            <p v-if="authView === 'login' && authNotice && !authInvalid" class="auth-hint" role="status">[[ authNotice ]]</p>
+            <p v-if="authOffline && !authInvalid" class="auth-warning" role="status"><span class="ms" aria-hidden="true">cloud_off</span>目前離線，連線後即可再試。</p>
+            <p v-else-if="authSlow" class="auth-hint" role="status">仍在等候回應。關閉視窗會停止等候，但已送出的操作可能已完成。</p>
+
+            <form v-if="authPage.submit" :key="authView" id="studio-auth-form" class="auth-form" method="post" novalidate autocomplete="on"
+                  :action="'/api/auth/' + (authPage.path || authView)" :aria-busy="!!authBusy"
+                  @submit.prevent="authPage.submit($event)" @input="clearAuthIssue" @keydown.enter="nextAuthField">
+                <div v-if="showAuthModal" class="auth-field">
+                    <label for="auth-0">[[ authMode === 'login' ? '用戶名稱或電郵' : '用戶名稱' ]]</label>
+                    <input id="auth-0" type="text" name="username" autocomplete="username" autocapitalize="none" autocorrect="off" spellcheck="false"
+                           enterkeyhint="next" required :readonly="!!authBusy" :aria-invalid="authInvalid === 'auth-0'" :aria-describedby="authInvalid === 'auth-0' ? 'auth-name-error' : null">
+                    <p v-if="authInvalid === 'auth-0'" id="auth-name-error" role="alert" class="auth-warning">[[ authFeedback ]]</p>
+                </div>
+                <div v-if="authView === 'register' || authView === 'email'" class="auth-field">
+                    <label :for="showForgotModal ? 'auth-3' : 'auth-1'">電郵地址</label>
+                    <input :id="showForgotModal ? 'auth-3' : 'auth-1'" type="email" name="email" inputmode="email" autocomplete="email" autocapitalize="none" autocorrect="off" spellcheck="false"
+                           :enterkeyhint="showForgotModal ? 'send' : 'next'" required :readonly="!!authBusy" :aria-invalid="authInvalid === 'auth-1' || authInvalid === 'auth-3'"
+                           :aria-describedby="authInvalid === 'auth-1' || authInvalid === 'auth-3' ? 'auth-email-error' : null">
+                    <p v-if="authInvalid === 'auth-1' || authInvalid === 'auth-3'" id="auth-email-error" role="alert" class="auth-warning">[[ authFeedback ]]</p>
+                </div>
+                <div v-if="showAuthModal" class="auth-field">
+                    <label for="auth-2">密碼</label>
+                    <input id="auth-2" type="password" name="password" :autocomplete="authMode === 'login' ? 'current-password' : 'new-password'"
+                           enterkeyhint="go" required :readonly="!!authBusy" :aria-invalid="authInvalid === 'auth-2'" :aria-describedby="authInvalid === 'auth-2' ? 'auth-password-error' : null">
+                    <p v-if="authInvalid === 'auth-2'" id="auth-password-error" role="alert" class="auth-warning">[[ authFeedback ]]</p>
+                </div>
+                <template v-if="authView === 'reset'">
+                    <div class="auth-field">
+                        <label for="auth-4">新密碼</label>
+                        <input id="auth-4" type="password" name="password" autocomplete="new-password" enterkeyhint="next" minlength="6" required :readonly="!!authBusy"
+                               :aria-invalid="authInvalid === 'auth-4'" :aria-describedby="authInvalid === 'auth-4' ? 'auth-new-error' : 'auth-guide'">
+                        <p v-if="authInvalid === 'auth-4'" id="auth-new-error" role="alert" class="auth-warning">[[ authFeedback ]]</p>
+                    </div>
+                    <div class="auth-field">
+                        <label for="auth-5">確認新密碼</label>
+                        <input id="auth-5" type="password" name="confirm" autocomplete="new-password" enterkeyhint="go" required :readonly="!!authBusy"
+                               :aria-invalid="authInvalid === 'auth-5'" :aria-describedby="authInvalid === 'auth-5' ? 'auth-confirm-error' : null">
+                        <p v-if="authInvalid === 'auth-5'" id="auth-confirm-error" role="alert" class="auth-warning">[[ authFeedback ]]</p>
+                    </div>
+                </template>
+            </form>
+
+            <div v-if="authInvalid === 'form'" id="auth-response" class="auth-warning" role="alert" tabindex="-1">
+                <span class="ms" aria-hidden="true">error_outline</span><p>[[ authFeedback ]]</p>
+            </div>
+            <button v-if="authError && (authView === 'login' || authView === 'logout')" class="auth-link" type="button" :disabled="!!authBusy || authOffline" @click="checkAuth">重新核對登入狀態</button>
+
+            <div class="auth-actions">
+                <button v-if="authPage.submit" type="submit" form="studio-auth-form" class="btn primary" :disabled="!!authBusy || authOffline">
+                    <span v-if="authBusy" class="ms animate-spin" aria-hidden="true">progress_activity</span>
+                    <span role="status">[[ authBusy ? (authBusy === 'user' ? '正在核對帳戶…' : '處理中…') : (authView === 'login' && sessionExpired ? '重新登入' : authPage.label) ]]</span>
+                </button>
+                <template v-else-if="authView === 'logout'">
+                    <button type="button" class="btn primary" :disabled="!!authBusy || authOffline" @click="confirmLogout()">[[ authBusy ? '正在處理…' : '登出' ]]</button>
+                    <button type="button" class="btn outline" :disabled="!!authBusy || authOffline" @click="confirmLogout(true)">登出並切換帳戶</button>
+                </template>
+                <button v-else-if="authView === 'expired'" type="button" class="btn primary" @click="openForgotModal">重新索取連結</button>
+                <button v-else type="button" class="btn primary" @click="openAuthModal('login')">[[ authView === 'verify' ? '前往登入' : '返回登入' ]]</button>
+            </div>
+
+            <div class="auth-nav">
+                <button v-if="authBusy && authBusy !== 'user'" class="auth-link" type="button" @click="closeAuthModal">停止等候並關閉</button>
+                <template v-else-if="authView === 'login'">
+                    <button type="button" class="auth-link" @click="openAuthModal('register')">註冊帳戶</button>
+                    <button type="button" class="auth-link" @click="openForgotModal">忘記密碼？</button>
+                </template>
+                <button v-else-if="authView === 'logout'" type="button" class="auth-link" @click="closeAuthModal">取消</button>
+                <button v-else-if="authView === 'sent'" type="button" class="auth-link" @click="openForgotModal">重新輸入電郵</button>
+                <button v-else-if="authView === 'verify'" type="button" class="auth-link" @click="closeAuthModal">返回工作區</button>
+                <button v-else type="button" class="auth-link" @click="openAuthModal('login')">返回登入</button>
             </div>
         </div>
-    </div>
-
-
-<!-- === 忘記密碼彈窗 === -->
-
-    <div v-if="showForgotModal" class="fixed inset-0 z-[135] flex items-center justify-center bg-black bg-opacity-95 backdrop-blur p-4">
-        <div class="modal-panel bg-gray-800 rounded-xl w-full max-w-md border border-gray-700 shadow-2xl overflow-hidden flex flex-col p-6">
-            <div class="flex justify-between items-center mb-6">
-                <h2 class="text-2xl font-bold text-white">
-                    <span class="ms mr-2 text-yellow-400" aria-hidden="true">key</span>
-                    <span v-if="forgotStep === 'email'">忘記密碼</span>
-                    <span v-else>重設密碼</span>
-                </h2>
-                <button @click="closeForgotModal" class="text-gray-400 hover:text-white"><span class="ms ms-lg" aria-hidden="true">close</span></button>
-            </div>
-
-            <!-- Step 1: 輸入 Email -->
-            <div v-if="forgotStep === 'email'" class="space-y-4">
-                <p class="text-gray-400 text-sm">請輸入您註冊時使用的 Email，我們將發送重設密碼連結給您。</p>
-                <div>
-                    <label class="block text-gray-400 text-sm font-bold mb-1">Email</label>
-                    <div class="relative">
-                        <span class="absolute inset-y-0 left-0 flex items-center pl-3 text-gray-500"><span class="ms" aria-hidden="true">mail</span></span>
-                        <input v-model="forgotEmail" type="email" class="w-full bg-gray-900 border border-gray-600 rounded px-3 py-2 pl-10 text-white focus:border-yellow-500 outline-none" placeholder="example@email.com" @keyup.enter="submitForgotEmail">
-                    </div>
-                </div>
-
-                <div v-if="forgotMessage" class="p-3 rounded text-sm" :class="forgotVerifyLink ? 'bg-yellow-900/30 border border-yellow-700 text-yellow-300' : 'bg-blue-900/30 border border-blue-700 text-blue-300'">
-                    [[ forgotMessage ]]
-                </div>
-
-                <div v-if="forgotVerifyLink" class="p-3 bg-gray-900 rounded border border-gray-700 text-xs text-gray-400 break-all">
-                    [[ forgotVerifyLink ]]
-                </div>
-
-                <button @click="submitForgotEmail" :disabled="forgotLoading" class="w-full bg-yellow-600 hover:bg-yellow-500 disabled:bg-gray-600 text-white py-3 rounded-lg font-bold transition flex justify-center items-center shadow-lg">
-                    <span v-if="forgotLoading"><span class="ms animate-spin mr-2" aria-hidden="true">progress_activity</span> 發送中...</span>
-                    <span v-else>發送重設連結</span>
-                </button>
-
-                <div class="text-center">
-                    <a @click="closeForgotModal(); openAuthModal('login')" class="text-gray-500 hover:text-gray-300 text-sm cursor-pointer underline">返回登入</a>
-                </div>
-            </div>
-
-            <!-- Step 2: 設定新密碼 -->
-            <div v-if="forgotStep === 'reset'" class="space-y-4">
-                <p class="text-gray-400 text-sm">請輸入您的新密碼。</p>
-                <div>
-                    <label class="block text-gray-400 text-sm font-bold mb-1">新密碼（至少 6 個字元）</label>
-                    <div class="relative">
-                        <span class="absolute inset-y-0 left-0 flex items-center pl-3 text-gray-500"><span class="ms" aria-hidden="true">lock</span></span>
-                        <input v-model="forgotPassword" type="password" class="w-full bg-gray-900 border border-gray-600 rounded px-3 py-2 pl-10 text-white focus:border-yellow-500 outline-none" placeholder="新密碼" @keyup.enter="submitResetPassword">
-                    </div>
-                </div>
-                <div>
-                    <label class="block text-gray-400 text-sm font-bold mb-1">確認新密碼</label>
-                    <div class="relative">
-                        <span class="absolute inset-y-0 left-0 flex items-center pl-3 text-gray-500"><span class="ms" aria-hidden="true">lock</span></span>
-                        <input v-model="forgotPassword2" type="password" class="w-full bg-gray-900 border border-gray-600 rounded px-3 py-2 pl-10 text-white focus:border-yellow-500 outline-none" placeholder="再次輸入新密碼" @keyup.enter="submitResetPassword">
-                    </div>
-                </div>
-
-                <div v-if="forgotMessage" class="p-3 rounded text-sm" :class="forgotMessage.includes('成功') ? 'bg-green-900/30 border border-green-700 text-green-300' : 'bg-red-900/30 border border-red-700 text-red-300'">
-                    [[ forgotMessage ]]
-                </div>
-
-                <button @click="submitResetPassword" :disabled="forgotLoading" class="w-full bg-yellow-600 hover:bg-yellow-500 disabled:bg-gray-600 text-white py-3 rounded-lg font-bold transition flex justify-center items-center shadow-lg">
-                    <span v-if="forgotLoading"><span class="ms animate-spin mr-2" aria-hidden="true">progress_activity</span> 重設中...</span>
-                    <span v-else>重設密碼</span>
-                </button>
-            </div>
-        </div>
-    </div>
+    </section>
+</div>

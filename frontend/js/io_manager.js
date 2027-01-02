@@ -19,15 +19,17 @@ function useIOManager(deck, addToDeck, currentDeckName, workspaceAPI = null) {
             signal, method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body)
         });
         const status = response.status;
+        if (status === 401) throw new Error("請先登入再試。");
+        if (status === 403) throw new Error("沒有讀取權限。請核對帳戶及分享設定。");
+        if (status === 404) throw Object.assign(new Error("找不到牌組或沒有讀取權限，連結亦可能已撤回。"), { status });
+        if (status === 429) throw new Error("請求太頻密，請稍後再試。");
         let data;
         try {
             data = response.json ? await response.json() : JSON.parse(await response.text());
         } catch {
             throw new Error(`無法讀取伺服器回應（HTTP ${status}）。請檢查連線或重新登入。`);
         }
-        if (response.ok === false || status >= 400 || !(Array.isArray(data) || data?.success === true)) {
-            if (status === 401) throw new Error("請先登入再試。");
-            if (status === 404) throw new Error("找不到牌組或沒有讀取權限，連結亦可能已撤回。");
+        if (response.ok === false || status >= 400 || data?.success === false || !(Array.isArray(data) || data?.success === true || data?.tournaments || data?.tournament || data?.deck || data?.resolution_stats || data?.users)) {
             throw new Error(data?.error || `讀取失敗（HTTP ${status}）。`);
         }
         return data;
@@ -73,6 +75,9 @@ function useIOManager(deck, addToDeck, currentDeckName, workspaceAPI = null) {
     const jpDecksLoading = ref(false);
     const jpDeckSearchQuery = ref("");
     const jpDeckSortMode = ref("match_count");
+    const jpDeckSource = ref("");
+    const jpDeckLatestDates = ref(null);
+    const jpServerRegions = ref(false);
     const jpDeckPage = ref(1);
     const jpDeckTotalPages = ref(1);
     const jpSuggestion = ref(null);
@@ -107,6 +112,8 @@ function useIOManager(deck, addToDeck, currentDeckName, workspaceAPI = null) {
     const limitlessFieldDays = ref(30);
     const limitlessBriefs = ref([]);
     const selectedLimitlessCombo = ref(null);
+    const limitlessComboLoading = ref(false);
+    const limitlessComboError = ref("");
     const showBriefEditor = ref(false);
     const editingBrief = ref(null);
     const briefSaving = ref(false);
@@ -135,12 +142,15 @@ function useIOManager(deck, addToDeck, currentDeckName, workspaceAPI = null) {
     };
     const sumQty = rows => rows.reduce((n, row) => n + quantity(row.qty), 0);
     const missingLine = row => {
+        if (!row || typeof row !== "object" || Array.isArray(row)) throw new Error("未解行格式不正確。");
+        const counts = ["qty", "count", "quantity"].filter(key => key in row).map(key => quantity(row[key]));
+        if (new Set(counts).size !== 1) throw new Error("未解行缺少張數或張數互相矛盾。");
         const name = row.name_tw || row.jp_name || row.name_jp || row.card_name || row.name || row.variant_id || row.card_id;
-        if (!name) throw new Error("未解行缺少卡名或來源編號。");
+        if (!(typeof name === "string" && name.trim()) && !Number.isSafeInteger(name)) throw new Error("未解行缺少卡名或來源編號。");
         const code = row.jp_code || [row.set_name, row.set_no].filter(Boolean).join(" ") || row.variant_id;
         const reason = row.reason || row.match_error;
         return {
-            name: String(name), qty: quantity(row.qty ?? row.count ?? row.quantity),
+            name: String(name), qty: counts[0],
             ...(code && { code: String(code) }), ...(reason && { reason: String(reason) })
         };
     };
@@ -210,54 +220,178 @@ function useIOManager(deck, addToDeck, currentDeckName, workspaceAPI = null) {
     const jpImportMissing = computed(() => importMissingNotice.value?.source === "japanese" ? notFoundList.value : []);
     const limitlessImportMissing = computed(() => importMissingNotice.value?.source === "limitless" ? notFoundList.value : []);
     const importTargetName = computed(() => activeTab()?.title || currentDeckName.value || "未命名牌組");
+    const importReplace = ref(false);
+    const importMode = computed(() => importIntoNewTab.value ? "new" : importReplace.value ? "replace" : "append");
+    const importTabCount = computed(() => (activeTab()?.deck?.length || 0) + sumQty(activeTab()?.meta?.unresolved || []));
+    const importTabIssue = computed(() => {
+        const tab = activeTab();
+        if (!tab || !editor.appendInstances) return "目前沒有可編輯的分頁";
+        if (tab.readOnly) return "目前分頁只可讀取";
+        if (tab.locked) return "目前分頁已鎖定";
+        if (tab.hydrating) return "目前分頁仍在載入卡面";
+        if (tab.sessionId != null && workspaceAPI?.getSessionId && tab.sessionId !== sessionId()) return "分頁不屬於目前帳戶";
+        if ([401, 403, 404, 409].includes(tab.syncError?.status)) return "請先處理目前分頁的同步問題";
+        return "";
+    });
+    const importView = ref(null);
+    const importFile = ref(null);
+    const importFileLabel = computed(() => {
+        const file = importFile.value;
+        if (!file) return "";
+        return file.name + (file.text != null && importText.value !== file.text ? "（已修改）" : "");
+    });
+    const importViewport = ref({});
+    const drafts = new Map();
     let importJob = null;
-
+    const setImportMode = mode => {
+        importReplace.value = mode === "replace";
+        importIntoNewTab.value = mode === "new";
+    };
+    const changeImportFormat = format => {
+        resetImport();
+        drafts.set(importFormat.value, { text: importText.value, file: importFile.value });
+        importFormat.value = format;
+        importText.value = drafts.get(format)?.text || "";
+        importFile.value = drafts.get(format)?.file || null;
+        importError.value = "";
+        if (format === "share") setImportMode("new");
+    };
+    // app.js handles entering/leaving the layer. Within it, move focus off the
+    // discarded control and reset the scroll position for each new question.
+    const focusImport = () => Vue.nextTick?.(() => {
+        const title = globalThis.document?.getElementById?.("io-import-title");
+        if (!title || !showImportModal.value) return;
+        const body = title.closest("[data-layer]").querySelector(".transfer-body");
+        body.scrollTop = 0;
+        (body.querySelector('[role="alert"]') || title).focus({ preventScroll: true });
+    });
+    const viewport = globalThis.window?.visualViewport;
+    const fitImport = () => {
+        importViewport.value = viewport?.scale === 1 ? { top: `${viewport.offsetTop}px`, height: `${viewport.height}px` } : {};
+    };
+    const stopWaiting = job => {
+        if (job?.slowTimer) clearTimeout(job.slowTimer);
+        if (job?.timeout) clearTimeout(job.timeout);
+        isImporting.value = limitlessImporting.value = false;
+    };
     const resetImport = () => {
+        stopWaiting(importJob);
         importJob = null;
         cancelRequest("import");
-        isImporting.value = limitlessImporting.value = false;
         importStatus.value = importError.value = "";
         conflictQueue.value = [];
-        importMissingNotice.value = null;
+        importMissingNotice.value = importView.value = null;
+    };
+    const clearForm = () => {
+        drafts.clear();
+        importText.value = "";
+        importFile.value = null;
+        setImportMode("new");
     };
     const cancelImport = () => {
         resetImport();
+        clearForm();
         showImportModal.value = false;
-        importText.value = "";
+    };
+    const editImport = () => {
+        resetImport();
+        focusImport();
     };
     const openImportModal = (format = "text") => {
         resetImport();
+        clearForm();
         importFormat.value = ["json", "share", "japanese"].includes(format) ? format : "text";
-        importText.value = "";
-        importFromForm.value = importIntoNewTab.value = true;
+        importFromForm.value = true;
         showImportModal.value = true;
     };
-    const invalidateImport = (message) => {
+    const invalidateImport = message => {
         resetImport();
+        setImportMode("new");
         importError.value = message;
+        focusImport();
     };
     const targetChanged = job => {
         const tab = activeTab();
         return job.tabId !== tab?.id || (editor?.activeDeckTabId && editor.activeDeckTabId.value !== job.tabId)
-            || (!job.newTab && (!tab || tab.readOnly || tab.locked || job.editSeq !== tab.editSeq
-                || job.revision !== tab.baseRevision || job.itemId !== tab.workspaceItemId || job.historyToken !== tab.historyToken));
+            || job.historyToken !== tab?.historyToken || job.tabSession !== tab?.sessionId
+            || (job.mode !== "new" && (importTabIssue.value || job.editSeq !== tab.editSeq
+                || job.revision !== tab.baseRevision || job.itemId !== tab.workspaceItemId
+                || (job.target && !editor.matchesTarget(job.target))));
     };
     const stillImporting = job => {
         if (!job || job !== importJob || !showImportModal.value) return false;
         if (!job.task.current()) { cancelImport(); return false; }
-        if (targetChanged(job) || !job.sourceCurrent()) {
+        if (targetChanged(job) || (job.options.sourceCurrent && !job.options.sourceCurrent())) {
             invalidateImport("來源或目標分頁已變更或被鎖定，請重新選擇。尚未加入任何卡片。");
             return false;
         }
         return true;
     };
-    onChange(showImportModal, visible => { if (!visible) resetImport(); });
+    onChange(showImportModal, (visible, previous, cleanup) => {
+        if (!visible) { resetImport(); clearForm(); return; }
+        fitImport();
+        for (const event of ["resize", "scroll"]) viewport?.addEventListener(event, fitImport);
+        cleanup?.(() => {
+            for (const event of ["resize", "scroll"]) viewport?.removeEventListener(event, fitImport);
+        });
+    });
+    Vue.onUnmounted?.(cancelImport);
     if (editor) onChange(() => {
         const tab = activeTab();
-        return [editor.activeDeckTabId?.value, tab?.id, tab?.editSeq, tab?.baseRevision,
-            tab?.workspaceItemId, tab?.historyToken, tab?.readOnly, tab?.locked];
-    }, () => stillImporting(importJob));
+        return [editor.activeDeckTabId?.value, tab?.id, tab?.editSeq, tab?.baseRevision, tab?.sessionId,
+            tab?.workspaceItemId, tab?.historyToken, tab?.readOnly, tab?.locked, tab?.hydrating, tab?.syncError?.status];
+    }, () => {
+        if (importJob) stillImporting(importJob);
+        else if (!importView.value && showImportModal.value && importMode.value !== "new") invalidateImport("目標分頁已變更，請重新選擇匯入位置。");
+    });
 
+    const targetLabel = job => job.mode === "new" ? "新分頁" : `${job.mode === "replace" ? "替換" : "加入"}「${job.targetName}」`;
+    const targetIssue = (job, payload) => {
+        if (job.mode === "new") return "";
+        const tab = activeTab(), extra = payload.meta.unresolved || [];
+        const replacing = job.mode === "replace";
+        const cards = replacing ? payload.cards : tab.deck.concat(payload.cards);
+        const unresolved = replacing ? extra : [...(tab.meta.unresolved || []), ...extra];
+        if (replacing && !extra.length && !tab.meta.unresolved?.length && cards.length === tab.deck.length &&
+            cards.every((card, i) => printingId(card) === printingId(tab.deck[i]))) return "印刷及次序與目前牌組相同。";
+        const issue = editor.checkDeckLimits?.(cards, { ...tab.meta, unresolved });
+        return issue ? `${issue}請改用新分頁匯入。` : "";
+    };
+    const useNewImportTab = () => {
+        const job = importJob, notice = importMissingNotice.value;
+        if (!stillImporting(job) || !notice) return;
+        job.mode = "new";
+        setImportMode("new");
+        notice.target = importView.value.target = targetLabel(job);
+        notice.blocked = false;
+        importError.value = "";
+        focusImport();
+    };
+    const beginWaiting = job => {
+        isImporting.value = true;
+        limitlessImporting.value = job.source === "limitless";
+        importView.value.slow = false;
+        job.slowTimer = setTimeout(() => {
+            if (stillImporting(job)) importView.value.slow = true;
+        }, 4000);
+        job.timeout = setTimeout(() => {
+            if (stillImporting(job)) failImport(job, new Error("等候逾時，未有匯入任何卡片。請檢查連線再試。"));
+        }, 60000);
+    };
+    // The codec cannot abort a face lookup. Bound each call to one server batch
+    // so cancelling also prevents subsequent requests under another account.
+    const hydrateImport = async (job, cards) => {
+        const hydrated = [];
+        let i = 0;
+        while (i < cards.length) {
+            const start = i, ids = new Set();
+            while (i < cards.length && (ids.size < 256 || ids.has(printingId(cards[i])))) ids.add(printingId(cards[i++]));
+            const batch = await codec.hydrate(cards.slice(start, i));
+            if (!stillImporting(job)) return;
+            hydrated.push(...batch);
+        }
+        return hydrated;
+    };
     const prepareReview = async (job, decoded) => {
         const { source, title, meta } = decoded;
         const warnings = (decoded.warnings || []).map(describe);
@@ -268,19 +402,31 @@ function useIOManager(deck, addToDeck, currentDeckName, workspaceAPI = null) {
         if (!total) throw new Error("來源沒有可匯入的卡片，未有建立分頁。");
         quantity(total);
         if (decoded.total != null && decoded.total !== total) throw new Error("來源張數不符，請重新載入。未有匯入任何卡片。");
-        let report;
+        if (typeof title !== "string" || !title.trim()) throw new Error("來源牌組名稱無效，請檢查原文。");
+        job.decoded = decoded;
+        importView.value.origin = decoded.origin || job.options.origin;
+        let report, retryCheck = false;
         if (codec) {
             importStatus.value = "正在核對印刷 ID 及標準賽規則…";
             const doc = codec.encode(cards, { ...meta, title });
             if (cards.length) {
                 let hydrated;
-                try { hydrated = await codec.hydrate(cards); }
-                catch (e) { warnings.push(`未能補齊卡面，保留原印刷 ID 待核：${errorText(e)}`); }
+                try { hydrated = await hydrateImport(job, cards); }
+                catch (e) {
+                    retryCheck = true;
+                    warnings.push(`未能補齊卡面，保留原印刷 ID 待核：${errorText(e)}`);
+                }
                 if (!stillImporting(job)) return;
                 if (hydrated) {
                     if (hydrated.length !== cards.length || cards.some((card, i) => printingId(card) !== printingId(hydrated[i]))) {
                         throw new Error("補齊卡面後印刷 ID 或張數不符，已停止匯入。");
                     }
+                    const renamed = new Set();
+                    cards.forEach((card, i) => {
+                        const id = printingId(card), name = cardName(card);
+                        if (name !== id && name !== cardName(hydrated[i])) renamed.add(`${name} → ${cardName(hydrated[i])}（${id}）`);
+                    });
+                    if (renamed.size) warnings.push(`卡名不同，已按印刷 ID 配對：${[...renamed].join("、")}`);
                     cards = hydrated;
                     const unknown = cards.filter(card => card.catalogMissing);
                     if (unknown.length) warnings.push(`卡庫未能確認 ${unknown.length} 張，保留原印刷 ID 待核：${[...new Set(unknown.map(printingId))].join("、")}`);
@@ -288,54 +434,111 @@ function useIOManager(deck, addToDeck, currentDeckName, workspaceAPI = null) {
             }
             report = await validateSnapshot(doc, warnings);
             if (!stillImporting(job)) return;
+            retryCheck ||= typeof report?.ok !== "boolean";
         }
         const lines = displayLines(cards);
+        let offset = 0;
+        for (const line of lines) {
+            const card = cards[offset];
+            line.image = importArt(card);
+            line.unverified = !!card.catalogMissing;
+            offset += line.qty;
+        }
+        job.report = report;
         job.payload = { source, title, cards, meta };
+        importError.value = targetIssue(job, job.payload);
         importMissingNotice.value = {
             title, source, lines, importedCount: cards.length, missing, missingCount, total,
-            target: job.newTab ? "新分頁" : `加入「${job.targetName}」`,
-            origin: decoded.origin, pendingConfirm: true, warnings, valid: report?.ok
+            target: targetLabel(job), previous: importTabCount.value, blocked: !!importError.value,
+            needsClear: !!(importTabCount.value && (missingCount || activeTab()?.meta?.unresolved?.length)),
+            origin: importView.value.origin, pendingConfirm: true, warnings, valid: !missingCount && report?.ok === true, retryCheck,
+            visibleLines: 60, visibleMissing: 20, visibleWarnings: 10
         };
-        isImporting.value = limitlessImporting.value = false;
+        stopWaiting(job);
+        focusImport();
     };
     const failImport = (job, error) => {
-        if (stillImporting(job)) invalidateImport(errorText(error));
+        if (!stillImporting(job)) return;
+        stopWaiting(job);
+        // Retire this identity, even when file.text(), the codec or fetch ignores abort.
+        importJob = { ...job, task: beginRequest("import"), payload: null };
+        importMissingNotice.value = null;
+        importError.value = error?.name === "TypeError" ? "未能讀取牌表。請檢查連線及資料格式，再試一次。" : errorText(error);
+        importView.value.failed = true;
+        focusImport();
     };
-    const stageImport = async (source, load, { form = false, sourceCurrent = () => true } = {}) => {
+    const retryImport = () => {
+        const job = importJob;
+        if (!stillImporting(job) || isImporting.value) return;
+        if (job.options.form && !importMissingNotice.value) return startImport(job.pendingFile);
+        if (importMissingNotice.value?.retryCheck) {
+            importMissingNotice.value = null;
+            job.payload = null;
+            importError.value = "";
+            beginWaiting(job);
+            focusImport();
+            return prepareReview(job, job.decoded).catch(error => failImport(job, error));
+        }
+        return stageImport(job.source, job.load, job.options);
+    };
+    const stageImport = async (source, load, options = {}) => {
         const tab = activeTab();
         resetImport();
-        importFromForm.value = form;
+        importFromForm.value = !!options.form;
+        if (!options.form) clearForm();
+        if (source === "public") setImportMode("new");
         showImportModal.value = true;
         const job = importJob = {
-            task: beginRequest("import", isImporting), source, sourceCurrent,
-            newTab: !form || source === "public" || importIntoNewTab.value,
-            tabId: tab?.id, revision: tab?.baseRevision, editSeq: tab?.editSeq,
-            itemId: tab?.workspaceItemId, targetName: importTargetName.value, historyToken: tab?.historyToken
+            task: beginRequest("import", isImporting), source, options, load, mode: importMode.value,
+            tabId: tab?.id, tabSession: tab?.sessionId, revision: tab?.baseRevision, editSeq: tab?.editSeq,
+            itemId: tab?.workspaceItemId, targetName: importTargetName.value, historyToken: tab?.historyToken,
+            target: editor?.captureTarget?.(), answered: []
         };
-        limitlessImporting.value = source === "limitless";
+        importView.value = { origin: options.origin, target: targetLabel(job), answered: 0 };
         importStatus.value = "正在讀取牌表…";
         if (!stillImporting(job)) return;
+        beginWaiting(job);
+        focusImport();
         try {
             if (!codec && (editor || !["japanese", "limitless"].includes(source))) throw new Error("未能載入牌組編碼器，請重新整理頁面。");
             const decoded = await load(job);
             if (stillImporting(job) && decoded) await prepareReview(job, decoded);
         } catch (e) { failImport(job, e); }
     };
+    const replaceImport = (job, payload) => {
+        const tab = activeTab();
+        if (!tab.meta.unresolved?.length && !payload.meta.unresolved?.length && editor.applyDeckDiff) {
+            return editor.applyDeckDiff(job.target, payload.cards, "替換匯入牌組");
+        }
+        // applyDeckDiff cannot replace unresolved rows. Both commands operate on
+        // the editor's draft; declining clearDeck or a failed append commits neither.
+        return editor.withTimelineBatch("替換匯入牌組", () => {
+            if (importTabCount.value && !editor.clearDeck()) return false;
+            return editor.appendInstances(job.tabId, payload.cards, payload.meta);
+        });
+    };
     const confirmImport = () => {
         const job = importJob;
-        if (!stillImporting(job) || !job.payload || isImporting.value) return false;
+        if (!stillImporting(job) || !job.payload || isImporting.value || importMissingNotice.value?.blocked) return false;
         // 在同步命令前取走工作，防止雙擊及切頁／editSeq 的同步 watcher 再次消費。
         importJob = null;
         const payload = job.payload;
         try {
-            const result = job.newTab ? workspaceAPI?.openImportedDeckTab?.(payload)
-                : editor?.appendInstances(job.tabId, payload.cards, payload.meta);
-            if (!result) throw new Error(job.newTab ? "無法建立新分頁。" : "未能整批加入。請檢查張數限制或返回改用新分頁。");
+            const result = job.mode === "new" ? workspaceAPI?.openImportedDeckTab?.(payload)
+                : job.mode === "replace" ? replaceImport(job, payload) : editor?.appendInstances(job.tabId, payload.cards, payload.meta);
+            if (!result) throw new Error(job.mode === "new" ? "無法建立新分頁。" : job.mode === "replace"
+                ? "未有替換，原牌組不變。可再確認或改用新分頁。" : "未能整批加入。請檢查張數限制或返回改用新分頁。");
         } catch (e) {
             importJob = job;
-            importError.value = errorText(e);
+            if (stillImporting(job)) {
+                importError.value = errorText(e);
+                focusImport();
+            }
             return false;
         }
+        // The import is committed. Reuse the preview verdict only for the
+        // matching printings; never retry an edit because a hint is unavailable.
+        if (job.report) editor?.acceptFormatReport?.(payload.cards, job.report);
         cancelImport();
         if (job.source === "limitless") showLimitlessDeckLibrary.value = false;
         if (job.source === "public") showDeckLibrary.value = false;
@@ -350,24 +553,46 @@ function useIOManager(deck, addToDeck, currentDeckName, workspaceAPI = null) {
         if (/^en:/i.test(id)) return "EN";
         return "TW";
     };
+    // Keep existing search results usable. The new review thumbnails are
+    // local only; no third-party fallback is attempted on either screen.
+    const importArt = (card, search = false) => {
+        const url = card?.image_url;
+        if (typeof url !== "string") return "";
+        if (search && /^https:\/\//i.test(url)) return url;
+        return /^(?:\/(?![\\/])|data:image\/|blob:)/i.test(url) ? url : "";
+    };
+    const importLimit = 4 * 1024 * 1024;
+    const checkInput = text => {
+        if (text.length > importLimit || (typeof TextEncoder === "function" && new TextEncoder().encode(text).length > importLimit)) {
+            throw new Error("檔案或文字不可大於 4 MB。請分批匯入。");
+        }
+        if (!text.trim()) throw new Error("請輸入牌表，或選擇有內容的檔案。");
+        if (/[\0\uD800-\uDFFF]/u.test(text)) throw new Error("文字編碼有誤，請使用 UTF-8。");
+    };
     const parseTextLine = line => {
+        if (line.length > 2048) throw new Error("單行過長。請確認每行只有一款卡。");
+        // 只轉換張數的全形數字，保留原卡名與大小寫敏感的印刷 ID。
+        line = line.replace(/(\s)([０-９]+)(?=\s*張?$)/u, (_, space, n) => space + n.normalize("NFKC"));
         const exact = line.match(/^(.+?)\s+\[(TW|JP|EN|PROV)\|([^\]\s]+)\]\s+(\d+)\s*張?$/i);
         if (exact) {
             let id;
             try { id = decodeURIComponent(exact[3]); } catch { throw new Error(`無效的印刷 ID：${line}`); }
-            if (!id.trim() || id.trim() !== id || printingRegion(id) !== exact[2].toUpperCase()) {
+            if (!id.trim() || id.trim() !== id || /[\x00-\x1f\x7f]/.test(id) || printingRegion(id) !== exact[2].toUpperCase()) {
                 throw new Error(`語言與印刷 ID 不符：${line}`);
             }
             return { name: exact[1], printingId: id, qty: quantity(exact[4]) };
         }
         const pending = line.match(/^(.+?)\s+\[未解\]\s+(\d+)\s*張?$/);
         if (pending) return { name: pending[1], qty: quantity(pending[2]), pending: true };
-        if (/\[[^\]]*\||\[未解\]/.test(line)) throw new Error(`精確文字格式不正確：${line}`);
+        if (/\[[^\]]*\||\[(?:TW|JP|EN|PROV|未解)(?:\s|\]|$)/i.test(line)) throw new Error("精確文字格式不正確。請保留完整的 [語言|印刷 ID] 及張數。");
         if (/^(?:Pok[eé]mon|Trainers?|Energy|Total Cards)\s*:/i.test(line) || /^\d+\s+/.test(line)) {
             throw new Error("暫不支援 PTCG Live 或數量在前的文字。請改用 DeckV2 JSON 或「卡名 2張」，不會以末尾卡號猜測數量。");
         }
-        if (/\s+[+-]\d+\s*張?$|\s+\d+[.,]\d+\s*張?$/.test(line)) throw new Error(`張數不正確：${line}`);
+        if (/^\d+\s*張?$|\s[+\-−×x]\s*\d+\s*張?$|\s\d+(?:[.,/]|[eE][+-]?)\d+\s*張?$|\s\d+\s+\d+張$/.test(line)) {
+            throw new Error("張數不正確，請用「卡名 2張」。");
+        }
         const match = line.match(/^(.+?)\s+(\d+)\s*張?$/);
+        if (!match && /張$/.test(line)) throw new Error("卡名與張數之間請留空格，例如「皮卡丘 2張」。");
         const name = match ? match[1].trim() : line;
         const qty = match ? quantity(match[2]) : 1;
         // 舊版括號可能是圖片檔名。只當作完整 ID 待核，絕不 includes 或退回同名首張。
@@ -387,57 +612,106 @@ function useIOManager(deck, addToDeck, currentDeckName, workspaceAPI = null) {
         const title = `文字匯入 ${new Date().toLocaleDateString("zh-HK")}`;
         const decoded = codec.decode({ schemaVersion: 2, title, format: "standard", lines, unresolved, sourceRef: { source: "text" } });
         const warnings = [];
+        for (const { item } of job.answered) {
+            const row = job.rows[item.index];
+            if (row.printingId && row.name !== item.name) warnings.push(`第 ${item.lineNumber} 行已改選相近卡名：${item.name} → ${row.name} × ${row.qty}`);
+        }
         if (job.rows.some(row => row.legacy)) warnings.push("舊版括號可能是檔名，僅按完整 ID 核對。請檢查卡名及待核印刷。");
         return { ...decoded, source: "scratch", title, warnings, total: sumQty(job.rows) };
     };
     const readText = async (job, text) => {
-        const rows = text.split(/\r?\n/).map(line => line.trim()).filter(Boolean);
-        if (rows.length > 10000) throw new Error("行數過多。請分批匯入。");
-        job.rows = rows.map(parseTextLine);
+        const names = new Set();
+        job.rows = [];
+        let lineNumber = 0;
+        for (const value of text.split(/\r\n?|\n/, 10001)) {
+            if (++lineNumber > 10000) throw new Error("超過 10,000 行，請分批匯入。");
+            const line = value.trim();
+            if (!line) continue;
+            try {
+                const row = parseTextLine(line);
+                if (!row.printingId && !row.pending) {
+                    if (row.name.length > 256) throw new Error("搜尋的卡名過長。請改用精確文字。");
+                    names.add(row.name);
+                }
+                job.rows.push({ ...row, lineNumber });
+            } catch (e) { throw new Error(`第 ${lineNumber} 行：${errorText(e)}`); }
+        }
         quantity(sumQty(job.rows));
+        if (names.size > 128) throw new Error("每次可搜尋 128 個不同卡名。請分批匯入，或改用包含印刷 ID 的文字或 JSON。");
         const searches = new Map(), conflicts = [];
         for (const [index, row] of job.rows.entries()) {
             if (row.printingId || row.pending) continue;
-            importStatus.value = `搜尋 ${index + 1} / ${rows.length}：${row.name}`;
             if (!searches.has(row.name)) {
+                importStatus.value = `搜尋 ${searches.size + 1} / ${names.size}：${row.name}`;
                 const results = await request(`/api/search?q=${encodeURIComponent(row.name)}`, job.task.signal);
                 if (!stillImporting(job)) return;
                 const distinct = new Map();
                 for (const card of asArray(results)) {
-                    if (printingId(card)) distinct.set(printingId(card), card);
+                    if (!printingId(card) || !(card.name || card.card_name) || card.missing) throw new Error(`「${row.name}」的搜尋結果缺少卡名或印刷 ID，請重試。`);
+                    distinct.set(printingId(card), card);
                 }
-                searches.set(row.name, [...distinct.values()]);
+                const matches = [...distinct.values()];
+                const exact = matches.filter(card => cardName(card) === row.name);
+                // /api/search caps the catalogue at 50. A single exact match at
+                // that boundary is not proof there is only one printing.
+                searches.set(row.name, { matches: exact.length ? exact : matches, similar: !exact.length, limited: results.length >= 50 });
             }
-            const matches = searches.get(row.name);
-            const exact = matches.filter(card => cardName(card) === row.name);
-            if (exact.length === 1) row.printingId = printingId(exact[0]);
-            else if (!matches.length) row.reason = "找不到相符的印刷";
-            else conflicts.push({ index, name: row.name, count: row.qty, matches: exact.length ? exact : matches });
+            const found = searches.get(row.name);
+            if (!found.similar && !found.limited && found.matches.length === 1) row.printingId = printingId(found.matches[0]);
+            else if (!found.matches.length) row.reason = "找不到相符的印刷";
+            else conflicts.push({ index, lineNumber: row.lineNumber, name: row.name, count: row.qty, ...found });
         }
         // 所有搜尋完成後才公開衝突，避免中途清空佇列就提早提交。
         if (!conflicts.length) return decodeTextRows(job);
         conflictQueue.value = conflicts;
-        isImporting.value = false;
+        stopWaiting(job);
+        focusImport();
+    };
+    const previousConflict = () => {
+        const job = importJob;
+        if (!stillImporting(job) || isImporting.value || !job.answered.length) return;
+        const { item, original } = job.answered.pop();
+        job.rows[item.index] = original;
+        job.payload = null;
+        importError.value = "";
+        importMissingNotice.value = null;
+        importView.value.answered = job.answered.length;
+        conflictQueue.value.unshift(item);
+        focusImport();
     };
     const resolveConflict = async (item, card) => {
         const job = importJob;
         if (!stillImporting(job) || isImporting.value || !item || item !== conflictQueue.value[0]) return;
         const row = job.rows[item.index];
-        if (card) {
-            const choice = item.matches.find(match => printingId(match) === printingId(card));
-            if (!choice) return;
+        const choice = card && item.matches.find(match => printingId(match) === printingId(card));
+        if (card && !choice) return;
+        job.answered.push({ item, original: { ...row } });
+        importView.value.answered = job.answered.length;
+        if (choice) {
             row.printingId = printingId(choice);
             row.name = cardName(choice);
         } else row.reason = "未選擇印刷";
         conflictQueue.value.shift();
+        focusImport();
         if (!conflictQueue.value.length) {
-            isImporting.value = true;
+            beginWaiting(job);
             try { await prepareReview(job, decodeTextRows(job)); }
             catch (e) { failImport(job, e); }
         }
     };
     const skipConflict = () => resolveConflict(conflictQueue.value[0], null);
     const decodeDocument = raw => {
+        const lines = Array.isArray(raw) ? raw : raw?.lines;
+        const pending = raw?.unresolved;
+        if (Array.isArray(lines)) {
+            if (lines.length + (Array.isArray(pending) ? pending.length : 0) > 10000) throw new Error("牌表超過 10,000 行，請分批匯入。");
+            for (const [i, row] of lines.entries()) {
+                const id = printingId(row) || printingId(row?.card);
+                if (id.length > 1024 || /[\x00-\x1f\x7f]/.test(id) || row?.name?.length > 1024 || row?.card_name?.length > 1024) {
+                    throw new Error(`第 ${i + 1} 行：卡名或印刷 ID 過長或含有無效字元。`);
+                }
+            }
+        }
         const decoded = codec.decode(raw);
         // 舊檔可能在未解行帶空的欄位。非空 ID 應由 codec 拒絕，不把空欄當作印刷。
         for (const row of decoded.meta.unresolved) {
@@ -449,38 +723,80 @@ function useIOManager(deck, addToDeck, currentDeckName, workspaceAPI = null) {
         }));
         return decoded;
     };
+    // Native JSON.parse silently keeps the *last* duplicate key. Check the
+    // original tokens as well, before a duplicate qty/printingId can disappear.
     const readJSON = text => {
         let raw;
-        try { raw = JSON.parse(text.trim()); } catch { throw new Error("JSON 格式不正確。請檢查檔案或貼上的內容。"); }
+        try { raw = JSON.parse(text); }
+        catch { throw new Error("JSON 格式不正確。請檢查檔案或貼上的內容。"); }
+        const stack = [];
+        for (const [token] of text.matchAll(/"(?:[^"\\]|\\.)*"\s*:?|[{}\[\]]|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?/g)) {
+            if (token === "{" || token === "[") {
+                if (stack.length >= 64) throw new Error("JSON 結構太深，請改用 DeckV2 牌表。");
+                stack.push(new Set());
+            } else if (token === "}" || token === "]") stack.pop();
+            else if (token.startsWith('"')) {
+                const key = token.endsWith(":");
+                const value = JSON.parse(key ? token.slice(0, -1) : token);
+                if (/[\0\uD800-\uDFFF]/u.test(value)) throw new Error("JSON 含有無效字元。");
+                if (key) {
+                    if (stack.at(-1).has(value)) throw new Error(`JSON 欄位重複：${value.slice(0, 64)}。請核對原檔。`);
+                    stack.at(-1).add(value);
+                }
+            } else if (!Number.isFinite(Number(token))) throw new Error("JSON 數值過大。");
+        }
         const decoded = decodeDocument(raw);
-        return { ...decoded, title: decoded.title || "JSON 匯入", source: "scratch", origin: "JSON 牌表" };
+        return { ...decoded, title: decoded.title || "JSON 匯入", source: "scratch" };
+    };
+    const importOrigin = format => {
+        if (!importFileLabel.value) return format === "json" ? "貼上的 JSON" : "貼上的文字";
+        return `${format === "json" ? "JSON 檔案" : "文字檔案"} · ${importFileLabel.value}`;
     };
     const startImport = file => {
         if (isImporting.value || importMissingNotice.value || conflictQueue.value.length) return;
-        const input = importText.value.trim();
         const fromFile = typeof file?.text === "function";
+        if (fromFile) {
+            // Never retry a failed file selection with the previous file's data.
+            importText.value = "";
+            importFile.value = { name: file.name || "所選檔案", text: null };
+        }
+        const input = importText.value;
         let format = importFormat.value;
-        if (format === "text" && /^(?:\{|\[\s*(?:\{|\]))/.test(input)) format = "json";
-        if (format === "share") return loadPublicDeck(input, { form: true });
-        if (format === "japanese") return loadJpDeck(input, { form: true });
+        if (format === "share") return loadPublicDeck(input.trim(), { form: true });
+        if (format === "japanese") return loadJpDeck(input.trim(), { form: true });
         return stageImport(format, async job => {
+            let text = input;
             if (fromFile) {
-                if (file.size > 4 * 1024 * 1024) throw new Error("JSON 檔案不可大於 4 MB。");
-                const text = await file.text();
+                job.pendingFile = file;
+                if (file.size > importLimit) throw new Error("檔案不可大於 4 MB。請分批匯入。");
+                if (file.name && !/\.(txt|json)$/i.test(file.name) && !["text/plain", "application/json"].includes(file.type)) {
+                    throw new Error("請選擇 UTF-8 文字檔（.txt）或 JSON 檔（.json）。");
+                }
+                try {
+                    text = file.arrayBuffer && typeof TextDecoder === "function"
+                        ? new TextDecoder("utf-8", { fatal: true }).decode(await file.arrayBuffer()) : await file.text();
+                } catch { throw new Error("未能讀取檔案。請確認檔案仍可讀取，並使用 UTF-8 編碼。"); }
                 if (!stillImporting(job)) return;
-                importText.value = text;
-                return readJSON(text);
+                job.pendingFile = null;
+                importText.value = importFile.value.text = text;
             }
-            if (!input) throw new Error("請輸入牌表。");
-            return format === "json" ? readJSON(input) : readText(job, input);
-        }, { form: true });
+            checkInput(text);
+            if (format === "text" && /^\s*(?:\{|\[\s*(?:\{|\]|$|["\d]))/.test(text)) format = "json";
+            importView.value.origin = job.options.origin = importOrigin(format);
+            return format === "json" ? readJSON(text.trim()) : readText(job, text);
+        }, { form: true, origin: importOrigin(format) });
     };
     const importJSONFile = event => {
         const file = event.target.files?.[0];
-        if (!file) return;
+        if (!file || event.target.isConnected === false || isImporting.value || importMissingNotice.value || conflictQueue.value.length) return;
         event.target.value = "";
-        importFormat.value = "json";
+        if (importFormat.value !== "json" && (/\.json$/i.test(file.name) || file.type === "application/json")) changeImportFormat("json");
         return startImport(file);
+    };
+    const updateImportText = () => {
+        if (importView.value?.failed) resetImport();
+        importError.value = "";
+        if (importFile.value?.text == null || !importText.value) importFile.value = null;
     };
 
     const openJpPreview = (imgUrl) => {
@@ -497,9 +813,13 @@ function useIOManager(deck, addToDeck, currentDeckName, workspaceAPI = null) {
 
     // 日碼和 Limitless 現行 API 回逐張實例；只有明確的數量行才用 lines 模式。
     const externalDeck = (data, source, ref, title, origin, total) => {
+        if (data.read_only || data.raw_content != null) throw new Error("這份牌表只可讀取，不能匯入。");
+        if (total != null && data.total_count != null && total !== data.total_count) throw new Error("來源張數不符，請重新載入。");
+        total ??= data.total_count;
         const missing = asArray(data.missing_cards ?? data.missing ?? []).map(missingLine);
         let rows = asArray(data.deck);
-        if (rows.some(row => !row || typeof row !== "object" || Array.isArray(row))) throw new Error("牌表行格式錯誤。");
+        if (rows.length + missing.length > 10000) throw new Error("牌表超過 10,000 行，請分批匯入。");
+        if (rows.some(row => !row || typeof row !== "object" || Array.isArray(row) || row.missing)) throw new Error("牌表行格式錯誤。");
         const hasQty = row => ["count", "qty", "quantity"].some(key => key in row);
         const lines = rows.length > 0 && rows.every(hasQty);
         if (!lines && rows.some(hasQty)) throw new Error("牌表混合了數量行和逐張記錄，無法確認張數。");
@@ -554,11 +874,18 @@ function useIOManager(deck, addToDeck, currentDeckName, workspaceAPI = null) {
         if (!/^[a-z0-9]{6}$/i.test(id) && !(listed && publicDecks.value.some(item => item.id === id))) {
             throw new Error("分享碼必須是完整六位英文字母或數字。");
         }
+        const entry = listed && publicDecks.value.find(row => row.id === id);
+        if (listed && !entry) throw new Error("牌組已不在清單內，請重新載入。");
+        importView.value.origin = `分享碼 ${id}`;
         const data = await request(`/api/deck/${encodeURIComponent(id)}`, job.task.signal);
         if (!stillImporting(job)) return;
         if (data.read_only || data.raw_content != null) throw new Error(`這份分享只可讀取，不能匯入（${data.classification || "內容待核"}）。`);
         if (data.id && data.id !== id && (!/^[a-z0-9]{6}$/i.test(id) || data.id.toUpperCase() !== id.toUpperCase())) {
             throw new Error("回應的分享碼不符。");
+        }
+        if (entry && (data.is_public === false || (entry.release_id && entry.release_id !== data.release_id) ||
+            (entry.count != null && data.card_count != null && data.card_count !== entry.count))) {
+            throw new Error("分享版本、張數或公開狀態已變更。請重新載入清單後核對。");
         }
         const decoded = decodeDocument(data.document ?? data.deck);
         const sourceRef = { source: "public", deck_id: data.id || id, release_id: data.release_id,
@@ -586,9 +913,17 @@ function useIOManager(deck, addToDeck, currentDeckName, workspaceAPI = null) {
         jpError.value = "";
         try {
             const params = new URLSearchParams({ q: jpDeckSearchQuery.value.trim(), page, sort: jpDeckSortMode.value });
+            const region = jpDeckSource.value;
+            if (region) params.set("source", region);
             const data = await request(`/api/decks/japanese/list?${params}`, task.signal);
             if (!task.current()) return;
-            jpDecks.value = asArray(data.decks);
+            const rows = asArray(data.decks);
+            if ((data.source ?? "") !== region || (region && rows.some(row => row.source !== region))) {
+                throw new Error("回應的賽事地區不符。請重新載入或選擇全部地區。");
+            }
+            jpServerRegions.value = Object.hasOwn(data, 'source');
+            jpDeckLatestDates.value = data.latest_dates || null;
+            jpDecks.value = rows;
             jpDeckPage.value = data.page || 1;
             jpDeckTotalPages.value = data.pages || 1;
             jpSuggestion.value = data.suggestion || null;
@@ -600,11 +935,17 @@ function useIOManager(deck, addToDeck, currentDeckName, workspaceAPI = null) {
     const nextJpPage = () => { if (jpDeckPage.value < jpDeckTotalPages.value) searchJpDecks(jpDeckPage.value + 1); };
     const loadJpDeck = (input, { form = false } = {}) => stageImport("japanese", async job => {
         const code = String(input ?? "").trim();
+        if (code.length > 128) throw new Error("日本牌組碼過長。請只輸入牌組碼，不要貼上網址。");
         if (!/^[a-zA-Z0-9_-]+$/.test(code)) throw new Error("請輸入日本牌組碼（英文字母、數字、- 或 _），不要貼上網址。");
+        importView.value.origin = `奶爸牌組碼 ${code}`;
         const data = await request(`/api/decks/japanese/${encodeURIComponent(code)}`, job.task.signal);
         if (!stillImporting(job)) return;
         if (data.code && data.code !== code) throw new Error("回應的日本牌組碼不符。");
-        return externalDeck(data, "japanese", { code }, data.name || `日本牌組 ${code}`, `日本牌組碼 ${code} → 中文`, data.total_count);
+        const region = data.source === 'jp' ? '日本' : data.source === 'en' ? '國際' : '地區未標明';
+        const provenance = { code };
+        if (['jp','en'].includes(data.source)) provenance.region = data.source;
+        if (/^\d{4}-\d{2}-\d{2}$/.test(data.date || '')) provenance.eventDate = data.date;
+        return externalDeck(data, "japanese", provenance, data.name || `奶爸牌組 ${code}`, `奶爸 · ${region} · ${code} → 中文`, data.total_count);
     }, { form });
     onChange(showJpDeckLibrary, visible => {
         if (visible) return;
@@ -614,9 +955,12 @@ function useIOManager(deck, addToDeck, currentDeckName, workspaceAPI = null) {
         currentJpPreviewImage.value = "";
     });
 
+    // Keep in sync with the single-column event view in events.css. On a
+    // small screen the other panes are invisible and cost visitor quota.
+    const singleEventPane = () => !!globalThis.matchMedia?.('(max-width: 1060px)')?.matches;
     const openLimitlessDeckLibrary = async () => {
         showLimitlessDeckLibrary.value = true;
-        await Promise.all([searchLimitlessTournaments(1), loadLimitlessField()]);
+        await Promise.all([searchLimitlessTournaments(1), singleEventPane() ? null : loadLimitlessField()]);
     };
     const loadLimitlessField = async () => {
         const task = beginRequest("field", limitlessFieldLoading);
@@ -679,6 +1023,7 @@ function useIOManager(deck, addToDeck, currentDeckName, workspaceAPI = null) {
         ["detail", "cards", "combo"].forEach(cancelRequest);
         if (importJob?.source === "limitless") cancelImport();
         selectedLimitlessDeck.value = selectedLimitlessEntry.value = selectedLimitlessCombo.value = null;
+        limitlessComboError.value = "";
         limitlessError.value = "";
     };
     const clearTournament = () => {
@@ -698,10 +1043,15 @@ function useIOManager(deck, addToDeck, currentDeckName, workspaceAPI = null) {
         if (visible) return;
         clearTournaments();
         cancelRequest("field");
+        fieldError.value = "";
+        limitlessField.value = null;
+        limitlessBriefs.value = [];
         closeBriefEditor();
     });
     const setLimitlessMobileTab = tab => {
         if (["field", "tournaments", "decks", "detail"].includes(tab)) limitlessMobileTab.value = tab;
+        if (tab === 'field' && showLimitlessDeckLibrary.value && !limitlessField.value &&
+            !limitlessFieldLoading.value && !fieldError.value) return loadLimitlessField();
     };
     const searchLimitlessTournaments = async (page = 1) => {
         clearTournaments();
@@ -715,13 +1065,15 @@ function useIOManager(deck, addToDeck, currentDeckName, workspaceAPI = null) {
             limitlessTournamentPage.value = data.page || 1;
             limitlessTournamentTotalPages.value = data.pages || 1;
             task.finish();
-            if (limitlessTournaments.value.length) await openLimitlessTournament(limitlessTournaments.value[0].tournament_id);
+            if (!singleEventPane() && limitlessTournaments.value.length && limitlessMobileTab.value !== 'field') {
+                await openLimitlessTournament(limitlessTournaments.value[0].tournament_id);
+            }
         } catch (e) {
             if (task.current()) limitlessError.value = errorText(e);
         } finally { task.finish(); }
     };
     const searchLimitlessDecks = (page = 1) => searchLimitlessTournaments(page);
-    const openLimitlessTournament = async tournamentId => {
+    const openLimitlessTournament = async (tournamentId, { fromList = false } = {}) => {
         clearTournament();
         const task = beginRequest("players", limitlessDecksLoading);
         try {
@@ -738,7 +1090,7 @@ function useIOManager(deck, addToDeck, currentDeckName, workspaceAPI = null) {
             limitlessDecks.value = decks;
             if (limitlessMobileTab.value !== "field") limitlessMobileTab.value = "decks";
             task.finish();
-            if (decks.length) await openLimitlessDeck(decks[0]);
+            if (decks.length && !(fromList && singleEventPane())) await openLimitlessDeck(decks[0]);
         } catch (e) {
             if (task.current()) limitlessError.value = errorText(e);
         } finally { task.finish(); }
@@ -761,17 +1113,28 @@ function useIOManager(deck, addToDeck, currentDeckName, workspaceAPI = null) {
             && (count.card_kinds == null || count.card_kinds > 0));
     };
     const loadLimitlessCombo = async detail => {
-        const task = beginRequest("combo");
+        if (!detail || detail !== selectedLimitlessDeck.value) return;
+        const task = beginRequest("combo", limitlessComboLoading);
+        limitlessComboError.value = "";
         const deckId = detail.deck.deck_id;
         try {
             const data = await request(`/api/limitless-decks/${encodeURIComponent(deckId)}/combo`, task.signal);
-            if (!task.current() || detail !== selectedLimitlessDeck.value || !data.combo || (data.deck_id && data.deck_id !== deckId)) return;
+            if (!task.current() || detail !== selectedLimitlessDeck.value) return;
+            if (data.deck_id && data.deck_id !== deckId) throw new Error('牌組編號不符。');
+            if (!data.combo) return;
+            if (!data.combo.combo_key) throw new Error('組合編號不符。');
             selectedLimitlessCombo.value = data.combo;
             Object.assign(detail.deck, { combo_label_zh: data.combo.label_zh, combo_label: data.combo.label, combo_key: data.combo.combo_key });
-        } catch {
-            // 組合推斷可以不存在；不能阻礙牌表載入或沿用上一副的標籤。
-            if (task.current()) selectedLimitlessCombo.value = null;
+        } catch (e) {
+            // No inferred combo (404) is normal. Retry a failed lookup separately
+            // without replacing a usable list or cancelling an import.
+            if (!task.current() || detail !== selectedLimitlessDeck.value) return;
+            selectedLimitlessCombo.value = null;
+            if (e.status !== 404) limitlessComboError.value = '未能載入組合分析。';
         } finally { task.finish(); }
+    };
+    const retryLimitlessCombo = () => {
+        if (limitlessComboError.value && !limitlessComboLoading.value) return loadLimitlessCombo(selectedLimitlessDeck.value);
     };
     let settingVersion = false;
     const selectVersion = (lang, mode) => {
@@ -872,6 +1235,13 @@ function useIOManager(deck, addToDeck, currentDeckName, workspaceAPI = null) {
             if (!stillImporting(job)) return;
             const mismatch = row => (row.entry_id && row.entry_id !== ref.entry_id) || (row.deck_id && row.deck_id !== ref.deck_id)
                 || (row.mode && row.mode !== mode) || (row.language && row.language !== "tw");
+            // Two players can use the same list. Its occurrence number may have
+            // been reassigned in a more recent tournament snapshot.
+            if (data.entry && (data.entry.tournament_id !== ref.tournament_id ||
+                (data.entry.player_name || '') !== (ref.player || '') ||
+                (data.entry.placement ?? null) !== (ref.placement ?? null))) {
+                throw new Error('賽事排名已更新，請重新選擇選手。');
+            }
             if (mismatch(data) || asArray(data.deck).some(mismatch)) {
                 throw new Error("匯入來源與所選牌組不符，請重新載入。");
             }
@@ -920,6 +1290,7 @@ function useIOManager(deck, addToDeck, currentDeckName, workspaceAPI = null) {
         if (deckSheet.value?.url) {
             URL.revokeObjectURL(deckSheet.value.url);
             deckSheet.value.url = "";
+            deckSheet.value.blob = null;
         }
     };
     const showLiveModal = ref(false);
@@ -951,16 +1322,23 @@ function useIOManager(deck, addToDeck, currentDeckName, workspaceAPI = null) {
         onChange(visible, show => { if (!show && output?.kind === kind) closeOutput(); });
     }
     const outputCurrent = snap => !!snap && snap === output && snap.task.current() && outputs[snap.kind].value;
-    const openOutput = async kind => {
+    const openOutput = async (kind, snapshot = null) => {
         closeOutput();
         outputs[kind].value = true;
         const snap = output = { kind, task: beginRequest("output") };
         try {
             if (!codec) throw new Error("未能載入牌組編碼器，請重新整理頁面。");
-            const tab = activeTab();
-            if (tab?.readOnly) throw new Error("這份牌表只可讀取，請先核對原始內容。");
-            snap.cards = copy(deck.value);
-            snap.doc = codec.encode(snap.cards, { ...tab?.meta, title: currentDeckName.value || "未命名牌組" });
+            if (snapshot) {
+                // Switching formats must not silently export a newer edit or a different tab.
+                snap.cards = snapshot.cards;
+                snap.doc = snapshot.doc;
+            } else {
+                const tab = activeTab();
+                if (tab?.locked || tab?.hydrating) throw new Error("牌組仍在載入或處理中，請稍後重試。");
+                if (tab?.readOnly) throw new Error("這份牌表只可讀取，請先核對原始內容。");
+                snap.cards = copy(deck.value);
+                snap.doc = codec.encode(snap.cards, { ...tab?.meta, title: currentDeckName.value || "未命名牌組" });
+            }
             const missing = sumQty(snap.doc.unresolved);
             const total = snap.cards.length + missing;
             if (!total) throw new Error("牌組是空的。");
@@ -1021,13 +1399,15 @@ function useIOManager(deck, addToDeck, currentDeckName, workspaceAPI = null) {
         link.click();
     };
     const downloadDeckJSON = () => {
-        if (!outputCurrent(output) || !ioOutput.value || output.kind !== "text") return;
+        if (!outputCurrent(output) || !ioOutput.value || output.kind !== "text") return false;
+        outputError.value = "";
         try {
             const doc = output.doc;
             const url = URL.createObjectURL(new Blob([JSON.stringify(doc, null, 2)], { type: "application/json" }));
             try { download(url, `${doc.title.replace(/[\\/:*?"<>|]/g, "_")}.json`); }
             finally { setTimeout(() => URL.revokeObjectURL(url), 1000); }
-        } catch { outputError.value = "未能下載 JSON，請檢查瀏覽器的下載權限。"; }
+            return true;
+        } catch { outputError.value = "未能下載 JSON，請檢查瀏覽器的下載權限。"; return false; }
     };
 
     // PTCG Live 的 unresolved 是「行數」而非張數；以輸入及實際輸出張數核對。
@@ -1062,7 +1442,8 @@ function useIOManager(deck, addToDeck, currentDeckName, workspaceAPI = null) {
             throw new Error("Live 轉換的輸入和輸出張數不符，不可複製。");
         }
         const missing = asArray(data.unresolved ?? data.not_found ?? []);
-        if ((!apiMissing && missing.length) || (stats.unresolved_cards != null && stats.unresolved_cards !== apiMissing)) {
+        if ((!apiMissing && missing.length) || [stats.unresolved_cards, data.unresolved_cards]
+                .some(count => count != null && count !== apiMissing)) {
             throw new Error("Live 未解統計與張數不符，不可複製。");
         }
         if (missing.every(row => typeof row === "object") && (data.unresolved || missing.length)) {
@@ -1104,8 +1485,8 @@ function useIOManager(deck, addToDeck, currentDeckName, workspaceAPI = null) {
         liveDeckString.value = exported ? text : "";
         if (!exported) outputMessage.value = data.message || "沒有可轉換的卡片，不能複製。";
     };
-    const openLiveModal = async () => {
-        const pending = openOutput("live");
+    const convertLive = async snapshot => {
+        const pending = openOutput("live", snapshot);
         isConverting.value = true;
         const snap = output;
         try {
@@ -1120,6 +1501,12 @@ function useIOManager(deck, addToDeck, currentDeckName, workspaceAPI = null) {
         } finally { if (outputCurrent(snap)) isConverting.value = false; }
     };
 
+    const openLiveModal = () => convertLive(null);
+    const switchOutput = kind => {
+        if (!outputCurrent(output) || !ioOutput.value || kind === output.kind || generating.value) return;
+        if (kind === 'live') return convertLive(output);
+        if (kind === 'text' || kind === 'print') return openOutput(kind, output);
+    };
     const openPrintModal = () => openOutput("print");
 
     // 牌表按印刷（不是名稱、規則或圖片網址）合計。類內沿用快照的首次出現次序。
@@ -1175,7 +1562,7 @@ function useIOManager(deck, addToDeck, currentDeckName, workspaceAPI = null) {
         });
         const name = snap.doc.title.replace(/[\\/:*?"<>|\x00-\x1f]/g, "_").trim().slice(0, 60);
         deckSheet.value = {
-            lines, unresolved: copy(snap.doc.unresolved), missing: [], done: null, url: "",
+            lines, unresolved: copy(snap.doc.unresolved), missing: [], done: null, url: "", blob: null,
             summary: sheetGroups.flatMap((label, i) => counts[i] ? [`${label} ${counts[i]} 張`] : []).join(" · "),
             filename: `${name || "牌組"}_牌表_${rows.length}款_${snap.cards.length}張.png`
         };
@@ -1319,6 +1706,9 @@ function useIOManager(deck, addToDeck, currentDeckName, workspaceAPI = null) {
             }
             sheet.width = width;
             sheet.height = height;
+            // The synchronous URL watcher can share the verified file as-is,
+            // without allocating a second full-size canvas on mobile.
+            sheet.blob = blob;
             sheet.url = url;
             url = null;
         } finally {
@@ -1606,6 +1996,9 @@ function useIOManager(deck, addToDeck, currentDeckName, workspaceAPI = null) {
         publicError.value = jpError.value = fieldError.value = "";
         limitlessDeckSearchQuery.value = limitlessDeckRegion.value = limitlessDeckFormat.value = "";
         jpDeckSortMode.value = "match_count";
+        jpDeckSource.value = "";
+        jpDeckLatestDates.value = null;
+        jpServerRegions.value = false;
         limitlessDeckSortMode.value = "date";
         jpDeckPage.value = jpDeckTotalPages.value = limitlessTournamentPage.value = limitlessTournamentTotalPages.value = 1;
         limitlessLang.value = "tw";
@@ -1615,13 +2008,15 @@ function useIOManager(deck, addToDeck, currentDeckName, workspaceAPI = null) {
     };
     if (workspaceAPI?.getSessionId) onChange(sessionId, resetIOSession);
 
-    return {
+    const api = {
         resetIOSession, showImportModal, importText, importFormat, importTargetName, importFromForm,
         isImporting, importStatus, importError, conflictQueue, notFoundList, importIntoNewTab,
         openImportModal, startImport, importJSONFile, resolveConflict, skipConflict, importPrintingId: printingId,
-        cancelImport, confirmImport, editImport: resetImport, importMissingNotice,
+        cancelImport, confirmImport, editImport, importMissingNotice,
+        importView, importFileLabel, importTabCount, importTabIssue, importViewport, importMode, importArt,
+        setImportMode, changeImportFormat, updateImportText, previousConflict, retryImport, useNewImportTab,
         closeImportMissingNotice: cancelImport, confirmPendingMissingImport: confirmImport,
-        ioOutput, outputError, outputMessage, closeOutput,
+        ioOutput, outputError, outputMessage, closeOutput, switchOutput,
         showExportModal, exportTextContent, exportWithId, openExportModal, regenerateExportText, copyExportText, downloadDeckJSON,
         showPrintModal, generating, currentGenPage, totalGenPages, printMissing, printAvailable, deckSheet,
         openPrintModal, generateDeckImage, confirmPartialImage,
@@ -1629,7 +2024,7 @@ function useIOManager(deck, addToDeck, currentDeckName, workspaceAPI = null) {
         livePartialConfirmed, canCopyLive, openLiveModal, copyLiveString,
         showDeckLibrary, publicDecks, publicDecksLoading, publicDeckSearchQuery, publicError,
         openDeckLibrary, searchPublicDecks, refreshPublicDecks, loadPublicDeck, loadListedPublicDeck,
-        showJpDeckLibrary, jpDecks, jpDecksLoading, jpDeckSearchQuery, jpDeckSortMode, jpDeckPage, jpDeckTotalPages, jpSuggestion, jpImportMissing, jpError,
+        showJpDeckLibrary, jpDecks, jpDecksLoading, jpDeckSearchQuery, jpDeckSortMode, jpDeckSource, jpDeckLatestDates, jpServerRegions, jpDeckPage, jpDeckTotalPages, jpSuggestion, jpImportMissing, jpError,
         openJpDeckLibrary, searchJpDecks, loadJpDeck, prevJpPage, nextJpPage, searchTag,
         showJpPreviewModal, currentJpPreviewImage, openJpPreview,
         showLimitlessDeckLibrary, limitlessTournaments, limitlessTournamentsLoading, limitlessError, fieldError,
@@ -1643,6 +2038,7 @@ function useIOManager(deck, addToDeck, currentDeckName, workspaceAPI = null) {
         limitlessImporting, limitlessImportMissing, limitlessMobileTab, setLimitlessMobileTab,
         limitlessField, limitlessFieldLoading, limitlessFieldDays, loadLimitlessField,
         limitlessPieSlices, limitlessPieGradient, limitlessBriefs, selectedLimitlessCombo,
+        limitlessComboError, limitlessComboLoading, retryLimitlessCombo,
         showBriefEditor, editingBrief, briefDraft, briefSaving, briefRevising, briefChatInput, briefChatLog,
         openBriefEditor, closeBriefEditor, saveBriefEditor, sendBriefRevision, annotateOpenBrief,
         loadLimitlessCards, setLimitlessLang, setLimitlessMode,
@@ -1650,4 +2046,8 @@ function useIOManager(deck, addToDeck, currentDeckName, workspaceAPI = null) {
         getLimitlessSectionCount, getLimitlessDeckName, getLimitlessTagName,
         getLimitlessSectionName, prevLimitlessPage, nextLimitlessPage
     };
+    const context = { ioManager: api, deck, currentDeckName, workspaceAPI };
+    // Presentation helpers are additive. Core imports/exports work without a DOM.
+    return { ...api, ...globalThis.useStudioLibrary?.(context),
+        ...globalThis.useStudioEvents?.(context), ...globalThis.useStudioOutput?.(context) };
 }

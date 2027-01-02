@@ -1,0 +1,103 @@
+/* The sharing sheet has one scrolling region; the dismiss/back controls stay
+   reachable while reading a long release or using the on-screen keyboard. */
+.hub .sharing-layer {
+    position: fixed; inset: 0; z-index: 125; display: grid; place-items: center;
+    grid-template: minmax(0,1fr) / minmax(0,1fr); height: 100dvh;
+    padding: max(16px,env(safe-area-inset-top)) max(16px,env(safe-area-inset-right)) max(16px,env(safe-area-inset-bottom)) max(16px,env(safe-area-inset-left));
+}
+.hub .sharing-layer > #sharing-panel {
+    --gap: 24px;
+    width: min(560px,100%); max-height: 100%; padding: 0; overflow: hidden; display: flex; flex-direction: column;
+    border-color: var(--stroke); overflow-wrap: anywhere; line-height: 1.55; color: var(--ink);
+}
+.hub #sharing-panel .sharing-head {
+    display: flex; align-items: center; flex: none; gap: 12px; padding: 8px 12px 8px var(--gap);
+    border-bottom: 1px solid var(--edge);
+}
+.hub #sharing-panel h2 { flex: 1; font-weight: 700; outline: none; }
+.hub #sharing-panel h3 { font-size: 17px; font-weight: 680; }
+.hub #sharing-panel .sharing-head > .ms { font-size: 23px; color: var(--mint); }
+.hub #sharing-panel .sharing-head button:first-child { margin-inline: -12px -8px; }
+.hub #sharing-panel .sharing-scroll {
+    display: flex; flex-direction: column; gap: 16px; overflow-y: auto; overscroll-behavior: contain;
+    padding: var(--gap); scroll-padding: 12px;
+}
+.hub #sharing-panel .sharing-scroll > * { flex: none; min-width: 0; }
+.hub #sharing-panel :is(button,select,input:not([type=radio])) { min-height: 44px; font-size: 14px; }
+.hub #sharing-panel .icon-btn { width: 44px; }
+.hub #sharing-panel .btn { white-space: normal; max-width: 100%; padding-inline: 12px; }
+.hub #sharing-panel .btn:focus-visible { outline: 2px solid currentColor; outline-offset: -4px; }
+.hub #sharing-panel :is([tabindex="-1"]:not(button),[data-share-error]):focus { outline: none; }
+.hub #sharing-panel :is(select,input:not([type=radio])) {
+    background: var(--well); border: 1px solid var(--stroke); padding: 8px 12px; color: var(--ink); width: 100%; font-size: 16px;
+}
+.hub #sharing-panel input[readonly] { user-select: all; -webkit-user-select: all; }
+.hub #sharing-panel :is(legend,form label,.sharing-versions label) { font-weight: 680; font-size: 15px; display: block; margin-bottom: 8px; }
+.hub #sharing-panel p, .hub #sharing-panel .sharing-meta { color: var(--muted); }
+.hub #sharing-panel :is(h3,p) + p { margin-top: 4px; }
+.hub #sharing-panel .sharing-line { display: flex; align-items: center; gap: 8px; justify-content: space-between; }
+.hub #sharing-panel .sharing-line > :not(button) { min-width: 0; }
+.hub #sharing-panel .sharing-alert { color: var(--amber); padding: 4px 0 4px 12px; border-left: 3px solid currentColor; }
+.hub #sharing-panel .sharing-alert p { color: inherit; }
+.hub #sharing-panel .sharing-alert :is(button,.sharing-line) { margin-top: 8px; }
+.hub #sharing-panel .sharing-alert .sharing-line button { margin-top: 0; }
+.hub #sharing-panel .sharing-alert button { color: var(--ink); }
+.hub #sharing-panel .sharing-progress { display: flex; align-items: center; gap: 12px; padding-block: 12px; }
+.hub #sharing-panel .sharing-progress .ms { color: var(--mint); }
+.hub #sharing-panel .sharing-source { padding-bottom: 16px; border-bottom: 1px solid var(--edge); }
+.hub #sharing-panel .sharing-row, .hub #sharing-panel .sharing-row label, .hub #sharing-panel .sharing-access label {
+    display: flex; align-items: center; min-height: 44px; gap: 8px;
+}
+.hub #sharing-panel fieldset label { cursor: pointer; }
+.hub #sharing-panel fieldset:disabled label, .hub #sharing-panel .sharing-row label.inactive { cursor: default; color: var(--muted); }
+.hub #sharing-panel .sharing-row { gap: 4px; }
+.hub #sharing-panel .sharing-row + .sharing-row { border-top: 1px solid var(--edge); }
+.hub #sharing-panel .sharing-row label { flex: 1; padding-block: 8px; }
+.hub #sharing-panel .sharing-row .btn { padding-inline: 8px; }
+.hub #sharing-panel .sharing-row button:not(.sharing-revoke) { color: var(--mint); }
+.hub #sharing-panel .sharing-revoke { color: var(--amber); }
+.hub #sharing-panel .sharing-row code { letter-spacing: .04em; font-size: 15px; }
+.hub #sharing-panel .sharing-meta { display: block; font-size: 13px; }
+.hub #sharing-panel label.sharing-row { gap: 8px; }
+.hub #sharing-panel .sharing-access label {
+    flex: 1; justify-content: center; border: 1px solid var(--stroke); border-radius: 8px; background: var(--well); font-weight: 620;
+}
+.hub #sharing-panel .sharing-access label:has(:checked) { border-color: var(--mint); background: var(--wash); color: var(--mint); }
+.hub #sharing-panel .sharing-access label:has(:focus-visible) { outline: 2px solid var(--ink); outline-offset: 2px; }
+.hub #sharing-panel :is(form,.sharing-access,.sharing-versions) p { margin-top: 8px; }
+.hub #sharing-panel .sharing-scope { display: grid; grid-template-columns: auto 1fr; gap: 4px 12px; }
+.hub #sharing-panel .sharing-scope p { display: contents; }
+.hub #sharing-panel .sharing-scope strong { color: var(--ink); font-weight: 600; }
+.hub #sharing-panel .sharing-effect { color: var(--amber); }
+.hub #sharing-panel .sharing-submit { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; padding-top: 16px; border-top: 1px solid var(--edge); }
+.hub #sharing-panel .sharing-submit p { flex: 1 1 184px; }
+.hub #sharing-panel .sharing-submit button { padding-inline: 16px; }
+.hub #sharing-panel .sharing-live .sharing-line { flex-wrap: wrap; justify-content: flex-start; gap: 8px 16px; margin: 8px 0; }
+.hub #sharing-panel .sharing-live code { font-size: 24px; font-weight: 700; letter-spacing: .05em; user-select: all; }
+.hub #sharing-panel .sharing-live strong { display: inline-flex; gap: 4px; align-items: center; color: var(--mint); }
+.hub #sharing-panel .sharing-tools:empty { display: none; }
+.hub #sharing-panel .sharing-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+.hub #sharing-panel .sharing-tools .sharing-actions { margin-top: 12px; }
+.hub #sharing-panel .sharing-tools .sharing-actions:empty { display: none; }
+.hub #sharing-panel .sharing-actions .sharing-revoke { margin-left: auto; }
+.hub #sharing-panel .sharing-copied { color: var(--mint); }
+.hub #sharing-panel .sharing-versions { padding-top: 16px; border-top: 1px solid var(--edge); }
+.hub #sharing-panel .sharing-list .sharing-line { padding: 8px 0; color: var(--muted); }
+.hub #sharing-panel .sharing-list li { display: flex; gap: 12px; justify-content: space-between; border-top: 1px solid var(--edge); align-items: center; padding: 8px 0; }
+.hub #sharing-panel .sharing-list li span { color: var(--muted); margin-left: 4px; }
+.hub #sharing-panel .sharing-list li strong { flex: none; }
+@media (max-width: 540px) {
+    .hub .sharing-layer { align-items: end; padding: max(8px,env(safe-area-inset-top)) 0 0; }
+    .hub .sharing-layer > #sharing-panel { --gap: 16px; border-radius: 16px 16px 0 0; border-bottom: 0; padding-bottom: env(safe-area-inset-bottom); }
+    .hub #sharing-panel .sharing-head { padding-block: 4px; padding-right: 8px; gap: 8px; }
+    .hub #sharing-panel .sharing-access label { gap: 4px; }
+    .hub #sharing-panel .sharing-row .btn { padding-inline: 4px; min-width: 44px; }
+    .hub #sharing-panel .sharing-submit button { width: 100%; }
+    .hub #sharing-panel .sharing-actions .btn { padding-inline: 8px; }
+    .hub #sharing-panel .sharing-submit { gap: 8px; }
+}
+@media (max-width: 345px) {
+    .hub #sharing-panel .sharing-row { flex-wrap: wrap; }
+    .hub #sharing-panel .sharing-row label { min-width: 100%; }
+    .hub #sharing-panel .sharing-access .ms { display: none; }
+}

@@ -91,7 +91,10 @@ test('印刷合計、異畫及地區分開；不按名稱或數量排序，含�
         assert.ok(x >= -1e-8 && y >= -1e-8 && Math.abs(2*x+w-376)<1e-8 && Math.abs(2*y+h-526)<1e-8);
     }
     assert.equal(sheet().url, 'blob:test0');
+    const preview = sheet();
+    assert.equal(preview.blob.type, 'image/png');
     api.closeOutput();
+    assert.equal(preview.blob, null);
     assert.equal(sheet(),null);
     assert.deepEqual(trace.released,trace.urls);
 });

@@ -10,6 +10,7 @@ from typing import Any
 import config
 import database
 
+from . import coach
 from .embeddings import embed_texts, get_embedding_config, matches_live_document, vector_literal
 from .indexer import _card_doc, _fetch_meta_deck_docs, ensure_ai_schema, parse_skills
 from .predicates import (
@@ -946,6 +947,9 @@ def semantic_search_cards(query: str, limit: int = CARD_LIMIT, filters: dict[str
     vector_fetch = min(limit * 4, 80) if predicate_filter else min(max(limit * 2, limit), 60)
 
     keyword_cards = _expanded_keyword_card_search(query, language, cand_limit, filters)
+    if coach.turn.get():
+        # Consent covers the chat destination, never a separate vector provider.
+        return _rank_and_merge(query, keyword_cards, [], {}, limit, predicate_filter)
 
     conn = database.get_db_connection()
     if not conn:
@@ -1086,6 +1090,8 @@ def get_card(card_id: str, language: str = "tw") -> dict[str, Any] | None:
 
 
 def _meta_from_embedding(query: str, source_types: list[str], limit: int) -> list[dict[str, Any]]:
+    if coach.turn.get():
+        return []
     conn = database.get_db_connection()
     if not conn:
         return []
@@ -1423,7 +1429,8 @@ def get_meta_deck_cards(deck_id: str, language: str = "tw", mode: str = "normal"
     try:
         from services.limitless_decks.repository import get_deck_cards as limitless_get_deck_cards
 
-        result = limitless_get_deck_cards(deck_id, language=language, mode=mode, include_debug=False)
+        result = limitless_get_deck_cards(deck_id, language=language, mode=mode, include_debug=False,
+                                          **({'use_tcgdex': False} if coach.turn.get() else {}))
     except Exception as exc:
         return {"success": False, "error": str(exc), "deck_id": deck_id, "cards": []}
 
@@ -1713,11 +1720,17 @@ def _project_actions(deck, actions):
     for action in actions or []:
         if not isinstance(action, dict):
             continue
-        count = contract.parse_qty(action.get("count"))
-        if not count:
+        # Native coach proposals use DeckV2 printingId/qty. Older tool calls
+        # use card_id/count. Never guess which weight wins a conflict.
+        counts = {contract.parse_qty(action[k]) for k in ('count', 'qty', 'quantity') if k in action}
+        if len(counts) != 1 or None in counts or ('qty' in action and type(action['qty']) is not int):
             continue
+        count = counts.pop()
         card = dict(action["card"]) if isinstance(action.get("card"), dict) else {}
-        pid = str(action.get("card_id") or contract.printing_id_of(card))
+        pid = contract.printing_id_of({k: action.get(k) for k in ('printingId', 'printing_id', 'card_id')}) or contract.printing_id_of(card)
+        if coach.turn.get() and not pid:
+            warnings.append('未指定印刷編號，不能按卡名預計改動。')
+            continue
         name = str(action.get("card_name") or action.get("name") or card.get("name") or "").strip()
         if action.get("type") in ("remove_card", "remove"):
             available = 0

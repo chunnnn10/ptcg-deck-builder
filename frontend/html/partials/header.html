@@ -1,178 +1,72 @@
-<header class="bg-gray-800 border-b border-gray-700 px-3 py-2 md:px-4 shadow-md z-50">
-    <div class="flex justify-between items-center gap-3">
-        <div class="flex items-center gap-3 min-w-0">
-            <h1 class="text-lg md:text-xl font-bold text-yellow-400 cursor-pointer whitespace-nowrap flex items-center" @click="goHome">
-                <span class="ms mr-2 hidden md:inline" aria-hidden="true">layers</span>
-                <span class="hidden md:inline">Chun Deck Builder</span>
-                <span class="md:hidden">Chun</span>
-            </h1>
-            <div v-if="activeDeckTab"
-                 class="hidden md:flex items-center gap-2 min-w-0 text-xs bg-gray-900 border border-gray-700 rounded px-2 py-1.5 max-w-[260px]">
-                <span class="ms text-blue-300" aria-hidden="true">[[ getDeckTabSourceIcon(activeDeckTab) ]]</span>
-                <span class="truncate text-gray-200">[[ activeDeckTab.title ]]</span>
-                <span v-if="activeDeckTab.dirty" class="text-yellow-400" title="未儲存">
-                    <span class="ms ms-fill text-[7px]" aria-hidden="true">circle</span>
-                </span>
+<header class="topbar">
+    <a class="wordmark" href="/" @click.prevent="closeSidePanel" aria-label="Chun Deck Builder 主頁">
+        <img src="/favicon.ico" alt="" width="36" height="36">
+        <h1>Chun <span>Deck Builder</span></h1>
+    </a>
+    <nav class="library-nav" aria-label="賽事與牌組庫">
+        <button @click="openDeckLibrary"><span class="ms" aria-hidden="true">public</span>公開牌組</button>
+        <button @click="openJpDeckLibrary"><span class="ms" aria-hidden="true">flag</span>奶爸賽事</button>
+        <button @click="openLimitlessDeckLibrary"><span class="ms" aria-hidden="true">emoji_events</span>Limitless</button>
+    </nav>
+    <div class="top-actions">
+        <button class="io-link" @click="openImportModal()" title="匯入牌組"><span class="ms" aria-hidden="true">login</span><span>匯入</span></button>
+        <button class="io-link" @click="openExportModal" :disabled="!activeDeckTab || activeDeckTab.readOnly || activeDeckTab.hydrating || activeDeckTab.locked" title="匯出牌組"><span class="ms" aria-hidden="true">ios_share</span><span>匯出</span></button>
+        <button class="io-link" @click="isAuthenticated ? openSaveModal() : openAuthModal('login')" title="分享牌組"><span class="ms" aria-hidden="true">share</span><span>分享</span></button>
+        <button class="btn outline sim-link" :disabled="activeDeckTab?.readOnly || activeDeckTab?.hydrating || activeDeckTab?.meta.unresolved?.length" @click="openSimModal" title="起手模擬" aria-label="起手模擬">
+            <span class="ms" aria-hidden="true">science</span><span>起手模擬</span>
+        </button>
+        <button id="btn-send-to-battle" type="button" data-battle-bridge-launch="1" class="btn primary"
+                aria-label="3D 對戰" title="用此牌組對戰 · 一鍵帶入 3D 對戰測試">
+            <span class="ms" aria-hidden="true">swords</span>3D 對戰
+        </button>
+        <button v-if="!isAuthenticated" @click.stop="openAuthModal('login')" class="account-btn" aria-label="登入 / 註冊" title="登入 / 註冊">
+            <span class="ms" aria-hidden="true">account_circle</span><span>登入</span>
+        </button>
+        <div v-else class="relative">
+            <button @click.stop="showMenu = false; showUserMenu = !showUserMenu" class="account-btn" :aria-expanded="showUserMenu" :aria-label="'帳戶：' + user.username">
+                <span class="avatar">[[ user.username.charAt(0).toUpperCase() ]]</span>
+                <span class="truncate">[[ user.username ]]</span>
+                <span class="ms" aria-hidden="true">expand_more</span>
+            </button>
+            <div v-if="showUserMenu" class="popover" @click="showUserMenu = false">
+                <p class="p-3 text-gray-200">[[ user.username ]]<br><small>[[ user.is_admin ? '管理員' : '會員' ]]</small></p>
+                <button @click="openStudioSettings()"><span class="ms" aria-hidden="true">settings</span>個人設定</button>
+                <button @click="openShareManagement"><span class="ms" aria-hidden="true">link</span>按碼管理我的分享</button>
+                <button @click="logout" class="text-red-300"><span class="ms" aria-hidden="true">logout</span>登出</button>
             </div>
         </div>
-
-        <div class="flex items-center gap-2 md:gap-3 text-sm font-medium shrink-0">
-            <button @click="openDeckLibrary" class="hidden xl:block text-gray-300 hover:text-white px-3 py-2 rounded-full hover:bg-gray-700 transition">
-                <span class="ms mr-1 text-blue-400" aria-hidden="true">public</span> 推薦
-            </button>
-            <button @click="openJpDeckLibrary" class="hidden xl:block text-gray-300 hover:text-white px-3 py-2 rounded-full hover:bg-gray-700 transition">
-                <span class="ms mr-1 text-red-400" aria-hidden="true">temple_buddhist</span> 日本牌組
-            </button>
-            <button @click="openLimitlessDeckLibrary" class="hidden xl:block text-gray-300 hover:text-white px-3 py-2 rounded-full hover:bg-gray-700 transition">
-                <span class="ms mr-1 text-yellow-400" aria-hidden="true">emoji_events</span> LimitLess
-            </button>
-
-            <div class="hidden md:flex items-center bg-gray-900 border border-gray-600 rounded-full p-1 gap-1">
-                <button @click="currentLang = 'tw'" :class="{'bg-blue-600 text-white shadow-sm': currentLang === 'tw', 'text-gray-400 hover:text-white': currentLang !== 'tw'}" class="px-3 py-1.5 rounded-full text-xs font-bold">中</button>
-                <button @click="currentLang = 'jp'" :class="{'bg-blue-600 text-white shadow-sm': currentLang === 'jp', 'text-gray-400 hover:text-white': currentLang !== 'jp'}" class="px-3 py-1.5 rounded-full text-xs font-bold">日</button>
+        <button id="show-tools" class="icon-btn" title="更多工具 · Ctrl/⌘ K" aria-label="更多工具"
+                aria-haspopup="dialog" aria-controls="hub-tools" :aria-expanded="showMenu" @click.stop="openTools()">
+            <span class="ms" aria-hidden="true">menu</span>
+        </button>
+    </div>
+    <div v-if="showMenu" data-layer="更多工具" class="tool-curtain" @click.self.stop="closeTools">
+        <div id="hub-tools" class="modal-panel" tabindex="-1" role="dialog" aria-labelledby="tools-title" @click.stop @keydown="navigateTools">
+            <div class="tool-head">
+                <h2 id="tools-title">更多工具</h2>
+                <kbd v-if="isDesktop">Ctrl / ⌘ K</kbd>
+                <button class="icon-btn" data-dismiss @click="closeTools" aria-label="關閉工具"><span class="ms" aria-hidden="true">close</span></button>
             </div>
-
-            <div class="hidden md:flex items-center bg-gray-900 border border-gray-600 rounded-full p-1 gap-1">
-                <button :disabled="activeDeckTab?.readOnly || activeDeckTab?.locked" @click="isStandardMode = true" :class="{'bg-blue-600 text-white shadow-sm': isStandardMode, 'text-gray-400 hover:text-white': !isStandardMode}" class="px-3 py-1.5 rounded-full text-xs font-bold">標準</button>
-                <button :disabled="activeDeckTab?.readOnly || activeDeckTab?.locked" @click="isStandardMode = false" :class="{'bg-blue-600 text-white shadow-sm': !isStandardMode, 'text-gray-400 hover:text-white': isStandardMode}" class="px-3 py-1.5 rounded-full text-xs font-bold">自由</button>
+            <div class="tool-filter" role="search">
+                <span class="ms" aria-hidden="true">search</span>
+                <input id="find-tool" v-model="toolQuery" autocomplete="off" placeholder="搜尋工具，例如：圖片、設定" aria-label="搜尋工具">
+                <button type="button" v-if="toolQuery" aria-label="清除搜尋" @click="toolQuery=''; $event.currentTarget.parentElement.querySelector('input').focus()"><span class="ms" aria-hidden="true">cancel</span></button>
             </div>
-
-            <div v-if="activeDeckTab && !activeDeckTab.readOnly" class="hidden lg:flex gap-3 rounded-full bg-gray-900 border border-gray-700 px-4 py-2">
-                <span :class="activeDeckTab.meta.unresolved?.length ? 'text-amber-300' : getCountColorClass"><span class="ms" aria-hidden="true">style</span> [[ tabCount(activeDeckTab) ]]<span v-if="isStandardMode">/60</span></span>
-                <span class="text-blue-300"><span class="ms" aria-hidden="true">pets</span> [[ stats.pokemon ]]</span>
-                <span class="text-green-300"><span class="ms" aria-hidden="true">school</span> [[ stats.trainers ]]</span>
-                <span class="text-yellow-300"><span class="ms" aria-hidden="true">bolt</span> [[ stats.energy ]]</span>
-            </div>
-
-            <button id="btn-send-to-battle" type="button" data-battle-bridge-launch="1"
-                    class="flex items-center whitespace-nowrap bg-amber-500 hover:bg-amber-400 text-gray-950 px-3 py-2 rounded-full font-bold transition shadow-sm"
-                    title="將目前分頁牌組一鍵帶入對戰沙盒">
-                <span class="ms mr-1" aria-hidden="true">swords</span>
-                <span class="hidden sm:inline">用此牌組對戰</span>
-                <span class="sm:hidden">開戰</span>
-            </button>
-
-            <a href="/battle" target="_blank" rel="noopener" class="hidden 2xl:flex items-center whitespace-nowrap text-yellow-400 hover:text-yellow-300 px-2 py-2 rounded-full hover:bg-gray-700 transition">
-                <span class="ms mr-1" aria-hidden="true">sports_esports</span>對戰沙盒
-            </a>
-
-            <button :disabled="activeDeckTab?.readOnly || activeDeckTab?.hydrating || activeDeckTab?.meta.unresolved?.length" @click="openSimModal" class="hidden md:flex bg-teal-500 hover:bg-teal-400 text-gray-950 px-3 py-2 rounded-full font-bold transition items-center">
-                <span class="ms md:mr-2" aria-hidden="true">science</span><span class="hidden md:inline">模擬</span>
-            </button>
-
-            <div v-if="!isAuthenticated" class="hidden md:block">
-                <button @click.stop="openAuthModal('login')" class="bg-gray-700 hover:bg-gray-600 text-white px-4 py-2 rounded-full transition border border-gray-600">
-                    <span class="ms mr-2" aria-hidden="true">person</span>登入
-                </button>
-            </div>
-            <div v-else class="relative hidden md:block">
-                <button @click.stop="showUserMenu = !showUserMenu"
-                        class="flex items-center gap-2 bg-gray-800 hover:bg-gray-700 text-blue-300 px-3 py-2 rounded-full border border-blue-900/50 transition">
-                    <div class="w-6 h-6 rounded-full flex items-center justify-center text-xs text-white font-bold"
-                         :class="user.is_admin ? 'bg-yellow-600' : 'bg-blue-600'">
-                        [[ user.username.charAt(0).toUpperCase() ]]
+            <div class="tool-index" :class="{filtering: toolQuery.trim()}">
+                <p v-if="!toolGroups.length" role="status">找不到相符工具。請試其他關鍵字。</p>
+                <section v-for="group in toolGroups" :key="group.title">
+                    <h3>[[ group.title ]]</h3>
+                    <div class="tool-items">
+                        <template v-for="action in group.items" :key="action.label">
+                            <a v-if="action.special === 'battle'" data-command href="/battle" aria-label="對戰沙盒" target="_blank" rel="noopener" @click="closeTools">
+                                <span class="ms" aria-hidden="true">[[ action.icon ]]</span>[[ action.label ]]
+                            </a>
+                            <button v-else data-command type="button" :class="action.special" :disabled="action.disabled" @click="pickTool(action)">
+                                <span class="ms" aria-hidden="true">[[ action.icon ]]</span>[[ action.label ]]
+                            </button>
+                        </template>
                     </div>
-                    <span>[[ user.username ]]</span>
-                    <span class="ms text-xs" aria-hidden="true">expand_more</span>
-                </button>
-                <div v-if="showUserMenu" @click.stop class="absolute right-0 mt-2 w-48 bg-gray-800 rounded-2xl shadow-2xl border border-gray-600 z-50 py-1 overflow-hidden">
-                    <div class="px-4 py-2 border-b border-gray-700">
-                        <div class="text-sm text-white font-medium">[[ user.username ]]</div>
-                        <div class="text-xs text-gray-400">[[ user.email ]]</div>
-                    </div>
-                    <a @click="logout(); showUserMenu = false" class="mx-2 my-0.5 block px-4 py-2 rounded-full hover:bg-red-900/50 text-red-400 cursor-pointer">
-                        <span class="ms mr-2" aria-hidden="true">logout</span> 登出
-                    </a>
-                </div>
-                <div v-if="showUserMenu" @click="showUserMenu = false" class="fixed inset-0 z-40"></div>
-            </div>
-
-            <div class="relative">
-                <button @click.stop="showMenu = !showMenu" class="w-10 h-10 rounded-full p-0 flex items-center justify-center bg-gray-700 hover:bg-gray-600 text-white transition relative z-50">
-                    <span class="ms" aria-hidden="true">menu</span>
-                </button>
-                <div v-if="showMenu" @click="showMenu = false" class="fixed inset-0 z-40 cursor-default"></div>
-                <div v-if="showMenu" class="absolute right-0 mt-2 w-64 bg-gray-800 rounded-2xl shadow-2xl border border-gray-600 z-50 py-1 max-h-[80vh] overflow-y-auto overflow-hidden">
-                    <div class="md:hidden border-b border-gray-700 pb-2 mb-2">
-                        <a @click="openDeckLibrary(); showMenu=false" class="mx-2 my-0.5 block px-4 py-2 rounded-full hover:bg-gray-700 cursor-pointer text-gray-300">
-                            <span class="ms mr-2 text-blue-400" aria-hidden="true">public</span> 推薦牌組
-                        </a>
-                        <a @click="openJpDeckLibrary(); showMenu=false" class="mx-2 my-0.5 block px-4 py-2 rounded-full hover:bg-gray-700 cursor-pointer text-gray-300">
-                            <span class="ms mr-2 text-red-400" aria-hidden="true">temple_buddhist</span> 日本牌組
-                        </a>
-                        <a @click="openLimitlessDeckLibrary(); showMenu=false" class="mx-2 my-0.5 block px-4 py-2 rounded-full hover:bg-gray-700 cursor-pointer text-gray-300">
-                            <span class="ms mr-2 text-yellow-400" aria-hidden="true">emoji_events</span> LimitLess DeckList
-                        </a>
-                        <button v-if="!isAuthenticated" @click="openAuthModal('login'); showMenu=false" class="mx-4 my-2 w-[calc(100%-2rem)] bg-blue-600 text-white py-2 rounded-full font-bold">
-                            登入 / 註冊
-                        </button>
-                    </div>
-
-                    <button v-if="isAuthenticated" class="md:hidden mx-4 my-2 text-red-300" @click="logout(); showMenu=false">登出（[[ user.username ]]）</button>
-                    <template v-if="user && user.is_admin">
-                        <div class="text-xs text-gray-500 px-4 py-1 uppercase font-bold">Admin</div>
-                        <a @click="openAdminPanel(); showMenu = false" class="mx-2 my-0.5 block px-4 py-2 rounded-full hover:bg-gray-700 cursor-pointer text-yellow-400">
-                            <span class="ms mr-2" aria-hidden="true">admin_panel_settings</span> 管理面板
-                        </a>
-                        <a @click="openDataHealthModal(); showMenu = false" class="mx-2 my-0.5 block px-4 py-2 rounded-full hover:bg-gray-700 cursor-pointer text-amber-400">
-                            <span class="ms mr-2" aria-hidden="true">monitor_heart</span> 資料健康
-                        </a>
-                        <a @click="openDeckManager(); showMenu = false" class="mx-2 my-0.5 block px-4 py-2 rounded-full hover:bg-gray-700 cursor-pointer text-blue-400">
-                            <span class="ms mr-2" aria-hidden="true">public</span> 牌組管理
-                        </a>
-                        <a @click="openUpdateModal(); showMenu = false" class="mx-2 my-0.5 block px-4 py-2 rounded-full hover:bg-gray-700 cursor-pointer text-pink-400">
-                            <span class="ms mr-2" aria-hidden="true">refresh</span> 中文卡更新
-                        </a>
-                        <a @click="openJPUpdateModal(); showMenu = false" class="mx-2 my-0.5 block px-4 py-2 rounded-full hover:bg-gray-700 cursor-pointer text-red-400">
-                            <span class="ms mr-2" aria-hidden="true">cloud_download</span> 日本卡更新
-                        </a>
-                        <a @click="openLimitlessAdmin(); showMenu = false" class="mx-2 my-0.5 block px-4 py-2 rounded-full hover:bg-gray-700 cursor-pointer text-yellow-400">
-                            <span class="ms mr-2" aria-hidden="true">emoji_events</span> LimitLess 管理
-                        </a>
-                        <a @click="openAddCardModal(); showMenu = false" class="mx-2 my-0.5 block px-4 py-2 rounded-full hover:bg-gray-700 cursor-pointer text-green-400">
-                            <span class="ms mr-2" aria-hidden="true">add_circle</span> 新增卡片
-                        </a>
-                        <a @click="openDeckAdmin(); showMenu = false" class="mx-2 my-0.5 block px-4 py-2 rounded-full hover:bg-gray-700 cursor-pointer text-purple-400 border-b border-gray-700">
-                            <span class="ms mr-2" aria-hidden="true">layers</span> 匯入牌組管理
-                        </a>
-                    </template>
-
-                    <button type="button" data-battle-bridge-launch="1"
-                            @click="showMenu = false"
-                            class="w-[calc(100%-1rem)] text-left mx-2 my-0.5 px-4 py-2 rounded-full hover:bg-gray-700 text-amber-300 font-semibold">
-                        <span class="ms mr-2 text-amber-400" aria-hidden="true">swords</span>用此牌組對戰
-                    </button>
-                    <a href="/battle" target="_blank" rel="noopener" class="block 2xl:hidden mx-2 my-0.5 px-4 py-2 rounded-full hover:bg-gray-700 text-gray-300">
-                        <span class="ms mr-2 text-yellow-400" aria-hidden="true">sports_esports</span>對戰沙盒
-                    </a>
-                    <a @click="openSaveModal(); showMenu = false" class="mx-2 my-0.5 block px-4 py-3 rounded-full hover:bg-gray-700 cursor-pointer text-yellow-400 border-b border-gray-700">
-                        <span class="ms mr-2" aria-hidden="true">share</span> 分享牌組
-                    </a>
-                    <a v-if="isAuthenticated" @click="openShareManagement(); showMenu = false" class="mx-2 my-0.5 block px-4 py-2 rounded-full hover:bg-gray-700 cursor-pointer text-gray-300">
-                        <span class="ms mr-2" aria-hidden="true">link</span> 按碼管理我的分享
-                    </a>
-                    <a v-if="currentItem && !activeDeckTab.readOnly" @click="saveCurrentDeck(); showMenu = false" class="mx-2 my-0.5 block px-4 py-2 rounded-full hover:bg-gray-700 cursor-pointer text-blue-400">
-                        <span class="ms mr-2" aria-hidden="true">save</span> 更新目前文件
-                    </a>
-                    <a v-if="!activeDeckTab?.readOnly" @click="saveAsNewDeck(null); showMenu = false" class="mx-2 my-0.5 block px-4 py-2 rounded-full hover:bg-gray-700 cursor-pointer text-blue-400">
-                        <span class="ms mr-2" aria-hidden="true">create_new_folder</span> [[ currentItem ? '另存副本到 Workspace' : isAuthenticated ? '儲存到 Workspace' : '儲存於本機' ]]
-                    </a>
-                    <a @click="openImportModal(); showMenu = false" class="mx-2 my-0.5 block px-4 py-2 rounded-full hover:bg-gray-700 cursor-pointer text-green-400">
-                        <span class="ms mr-2" aria-hidden="true">input</span> 導入文字列表
-                    </a>
-                    <a v-if="!activeDeckTab?.readOnly" @click="openExportModal(); showMenu = false" class="mx-2 my-0.5 block px-4 py-2 rounded-full hover:bg-gray-700 cursor-pointer">
-                        <span class="ms mr-2" aria-hidden="true">output</span> 導出文字列表
-                    </a>
-                    <a v-if="!activeDeckTab?.readOnly" @click="openPrintModal(); showMenu = false" class="mx-2 my-0.5 block px-4 py-2 rounded-full hover:bg-gray-700 cursor-pointer text-blue-400">
-                        <span class="ms mr-2" aria-hidden="true">print</span> 牌表 PNG / 列印
-                    </a>
-                    <a v-if="!activeDeckTab?.readOnly" @click="openLiveModal(); showMenu = false" class="mx-2 my-0.5 block px-4 py-2 rounded-full hover:bg-gray-700 cursor-pointer text-indigo-400">
-                        <span class="ms mr-2" aria-hidden="true">sports_esports</span> PTCG Live
-                    </a>
-                    <a v-if="!activeDeckTab?.readOnly" @click="clearDeck(); showMenu = false" class="mx-2 my-0.5 block px-4 py-2 rounded-full hover:bg-gray-700 cursor-pointer text-red-400 border-t border-gray-700 mt-1">
-                        <span class="ms mr-2" aria-hidden="true">delete</span> 清空目前分頁
-                    </a>
-                </div>
+                </section>
             </div>
         </div>
     </div>

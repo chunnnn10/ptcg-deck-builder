@@ -1,0 +1,104 @@
+<dialog v-if="showAdminCenter && adminCenter.allowed" ref="adminCenterDialog" data-layer="管理中心"
+        class="admin-center" aria-labelledby="ac-title" aria-modal="true"
+        @cancel.prevent="adminCenter.back" @click.self="adminCenter.leave">
+    <div class="modal-panel ac-panel" :class="{ 'ac-choosing': adminCenter.menu }">
+        <header class="ac-bar">
+            <button v-if="adminCenter.menu || !adminCenter.home" class="icon-btn ac-back" data-dismiss
+                    :aria-label="adminCenter.menu ? '返回' : '返回總覽'" @click="adminCenter.back">
+                <span class="ms" aria-hidden="true">arrow_back</span>
+            </button>
+            <span v-else class="ms ac-brand" aria-hidden="true">admin_panel_settings</span>
+            <h2 id="ac-title" tabindex="-1" autofocus><span>管理中心</span><span v-if="!adminCenter.home || adminCenter.menu">[[ adminCenter.menu ? '分類' : adminCenter.section.title ]]</span></h2>
+            <button class="btn outline ac-menu" v-show="!adminCenter.menu" aria-controls="ac-nav" :aria-expanded="adminCenter.menu" @click="adminCenter.toggleMenu">
+                <span class="ms" aria-hidden="true">menu</span>分類
+            </button>
+            <button class="icon-btn" data-dismiss aria-label="關閉管理中心" @click="adminCenter.leave">
+                <span class="ms" aria-hidden="true">close</span>
+            </button>
+        </header>
+        <nav id="ac-nav" aria-label="管理分類">
+            <button v-for="item in adminCenter.sections" :key="item.id" :aria-current="item.id === adminCenter.section.id ? 'page' : null"
+                    @click="adminCenter.navigate(item.id)">
+                <span class="ms" aria-hidden="true">[[ item.icon ]]</span>[[ item.title ]]
+            </button>
+        </nav>
+        <div class="ac-scroll">
+            <p v-if="adminCenter.toolError" role="alert" class="ac-notice" tabindex="-1">[[ adminCenter.toolError ]]</p>
+            <template v-if="adminCenter.withStatus">
+                <div class="ac-line ac-sync">
+                    <div role="status">
+                        <strong v-if="adminCenter.overview.loading">[[ adminCenter.slow ? '回應較慢，仍在讀取…' : '正在讀取同步狀態…' ]]</strong>
+                        <strong v-else-if="adminCenter.failure" class="ac-attention">目前狀態未知</strong>
+                        <strong v-else>[[ adminCenter.lastAsOf ? '截至 ' + adminCenter.lastAsOf : '資料時間未知' ]]</strong>
+                        <p v-if="adminCenter.failure && !adminCenter.overview.loading" role="alert">未能讀取摘要。[[ adminCenter.lastAsOf ? '上次資料截至 ' + adminCenter.lastAsOf + '。' : '請檢查連線及權限。' ]]</p>
+                        <p v-else-if="adminCenter.snapshot">
+                            <span>下次日更 [[ adminCenter.stamp(adminCenter.snapshot.next_daily) ]]</span>
+                            <span>[[ adminCenter.count(adminCenter.snapshot.interval) > 0 ? '每 ' + adminCenter.snapshot.interval + ' 分鐘補漏' : '補漏間隔未知' ]]</span>
+                        </p>
+                        <p v-else-if="adminCenter.slow">可先使用其他管理工具。</p>
+                    </div>
+                    <button class="btn outline" :aria-disabled="adminCenter.overview.loading" @click="adminCenter.refresh">
+                        <span class="ms" aria-hidden="true">refresh</span>[[ adminCenter.failure ? '重試' : '重新整理' ]]
+                    </button>
+                </div>
+                <section v-if="adminCenter.home" aria-labelledby="ac-sources">
+                    <div class="ac-line">
+                        <h3 id="ac-sources">資料來源</h3>
+                        <button class="ac-action" @click="adminCenter.launch('health', $event)">
+                            查看健康報告<span class="ms" aria-hidden="true">arrow_forward</span>
+                        </button>
+                    </div>
+                    <button class="ac-source" v-for="row in adminCenter.sources" :key="row.tool"
+                            :aria-label="'開啟' + adminCenter.tools[row.tool].title" :aria-describedby="'ac-source-' + row.tool + ' ac-value-' + row.tool + ' ac-dates-' + row.tool"
+                            @click="adminCenter.launch(row.tool, $event)">
+                        <span class="ms ac-source-icon" aria-hidden="true">[[ adminCenter.tools[row.tool].icon ]]</span>
+                        <span class="ac-source-name" :id="'ac-source-' + row.tool"><b>[[ row.name ]]</b>
+                            <span :class="'ac-' + (row.job?.tone || 'neutral')">日更 · [[ row.job?.label || (adminCenter.overview.loading ? '讀取中' : '未知') ]]</span>
+                        </span>
+                        <span class="ac-desc" :id="'ac-dates-' + row.tool">[[ row.detail ]]</span>
+                        <span class="ac-metric" :id="'ac-value-' + row.tool" :class="{ 'ac-attention': row.value > 0 }">[[ row.metric ]] <b>[[ row.value ]]</b></span>
+                        <span class="ms ac-arrow" aria-hidden="true">chevron_right</span>
+                    </button>
+                </section>
+            </template>
+            <section v-if="!adminCenter.home" :aria-label="adminCenter.section.title">
+                <button v-for="id in adminCenter.section.tools" :key="id" class="ac-tool" @click="adminCenter.launch(id, $event)">
+                    <span class="ms ac-source-icon" aria-hidden="true">[[ adminCenter.tools[id].icon ]]</span>
+                    <span><b>[[ adminCenter.tools[id].title ]]</b><span class="ac-desc">[[ adminCenter.tools[id].hint ]]</span></span>
+                    <span class="ms ac-arrow" aria-hidden="true">chevron_right</span>
+                </button>
+            </section>
+            <section v-if="adminCenter.withStatus" aria-labelledby="ac-tasks">
+                <div class="ac-line">
+                    <h3 id="ac-tasks">[[ adminCenter.home ? '進行中與待跟進' : '全部任務' ]]</h3>
+                    <button class="ac-action" v-if="adminCenter.home" @click="adminCenter.navigate('sources')">
+                        全部任務<span class="ms" aria-hidden="true">arrow_forward</span>
+                    </button>
+                </div>
+                <p v-if="!adminCenter.displayedJobs.length" class="ac-empty">[[ adminCenter.overview.loading ? '正在讀取任務…' :
+                    adminCenter.failure ? '未能確認任務狀態。' : adminCenter.snapshot?.jobs?.length ? '已回報的任務暫無需要跟進的項目。' : '未有任務紀錄，無法判定同步狀態。' ]]</p>
+                <div class="ac-job" v-for="(job, i) in adminCenter.displayedJobs" :key="job.key">
+                    <div class="ac-line">
+                        <button class="ac-toggle" :aria-expanded="adminCenter.expanded === job.key" :aria-controls="'ac-job-' + i"
+                                @click="adminCenter.expanded = adminCenter.expanded === job.key ? '' : job.key">
+                            <span class="ms" aria-hidden="true">[[ adminCenter.expanded === job.key ? 'expand_less' : 'expand_more' ]]</span>
+                            <span>
+                                <b>[[ job.name ]]</b><strong :class="'ac-' + job.tone">[[ job.label ]]</strong>
+                                <span class="ac-desc"><span v-for="detail in job.details" :key="detail">[[ detail ]]</span></span>
+                            </span>
+                        </button>
+                        <button v-if="job.tool" class="ac-action" :aria-label="job.name + '：開啟' + adminCenter.tools[job.tool].title" @click="adminCenter.launch(job.tool, $event)">
+                            [[ job.tool === 'cards' ? '中文卡更新' : '開啟工具' ]]<span class="ms" aria-hidden="true">chevron_right</span>
+                        </button>
+                    </div>
+                    <div v-show="adminCenter.expanded === job.key" class="ac-detail" :id="'ac-job-' + i">
+                        <p>最近嘗試 [[ job.attempt ]] · 最近成功 [[ job.success ]]</p>
+                        <p v-if="job.id || job.tries !== '未知'">任務編號 [[ job.id || '未知' ]] · 嘗試次數 [[ job.tries ]]</p>
+                        <dl><div v-for="(value, label) in job.metrics" :key="label"><dt>[[ label ]]</dt><dd>[[ value ]]</dd></div></dl>
+                    </div>
+                </div>
+                <p v-if="adminCenter.snapshot?.paged_shop === false" class="ac-note">Shop 只同步兩個首頁及待補詳情，未涵蓋全部歷史。</p>
+            </section>
+        </div>
+    </div>
+</dialog>

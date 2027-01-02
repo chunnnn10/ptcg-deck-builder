@@ -1,0 +1,136 @@
+/* Official catalog, third-party Japanese cards and health review only. */
+.hub .catalog-layer {
+    --cat-gutter: 24px;
+    display: grid;
+    place-items: center;
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: minmax(0, 1fr);
+    padding: 16px;
+    color: var(--ink);
+    font-size: .9375rem;
+    line-height: 1.55;
+    overflow-wrap: anywhere;
+}
+.hub .catalog-layer > .cat-panel {
+    width: min(100%, 680px);
+    max-height: min(100%, 54rem);
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+    background: var(--surface);
+    border-color: var(--stroke);
+}
+.hub .catalog-layer :is(.cat-row,.cat-line,.cat-head,.cat-check,.cat-face,h2,h3) {
+    display: flex;
+    align-items: center;
+    gap: 8px 12px;
+    min-width: 0;
+}
+.hub .catalog-layer :is(.cat-row,.cat-line) { flex-wrap: wrap; }
+.hub .catalog-layer :is(.cat-row,.cat-head) { justify-content: space-between; }
+.hub .catalog-layer .cat-baseline { align-items: end; }
+.hub .catalog-layer .cat-grow { flex: 1 1 10rem; min-width: 0; }
+.hub .catalog-layer .cat-row > *, .hub .catalog-layer .cat-line > * { min-width: 0; max-width: 100%; }
+.hub .catalog-layer .cat-head { padding: 12px 16px 12px var(--cat-gutter); flex: none; }
+.hub .catalog-layer h2 { font-size: 1.25rem; font-weight: 740; }
+.hub .catalog-layer h2 .ms { color: var(--mint); font-size: 24px; }
+.hub .catalog-layer h3 { font-size: 1.0625rem; font-weight: 680; line-height: 1.45; gap: 8px; }
+.hub .catalog-layer h3 .ms { color: var(--muted); }
+.hub .catalog-layer .cat-pages { display: flex; border-bottom: 1px solid var(--edge); padding-inline: var(--cat-gutter); gap: 24px; }
+.hub .catalog-layer .cat-pages button { min-height: 44px; color: var(--muted); font-weight: 620; border-bottom: 3px solid transparent; }
+.hub .catalog-layer .cat-pages button[aria-pressed=true] { border-color: var(--mint); color: var(--mint); }
+.hub .catalog-layer :is(.cat-stack,.cat-body,.cat-task) { display: flex; flex-direction: column; gap: 12px; }
+.hub .catalog-layer .cat-body {
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    padding: 20px var(--cat-gutter) var(--cat-gutter);
+    scroll-padding-block: 16px;
+    gap: 16px;
+}
+.hub .catalog-layer .cat-body > * { flex: none; min-width: 0; }
+.hub .catalog-layer .cat-stack > .btn { align-self: start; }
+.hub .catalog-layer :is(.btn,.icon-btn) {
+    min-height: 44px;
+    min-width: 44px;
+    max-width: 100%;
+    white-space: normal;
+    line-height: 1.4;
+    font-size: .9375rem;
+    padding-block: 8px;
+}
+.hub .catalog-layer .btn.outline:focus-visible { outline: 2px solid var(--mint); }
+.hub .catalog-layer .cat-quiet { color: var(--mint); padding-inline: 8px; }
+.hub .catalog-layer .cat-reject { color: var(--amber); margin-left: auto; }
+.hub .catalog-layer .cat-rule { border-top: 1px solid var(--edge); padding-top: 16px; }
+.hub .catalog-layer details.cat-rule { padding-top: 8px; }
+.hub .catalog-layer details.cat-rule + .cat-rule { margin-top: -8px; }
+.hub .catalog-layer summary { min-height: 44px; padding-block: 10px; font-weight: 620; }
+.hub .catalog-layer summary::marker { color: var(--muted); }
+.hub .catalog-layer details[open] > summary { color: var(--mint); margin-bottom: 4px; }
+.hub .catalog-layer details > p + div { margin-top: 12px; }
+.hub .catalog-layer :is(.cat-task,.cat-readout,.cat-log) { background: var(--well); border-radius: 12px; padding: 16px; }
+.hub .catalog-layer .cat-task { gap: 8px; }
+.hub .catalog-layer .cat-task summary { padding-block: 10px; color: var(--muted); }
+.hub .catalog-layer .cat-task details:not([open]) { margin-bottom: -8px; }
+.hub .catalog-layer .cat-task progress { accent-color: var(--mint); width: 100%; height: 8px; overflow: hidden; border-radius: 8px; }
+.hub .catalog-layer .cat-log { max-height: 12rem; margin-top: 12px; overflow: auto; background: var(--surface); }
+.hub .catalog-layer .cat-log p + p { margin-top: 8px; }
+.hub .catalog-layer .cat-sub { font-size: .875rem; color: var(--muted); }
+.hub .catalog-layer .cat-warn, .hub .catalog-layer .cat-alert { color: var(--amber); }
+.hub .catalog-layer .cat-alert { border-left: 3px solid currentColor; padding-left: 12px; }
+.hub .catalog-layer .cat-accent { color: var(--mint); }
+.hub .catalog-layer :is(input:not([type=checkbox]),select) {
+    background: var(--well);
+    color: var(--ink);
+    border: 1px solid var(--stroke);
+    border-radius: 8px;
+    padding: 8px 12px;
+    font-size: 1rem;
+    min-height: 44px;
+    min-width: 0;
+}
+.hub .catalog-layer label > input:not([type=checkbox]) { display: block; width: 100%; margin-top: 4px; }
+.hub .catalog-layer label.cat-check { min-height: 44px; cursor: pointer; gap: 8px; padding-block: 8px; }
+.hub .catalog-layer .cat-check input { width: 18px; height: 18px; flex-shrink: 0; }
+.hub .catalog-layer .cat-options { border: 1px solid var(--edge); border-radius: 12px; overflow: auto; max-height: min(36dvh, 17rem); }
+.hub .catalog-layer .cat-options h4 { font-size: .875rem; font-weight: 650; padding: 8px 12px; background: var(--raised); }
+.hub .catalog-layer .cat-options .cat-check { padding-inline: 12px; }
+.hub .catalog-layer .cat-options .cat-check + .cat-check { border-top: 1px solid var(--edge); }
+.hub .catalog-layer .cat-options .cat-check:has(:checked) { background: var(--wash); color: var(--mint); }
+.hub .catalog-layer .cat-options .cat-check:focus-within { box-shadow: inset 0 0 0 2px var(--mint); }
+.hub .catalog-layer :is(.cat-fields,.cat-pair) { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 12px; }
+.hub .catalog-layer .cat-issues { padding-inline-start: 20px; list-style: disc; }
+.hub .catalog-layer .cat-issues li::marker { color: var(--amber); }
+.hub .catalog-layer .cat-issues li + li { margin-top: 4px; }
+.hub .catalog-layer .cat-counts { display: grid; grid-template-columns: minmax(7rem, 1fr) minmax(0, 2.5fr); gap: 8px 16px; }
+.hub .catalog-layer .cat-counts dt { color: var(--muted); }
+.hub .catalog-layer .cat-face { align-items: start; }
+.hub .catalog-layer .cat-face a { color: var(--mint); text-decoration: underline; min-height: 44px; }
+.hub .catalog-layer :is(.cat-face a,.cat-no-photo,.cat-reassign img) { flex: none; width: 88px; max-width: 100%; }
+.hub .catalog-layer img { border-radius: 8px; object-fit: contain; }
+.hub .catalog-layer .cat-no-photo { display: grid; place-items: center; color: var(--muted); background: var(--well); aspect-ratio: 5/7; border-radius: 8px; }
+.hub .cat-confirm > .cat-panel { width: min(100%, 448px); }
+.hub .cat-confirm .btn[data-dismiss] { width: auto; color: var(--ink); }
+.hub .cat-confirm .cat-head { padding: 20px var(--cat-gutter) 0; }
+.hub .cat-confirm .cat-actions { justify-content: end; padding: 12px var(--cat-gutter) 16px; border-top: 1px solid var(--edge); }
+@media (max-width: 600px) {
+    .hub .catalog-layer { --cat-gutter: 16px; padding: 0; }
+    .hub .catalog-layer > .cat-panel { height: 100%; max-height: 100dvh; border: 0; border-radius: 0; padding-top: env(safe-area-inset-top); padding-inline: env(safe-area-inset-left) env(safe-area-inset-right); }
+    .hub .catalog-layer .cat-body { padding-block: 16px calc(24px + env(safe-area-inset-bottom)); }
+    .hub .catalog-layer .cat-head { padding: 8px 8px 8px 16px; }
+    .hub .catalog-layer .cat-pages { justify-content: space-around; gap: 8px; }
+    .hub .catalog-layer .cat-task { padding: 12px; }
+    .hub .catalog-layer .cat-face { flex-direction: column; }
+    .hub .catalog-layer .cat-counts { grid-template-columns: minmax(0, 1fr) minmax(0, 2fr); gap: 8px; }
+    .hub .catalog-layer .cat-row > .cat-grow { flex-basis: 9rem; }
+    .hub .cat-confirm { padding: max(12px,env(safe-area-inset-top)) 12px max(12px, env(safe-area-inset-bottom)); }
+    .hub .cat-confirm > .cat-panel { height: auto; padding-top: 12px; border: 1px solid var(--stroke); border-radius: 16px; max-height: 100%; }
+}
+@media (max-width: 340px) {
+    .hub .catalog-layer :is(.cat-pair,.cat-fields) { grid-template-columns: minmax(0, 1fr); }
+    .hub .catalog-layer .cat-face { flex-direction: row; }
+}
+@media (max-height: 460px) {
+    .hub .catalog-layer .cat-head { padding-block: 4px; }
+    .hub .catalog-layer .cat-body { scroll-padding-bottom: 24px; }
+}

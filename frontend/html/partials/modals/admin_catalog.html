@@ -1,0 +1,352 @@
+<!-- 保留舊三個 data-layer 名稱；同一時間只顯示一個來源。 -->
+<div v-if="showUpdateModal || showJPUpdateModal || showDataHealthModal"
+     :key="showUpdateModal ? 'official' : showJPUpdateModal ? 'ljp' : 'health'"
+     :data-layer="showUpdateModal ? '中文卡更新' : showJPUpdateModal ? '日本卡更新' : '資料健康'"
+     class="catalog-layer fixed inset-0 z-[90]">
+    <div class="modal-panel cat-panel" role="dialog" aria-modal="true" aria-labelledby="cat-title" :inert="!!catalog.preview">
+        <div class="cat-head">
+            <h2 id="cat-title"><span class="ms" aria-hidden="true">[[ showDataHealthModal ? 'monitor_heart' : 'style' ]]</span>[[ showUpdateModal ? '官方卡庫' : showJPUpdateModal ? 'Limitless JP 單卡補源' : '資料健康' ]]</h2>
+            <button class="icon-btn" data-dismiss aria-label="關閉" @click="catalogClose"><span class="ms" aria-hidden="true">close</span></button>
+        </div>
+        <div v-if="!catalogAuthorized || catalog.denied" class="cat-body" role="alert">
+            <p class="cat-alert">[[ catalog.denied || '只限管理員使用。' ]]</p>
+            <button class="btn outline" @click="catalogClose">關閉視窗</button>
+        </div>
+        <template v-else>
+            <div v-if="!showJPUpdateModal" class="cat-pages" role="group" :aria-label="showUpdateModal ? '官方卡牌來源' : '檢查與覆核'">
+                <button v-for="(label, key) in (showUpdateModal ? {tw:'繁中 · HK / TW',jp:'日文 · JP'} : {health:'健康報告',bindings:'卡牌綁定',provisional:'臨時卡'})"
+                        :key="key" :aria-pressed="catalog.page === key" :disabled="!!catalog.submitting || catalog.syncBusy"
+                        @click="catalog.page !== key && catalogEnter(key)">[[ label ]]</button>
+            </div>
+            <div class="cat-body custom-scroll" :key="catalog.page">
+                <template v-if="catalogTask">
+                    <section class="cat-task" tabindex="-1" aria-label="任務狀態">
+                        <div class="cat-row">
+                            <div class="cat-grow">
+                                <h3 role="status" :class="{'cat-warn': catalogTask.connectionStatus === 'unknown' || ['partial','failed'].includes(catalogTask.job_status)}">
+                                    <span class="ms" aria-hidden="true">[[ catalogTask.connectionStatus === 'unknown' ? 'cloud_off' : catalogTask.running ? 'schedule' : 'history' ]]</span>
+                                    [[ catalogTask.connectionStatus === 'unknown' ? '目前狀態未知' : catalogTask.checking && !catalogTask.checked && !catalogTask.run_id ? '正在查詢…' : catalogTask.title ]]
+                                </h3>
+                                <p v-if="catalogTask.checked" class="cat-sub">[[ catalogNames[catalogTask.pipeline] || (showDataHealthModal ? '檢查及修復' : '含中日聯合任務') ]] · [[ catalogTask.checked ]] 查詢</p>
+                            </div>
+                            <button class="btn outline" :disabled="catalogTask.checking || !!catalog.submitting" @click="catalogStatus(catalog.page)">
+                                <span class="ms" aria-hidden="true">refresh</span>[[ catalogTask.checking ? '查詢中' : catalogTask.lastError ? '重試查詢' : '查狀態' ]]
+                            </button>
+                        </div>
+                        <p v-if="catalogTask.lastError" class="cat-alert" role="alert">[[ catalogTask.lastError ]]<span v-if="catalogTask.checked || catalogTask.run_id"> 上次：[[ catalogTask.title ]]。</span></p>
+                        <p v-if="catalogTask.warning" class="cat-warn">[[ catalogTask.warning ]]</p>
+                        <template v-if="catalogTask.running">
+                            <div class="cat-row">
+                                <span>[[ catalogTask.current_set ]] [[ catalogTask.total_sets ? `${catalogTask.completed_sets ?? '—'} / ${catalogTask.total_sets} 個系列` : catalogTask.steps ]]</span>
+                                <strong>[[ catalogTask.progress === null ? '進度待回報' : catalogTask.progress.toFixed(1) + '%' ]]</strong>
+                            </div>
+                            <progress v-if="catalogTask.progress !== null" aria-label="任務進度" :value="catalogTask.progress" max="100"></progress>
+                            <p class="cat-sub">關閉視窗只會停止查詢，背景工作會繼續。</p>
+                        </template>
+                        <p v-if="catalogTask.message">[[ catalogTask.message ]]</p>
+                        <p v-if="catalogTask.result.length" class="cat-result">工作項目：[[ catalogTask.result.join(' · ') ]]</p>
+                        <details v-if="catalogTask.run_id || catalogTask.logs.length || catalogTask.details.length">
+                            <summary>任務詳情與紀錄</summary>
+                            <p v-if="catalogTask.run_id">[[ catalogTask.pipeline ]] · [[ catalogTask.run_id ]]<span v-if="catalogTask.attempt"> · 第 [[ catalogTask.attempt ]] 次</span></p>
+                            <div v-if="catalogTask.details.length || catalogTask.logs.length" class="cat-log" tabindex="0">
+                                <p v-for="(line,i) in catalogTask.details" :key="'detail'+i">[[ line ]]</p>
+                                <p v-for="(line,i) in catalogTask.logs" :key="'log'+i" class="cat-sub">[[ line ]]</p>
+                            </div>
+                        </details>
+                        <p v-if="catalog.submitting || catalog.notice" class="cat-accent" role="status">[[ catalog.submitting || catalog.notice ]]</p>
+                        <p v-if="catalog.error" class="cat-alert" role="alert">[[ catalog.error ]]</p>
+                    </section>
+
+                    <template v-if="catalog.page !== 'health'">
+                        <section class="cat-stack">
+                            <div class="cat-row">
+                                <h3>[[ showJPUpdateModal ? '第三方日文卡' : '補抓範圍' ]]</h3>
+                                <button v-if="showUpdateModal" class="btn cat-quiet" :disabled="!!catalog.submitting || catalog.listBusy"
+                                        @click="catalogMode(catalog.mode !== 'sets' ? 'sets' : catalog.page === 'tw' ? 'url' : 'range')">
+                                    [[ catalog.mode !== 'sets' ? '改用系列' : catalog.page === 'tw' ? '進階：指定網址' : '進階：指定 ID' ]]
+                                </button>
+                            </div>
+                            <template v-if="catalog.mode === 'sets'">
+                                <p class="cat-sub" v-if="catalog.page === 'tw'">只讀取本機的香港及台灣系列。更新目錄請使用下方進階工具。</p>
+                                <p class="cat-sub" v-else-if="catalog.page === 'jp'">向日本官網讀取系列，不寫入目錄。系列代碼與 Limitless 不同。</p>
+                                <p v-else class="cat-sub">直接連接 Limitless，無需先查官網。只補日文卡，不更新賽事牌組。</p>
+                                <div class="cat-row">
+                                    <button class="btn" :class="catalogSets.length ? 'outline' : 'primary'" :disabled="catalog.listBusy || catalog.syncBusy || !!catalog.submitting"
+                                            @click="catalogLoadSets(catalog.page)"><span class="ms" aria-hidden="true">[[ catalogSets.length ? 'refresh' : 'list' ]]</span>
+                                        [[ catalog.listBusy ? '正在讀取…' : catalogSets.length ? '重讀系列' : catalog.listError ? '重試讀取系列' : '讀取系列' ]]</button>
+                                    <span v-if="catalogSets.length">已選 [[ catalogSelection.length ]] / [[ catalogSets.length ]] 個<span v-if="showJPUpdateModal"> · [[ catalogJPTotal(catalogJPSelected) ]]</span></span>
+                                </div>
+                                <p class="cat-sub" role="status" v-if="catalog.listBusy || catalogSets.length">[[ catalog.listBusy ? '正在等候清單，尚未啟動補抓。' : catalog.listNote || '沿用上次讀取的清單，尚未重新核實。' ]]</p>
+                                <div class="cat-row" v-if="catalog.page === 'tw' && catalog.directory">
+                                    <p class="cat-grow cat-sub" role="status">目錄同步 [[ catalog.directory.id ]] · [[ catalog.directory.result ]]</p>
+                                    <button class="btn outline" :disabled="catalog.directory.checking || catalog.listBusy" @click="catalogDirectoryStatus">[[ catalog.directory.checking ? '查詢中…' : '查目錄任務' ]]</button>
+                                </div>
+                                <p class="cat-alert" v-if="catalog.listError" role="alert">[[ catalog.listError ]] [[ catalogSets.length ? '保留上次清單。' : '' ]]</p>
+                                <template v-if="catalogSets.length">
+                                    <div class="cat-row">
+                                        <input type="search" class="cat-grow" v-model="catalog.query" aria-label="篩選系列" placeholder="搜尋名稱或系列代碼">
+                                        <button v-if="catalogSets.length <= 500" class="btn cat-quiet" @click="catalogToggleSets" :disabled="catalog.listBusy">[[ catalogSelection.length === catalogSets.length ? '取消全選' : '全選清單' ]]</button>
+                                    </div>
+                                    <div class="cat-options" v-if="catalogGroups.length" role="group" aria-label="系列清單">
+                                        <div v-for="group in catalogGroups" :key="group.series">
+                                            <h4 v-if="group.series">[[ group.series ]]</h4>
+                                            <label class="cat-check" v-for="row in group.expansions" :key="row.code">
+                                                <input type="checkbox" :value="row.code" :checked="catalogSelection.includes(row.code)" :disabled="catalog.listBusy"
+                                                       @change="$event.target.checked ? catalogSelection.push(row.code) : catalogSelection.splice(catalogSelection.indexOf(row.code),1)">
+                                                <span class="cat-grow">[[ row.name ]]</span><span class="cat-sub">[[ row.code ]] [[ showJPUpdateModal ? `· ${row.card_count ?? '—'} 張` : '' ]]</span>
+                                            </label>
+                                        </div>
+                                    </div>
+                                    <p v-else>此清單找不到相符系列。<button class="btn cat-quiet" @click="catalog.query = ''">清除搜尋</button></p>
+                                </template>
+                            </template>
+                            <template v-else-if="catalog.mode === 'url'">
+                                <label>官方搜尋網址<input type="url" v-model.trim="customUrl" autocomplete="off" spellcheck="false" placeholder="https://asia.pokemon-card.com/…"></label>
+                                <p class="cat-sub">只按網址內的搜尋條件及賽制，會寫入 CUSTOM 系列。切換模式會清除網址及已選系列。</p>
+                            </template>
+                            <template v-else>
+                                <div class="cat-fields">
+                                    <label>起始 ID<input v-model.number="catalog.first" type="number" min="1" max="999999" inputmode="numeric"></label>
+                                    <label>結束 ID<input v-model.number="catalog.last" type="number" min="1" max="999999" inputmode="numeric"></label>
+                                </div>
+                                <p class="cat-sub">只限日本官網數字 ID，包含首尾兩個 ID。請先小量核對。</p>
+                            </template>
+                        </section>
+                        <section v-if="catalogSets.length || catalog.mode !== 'sets'" class="cat-stack cat-rule">
+                            <div v-if="catalog.page === 'tw' && catalog.mode === 'sets'" class="cat-line" role="group" aria-label="賽制">
+                                <h3>賽制</h3>
+                                <label class="cat-check"><input type="checkbox" v-model="selectedRegulations" :value="1">標準</label>
+                                <label class="cat-check"><input type="checkbox" v-model="selectedRegulations" :value="2">開放</label>
+                            </div>
+                            <div v-if="showUpdateModal" class="cat-line">
+                                <label v-if="catalog.page === 'tw'" class="cat-check"><input type="checkbox" v-model="skipImages">不下載圖片</label>
+                                <label v-else class="cat-check"><input type="checkbox" v-model="catalog.jpSkip">不下載圖片</label>
+                                <label v-if="catalog.page === 'tw'" class="cat-check"><input type="checkbox" v-model="updateJapanese">另用 ptcgsp 補日文名稱及 ID（全庫最多 500 張）</label>
+                            </div>
+                            <details v-if="catalog.page === 'jp'">
+                                <summary>連線設定 · [[ catalog.workers ]] 條，間隔 [[ catalog.delay ]] 秒</summary>
+                                <div class="cat-fields">
+                                    <label>同時連線數<input type="number" inputmode="numeric" v-model.number="catalog.workers" min="1" max="20"></label>
+                                    <label>請求間隔（秒）<input type="number" inputmode="decimal" v-model.number="catalog.delay" step="0.1" min="0.1" max="5"></label>
+                                </div>
+                            </details>
+                            <div class="cat-row">
+                                <p :class="catalogInvalid ? 'cat-sub' : 'cat-accent'" class="cat-grow">[[ catalogInvalid || (catalog.mode === 'sets' ? '已選 ' + catalogSelection.length + ' 個系列' : catalog.mode === 'url' ? '指定搜尋網址' : `共 ${catalog.last - catalog.first + 1} 個 ID`) ]]</p>
+                                <button class="btn primary" :disabled="!!catalogInvalid || catalogBusy(catalog.page)" @click="catalog.page === 'tw' ? startUpdate() : showJPUpdateModal ? startJPSelected() : catalogStartOfficialJP()">核對補抓範圍</button>
+                            </div>
+                        </section>
+
+                        <template v-if="showUpdateModal">
+                            <details class="cat-rule" v-if="catalog.page === 'tw'">
+                                <summary>進階 · 台灣官網總數比較</summary>
+                                <div class="cat-stack">
+                                    <p class="cat-sub">只比較台灣列表與本地快取。快取可能缺失或過期，不能核實單卡、圖片或整個卡庫。</p>
+                                    <button class="btn outline" @click="checkVersion" :disabled="versionInfo.status === 'checking'">[[ versionInfo.status === 'checking' ? '正在連接官網…' : '查詢 TW 總數' ]]</button>
+                                    <div v-if="['unknown','ok'].includes(versionInfo.status)" role="status" class="cat-stack">
+                                        <div class="cat-fields">
+                                            <div>本地快取　<strong>[[ versionInfo.localCount ?? '未知' ]]</strong><p class="cat-sub">[[ versionInfo.lastUpdate || '未有時間' ]]</p></div>
+                                            <div>台灣官網　<strong>[[ versionInfo.officialCount ?? '未知' ]]</strong><p class="cat-sub">[[ versionInfo.officialPages ? versionInfo.officialPages + ' 頁 · ' : '' ]][[ versionInfo.checked ]] 查詢</p></div>
+                                        </div>
+                                        <p v-if="versionInfo.status === 'unknown'" class="cat-alert">官網狀態未知。[[ versionInfo.error ]] 不影響 Limitless JP 補源。</p>
+                                        <p v-else-if="versionInfo.diff === null">沒有可比較的本地總數。</p>
+                                        <p v-else>[[ versionInfo.diff === 0 ? '兩邊總數相同' : `官網比快取${versionInfo.diff > 0 ? '多' : '少'} ${Math.abs(versionInfo.diff)} 張` ]]，未核實卡庫完整性。</p>
+                                    </div>
+                                </div>
+                            </details>
+                            <details class="cat-rule">
+                                <summary>進階 · 同步中日官方目錄</summary>
+                                <div class="cat-stack">
+                                    <p class="cat-sub">一次連接香港、台灣及日本官網，寫入系列目錄。不會補抓卡牌。</p>
+                                    <button class="btn outline" @click="catalogSync" :disabled="catalogBusy(catalog.page)">[[ catalog.syncBusy ? '同步中，可能需時約 90 秒…' : '核對同步範圍' ]]</button>
+                                    <p role="status" v-if="catalog.syncResult">[[ catalog.syncResult ]]</p>
+                                    <p class="cat-alert" role="alert" v-if="catalog.syncError">[[ catalog.syncError ]]</p>
+                                </div>
+                            </details>
+                            <div class="cat-rule cat-row">
+                                <p class="cat-sub cat-grow">官網未能連線？可獨立從第三方補日文卡。</p>
+                                <button class="btn cat-quiet" @click="openJPUpdateModal" :disabled="!!catalog.submitting || catalog.syncBusy">Limitless JP 補源<span class="ms" aria-hidden="true">arrow_forward</span></button>
+                            </div>
+                        </template>
+                        <template v-else>
+                            <details class="cat-rule">
+                                <summary>測試單卡解析 · 不寫入卡庫</summary>
+                                <form class="cat-stack" @submit.prevent="jpTestCard">
+                                    <div class="cat-fields">
+                                        <label>系列代碼<input type="text" v-model.trim="jpTestSetCode" @input="jpTestResult = null" :disabled="jpTestResult?.loading" maxlength="64"></label>
+                                        <label>編號<input type="text" v-model.trim="jpTestNumber" @input="jpTestResult = null" :disabled="jpTestResult?.loading" maxlength="64"></label>
+                                    </div>
+                                    <button class="btn outline" type="submit" :disabled="jpTestResult?.loading">[[ jpTestResult?.loading ? '正在讀取單卡…' : '測試解析' ]]</button>
+                                    <div v-if="jpTestResult?.card" class="cat-readout" role="status">
+                                        <div v-for="card in [jpTestResult.card]" :key="card.set_code">
+                                            <h3>[[ card.name ]]</h3>
+                                            <p>[[ card.card_type ]] [[ card.sub_type ]] · [[ card.element_type ]] · HP [[ card.hp ?? '—' ]]</p>
+                                            <p>[[ card.set_name ]] [[ card.set_code ]] · [[ card.set_number ]] · [[ card.rarity ]]</p>
+                                            <p>繪師：[[ card.artist || '—' ]] · 標記：[[ card.regulation_mark || '—' ]]</p>
+                                            <p v-for="(skill,i) in catalogArray(card.skills)" :key="i">[[ skill?.type ]] [[ skill?.name ]] [[ skill?.damage ]]　[[ catalogArray(skill?.cost).join('、') ]]</p>
+                                        </div>
+                                    </div>
+                                    <p v-else-if="jpTestResult?.msg" role="alert" class="cat-alert">[[ jpTestResult.msg ]]</p>
+                                </form>
+                            </details>
+                            <details class="cat-rule">
+                                <summary>進階 · 連線設定、指定代碼及全量補抓</summary>
+                                <div class="cat-stack">
+                                    <div class="cat-fields">
+                                        <label>同時連線數<input v-model.number="jpWorkers" type="number" inputmode="numeric" min="1" max="20"></label>
+                                        <label>請求間隔（秒）<input v-model.number="jpDelay" type="number" inputmode="decimal" min="0.1" max="5" step="0.1"></label>
+                                    </div>
+                                    <p v-if="catalogLimits(jpWorkers,jpDelay)" class="cat-warn">[[ catalogLimits(jpWorkers,jpDelay) ]]</p>
+                                    <div class="cat-row cat-baseline">
+                                        <label class="cat-grow">單一系列代碼<input type="text" v-model.trim="catalog.single" maxlength="64" placeholder="例如 SV8"></label>
+                                        <button class="btn outline" @click="startJPSingleSet(catalog.single)" :disabled="!catalogSetCode(catalog.single) || !!catalogLimits(jpWorkers,jpDelay) || catalogBusy('ljp')">核對單一系列</button>
+                                    </div>
+                                    <p class="cat-sub">全量補抓會重新讀取整個來源，不受已選系列限制，可能需時數小時。</p>
+                                    <p v-if="jpExpansionList.length && !catalog.listError">預覽：[[ jpExpansionList.length ]] 個系列 · [[ catalogJPTotal(jpExpansionList) ]]</p>
+                                    <p v-else>請先成功讀取系列清單以核對規模。</p>
+                                    <button class="btn outline" @click="startJPAll" :disabled="!jpExpansionList.length || !!catalog.listError || !!catalogLimits(jpWorkers,jpDelay) || catalogBusy('ljp')">核對全量補抓</button>
+                                </div>
+                            </details>
+                        </template>
+                    </template>
+                    <template v-else>
+                        <div class="cat-row">
+                            <p class="cat-sub cat-grow">檢查本地卡庫及牌組。只會連接 Shop 日文來源（DJ），不會探測其他網站。</p>
+                            <button class="btn primary" @click="scanDataHealth" :disabled="catalogBusy('health')">掃描並儲存報告</button>
+                        </div>
+                        <p v-if="!catalogReport && dataHealthState.connectionStatus === 'ok'" class="cat-readout">未取得已儲存的報告，可能尚未掃描。不能據此判斷資料完整。</p>
+                        <section class="cat-stack cat-rule" v-if="catalogReport">
+                            <div class="cat-row">
+                                <div class="cat-grow">
+                                    <h3>[[ catalogReportInfo.heading ]]</h3>
+                                    <p class="cat-sub">報告 #[[ catalogReport.id ?? '未知' ]] · [[ catalogReport.finished_at ? catalogReport.finished_at + ' UTC' : '未有完成時間' ]]</p>
+                                </div>
+                                <button v-if="!catalogReport.acknowledged" class="btn outline" @click="acknowledgeDataHealth" :disabled="!catalogReportInfo.canAck || catalogBusy('health')">確認已知悉（全體）</button>
+                                <span v-else class="cat-sub">全體已知悉 · 不代表已修復</span>
+                            </div>
+                            <p class="cat-alert" v-if="dataHealthState.staleReport || dataHealthState.connectionStatus !== 'ok' || dataHealthState.running">這是上次取得的報告，不能確認目前狀況。</p>
+                            <p class="cat-alert" v-if="catalogReportInfo.unknown.length">未能核實：[[ catalogReportInfo.unknown.join('、') ]]。不會單憑未知項目擴大修復範圍。</p>
+                            <ul v-if="catalogReportInfo.issues.length" class="cat-issues">
+                                <li v-for="(issue,i) in catalogReportInfo.issues" :key="i">[[ issue ]]</li>
+                            </ul>
+                            <dl class="cat-counts" v-for="c in [catalogReportInfo.counts]" :key="catalogReport.id">
+                                <dt>Shop · DJ</dt><dd>本地 [[ c.jp_deck_local ?? '未知' ]] 副 · 來源估計 [[ c.jp_source_est ?? '未知' ]] 副（[[ c.jp_source_pages ?? '未知' ]] 頁）</dd>
+                                <dt>Limitless</dt><dd>本地 [[ c.limitless_deck_total ?? '未知' ]] 副 · [[ c.limitless_tournament_total ?? '未知' ]] 場賽事</dd>
+                                <dt>空牌表</dt><dd>Shop [[ c.empty_imported_decks ?? '未知' ]] 副 · Limitless [[ c.limitless_empty_decks ?? '未知' ]] 副</dd>
+                                <dt>資料覆核</dt><dd>待覆核綁定 [[ c.pending_bindings ?? '未知' ]] 筆 · 臨時卡 [[ c.provisional_open ?? '未知' ]] 張</dd>
+                            </dl>
+                            <details>
+                                <summary>本地卡庫及探針結果</summary>
+                                <p class="cat-sub">空系列每種語言最多統計 50 個，列出當中最多 12 個例子，不觸發補抓。資料不全包括缺少名稱、圖片或系列代碼。</p>
+                                <div v-for="(label,key) in {tw:'繁中',jp:'日文'}" :key="key">
+                                    <p>[[ label ]]：[[ catalogReportInfo.counts[key+'_empty_sets'] ?? '未知' ]] 個空系列 · [[ catalogReportInfo.counts[key+'_incomplete_cards'] ?? '未知' ]] 張資料不全</p>
+                                    <p v-for="sample in catalogArray(catalogReport.samples?.[key+'_empty_sets'])" :key="sample.set_code" class="cat-sub">[[ sample.set_code ]]　[[ sample.set_name ]]</p>
+                                </div>
+                                <dl class="cat-counts">
+                                    <template v-for="(probe,name) in catalogReport.probes" :key="name">
+                                        <dt>[[ catalogProbes[name] || name ]]</dt><dd>[[ probe?.status === 'ok' ? '已取得結果' : probe?.status === 'missing' ? '有缺口' : '未知' ]] [[ probe?.value ?? '' ]]</dd>
+                                    </template>
+                                </dl>
+                            </details>
+                        </section>
+                        <details v-if="catalogReport" class="cat-rule" :key="'plan-'+catalogReport.id">
+                            <summary>進階 · 按報告修復牌組</summary>
+                            <div class="cat-stack">
+                                <p class="cat-sub">只執行此報告列出的工作。會佔用牌組寫入鎖，完成後再掃描。不補抓官方卡或處理綁定。</p>
+                                <p v-for="task in catalogReportInfo.tasks" :key="task">[[ task ]]</p>
+                                <p class="cat-sub">資料版本：[[ catalogReport.data_generation || '未知' ]]</p>
+                                <p class="cat-warn" v-if="catalogReportInfo.reason">[[ catalogReportInfo.reason ]]</p>
+                                <button v-else class="btn outline" @click="repairDataHealth" :disabled="catalogBusy('health')">核對修復計劃</button>
+                            </div>
+                        </details>
+                    </template>
+                </template>
+
+                <template v-else>
+                    <section class="cat-stack cat-list-head" tabindex="-1">
+                        <div class="cat-row">
+                            <h3>[[ catalog.page === 'bindings' ? '跨語言卡牌綁定' : '未發售及臨時卡' ]]</h3>
+                            <button class="btn outline" :disabled="catalog.listBusy || !!catalog.submitting" @click="catalogLoadRows(catalog.page)"><span class="ms" aria-hidden="true">refresh</span>[[ catalog.listBusy ? '讀取中' : '重讀清單' ]]</button>
+                        </div>
+                        <p v-if="catalog.page === 'bindings'" class="cat-sub">按來源語言、系列及編號核對繁中印刷。日文參考圖可能來自同名卡，請勿只憑圖片決定。</p>
+                        <p v-else class="cat-sub">只供查閱，優先顯示需要覆核的臨時卡。</p>
+                        <div class="cat-row">
+                            <select v-if="catalog.page === 'bindings'" v-model="catalog.statusFilter" :disabled="!!catalog.submitting" aria-label="綁定狀態" @change="catalogLoadRows('bindings',true)">
+                                <option value="pending">待覆核</option><option value="unresolved">未配對</option><option value="approved">已批准</option><option value="rejected">已否決</option><option value="">全部狀態</option>
+                            </select>
+                            <input type="search" class="cat-grow" aria-label="搜尋已讀取的卡牌" v-model="catalog.rowQuery" :disabled="!!catalog.submitting" @input="catalog.pageNumber = 1; catalogEditBinding()" placeholder="搜尋名稱、系列或 ID">
+                        </div>
+                        <p class="cat-sub" v-if="catalogRows.total">[[ catalog.listNote ]] · 符合 [[ catalogRows.count ]] / [[ catalogRows.total ]] 筆[[ catalogRows.total >= 100 ? '（已達 100 筆上限，未必齊全）' : '' ]]</p>
+                        <p class="cat-accent" role="status" v-if="catalog.submitting || catalog.notice">[[ catalog.submitting || catalog.notice ]]</p>
+                        <p v-if="catalog.reviewError || catalog.listError" class="cat-alert" role="alert">[[ catalog.reviewError ]] [[ catalog.listError ]] [[ catalog.listError && catalogRows.total ? '以下保留上次紀錄。' : '' ]]</p>
+                        <p v-else-if="catalog.listBusy" role="status">正在讀取清單…</p>
+                        <p v-else-if="!catalogRows.total" class="cat-readout">此範圍未有回傳紀錄。未能排除資料讀取問題，可重讀清單再核對。</p>
+                        <p v-else-if="!catalogRows.count">已讀取的清單沒有符合結果。<button class="btn cat-quiet" @click="catalog.rowQuery = ''">清除搜尋</button></p>
+                    </section>
+                    <template v-if="catalog.page === 'bindings'">
+                        <article v-for="item in catalogRows.items" :key="item.id" class="cat-rule cat-stack">
+                            <div class="cat-row">
+                                <strong>[[ item.source_key || '缺少來源識別碼' ]]</strong>
+                                <span class="cat-sub">[[ catalogRowStatus[item.status] || item.status ]] · [[ item.method || '未知方法' ]]</span>
+                            </div>
+                            <div class="cat-pair">
+                                <div v-for="face in [{name:item.source_name,code:item.source_set_code,no:item.source_set_number,url:item.jp_image_url,lang:'日文參考圖'},
+                                                      {name:item.tw_name,code:item.tw_set_code,no:item.tw_set_number,url:item.tw_image_url,lang:'繁中卡圖',id:item.tw_card_id}]" :key="face.lang" class="cat-face">
+                                    <a v-if="catalogPhotoLink(face.url)" :href="catalogPhotoLink(face.url)" target="_blank" rel="noopener noreferrer" :aria-label="'另開' + face.lang">
+                                        <img v-if="catalogImage(face.url)" :src="catalogImage(face.url)" loading="lazy" :alt="face.lang" @error="$event.target.hidden = true; $event.target.nextElementSibling.hidden = false">
+                                        <span :hidden="!!catalogImage(face.url)">查看[[ face.lang ]] ↗</span>
+                                    </a>
+                                    <span v-else class="cat-no-photo">未有圖片</span>
+                                    <div><strong>[[ face.name || '未有對應' ]]</strong><p class="cat-sub">[[ face.code ]] [[ face.no ]]</p><p v-if="face.id">繁中 ID [[ face.id ]]</p></div>
+                                </div>
+                            </div>
+                            <p v-if="item.reviewed_at" class="cat-sub">上次覆核：[[ item.reviewed_at ]]</p>
+                            <div class="cat-line">
+                                <button v-if="item.tw_card_id && item.status !== 'approved'" class="btn outline" :disabled="!catalogReviewable(item)" @click="reviewCardBinding(item,'approve')">批准</button>
+                                <button class="btn cat-quiet" :disabled="!catalogReviewable(item)" :aria-expanded="catalog.editId === item.id" @click="catalogEditBinding(catalog.editId === item.id ? null : item.id)">[[ catalog.editId === item.id ? '取消改綁' : '手動改綁' ]]</button>
+                                <button v-if="item.status !== 'rejected'" class="btn cat-reject" :disabled="!catalogReviewable(item)" @click="reviewCardBinding(item,'reject')">否決</button>
+                            </div>
+                            <form v-if="catalog.editId === item.id" class="cat-reassign cat-stack cat-readout" @submit.prevent="catalogCandidate">
+                                <div class="cat-row cat-baseline">
+                                    <label class="cat-grow">繁中官方卡 ID<input type="text" v-model="catalog.newId" maxlength="64" @input="catalog.candidate = null; catalog.candidateError = ''" :disabled="catalog.candidateBusy || !!catalog.submitting"></label>
+                                    <button type="submit" class="btn outline" :disabled="!catalog.newId.trim() || catalog.candidateBusy || !!catalog.submitting">[[ catalog.candidateBusy ? '查詢中' : '查核卡牌' ]]</button>
+                                </div>
+                                <p class="cat-alert" v-if="catalog.candidateError" role="alert">[[ catalog.candidateError ]]</p>
+                                <div v-if="catalog.candidate" class="cat-row">
+                                    <img v-if="catalogImage(catalog.candidate.image_url)" :src="catalogImage(catalog.candidate.image_url)" alt="候選繁中卡圖">
+                                    <span class="cat-grow">[[ catalog.candidate.name ]] · [[ catalog.candidate.set_code ]] [[ catalog.candidate.set_number ]]</span>
+                                    <button type="button" class="btn primary" @click="reviewCardBinding(item,'reassign')" :disabled="!catalogReviewable(item)">改綁並批准</button>
+                                </div>
+                            </form>
+                        </article>
+                    </template>
+                    <template v-else>
+                        <div v-for="card in catalogRows.items" :key="card.temp_card_id" class="cat-row cat-rule">
+                            <div class="cat-grow"><strong>[[ card.name || '未有名稱' ]]</strong>　[[ card.set_code ]] [[ card.set_number ]]
+                                <p class="cat-sub">[[ card.temp_card_id ]] · [[ card.created_at || '未有日期' ]]</p>
+                                <p v-if="card.replaced_by">對應 ID：[[ card.replaced_by ]]</p>
+                            </div>
+                            <span>[[ catalogRowStatus[card.status] || card.status || '未知狀態' ]]</span>
+                        </div>
+                    </template>
+                    <div class="cat-row cat-rule" v-if="catalogRows.pages > 1">
+                        <button class="btn outline" :disabled="catalog.pageNumber <= 1 || !!catalog.submitting" @click="catalogRowPage(catalog.pageNumber - 1)">上一頁</button>
+                        <span>[[ catalog.pageNumber ]] / [[ catalogRows.pages ]]</span>
+                        <button class="btn outline" :disabled="catalog.pageNumber >= catalogRows.pages || !!catalog.submitting" @click="catalogRowPage(catalog.pageNumber + 1)">下一頁</button>
+                    </div>
+                </template>
+            </div>
+        </template>
+    </div>
+</div>
+<div v-if="catalog.preview" data-layer="核對操作" class="catalog-layer cat-confirm fixed inset-0 z-[110]">
+    <div class="modal-panel cat-panel" role="dialog" aria-modal="true" aria-labelledby="cat-decision" aria-describedby="cat-impact">
+        <div class="cat-head"><h2 id="cat-decision">[[ catalog.preview.title ]]</h2></div>
+        <div class="cat-body" id="cat-impact">
+            <p v-for="(line,i) in catalog.preview.lines" :key="i">[[ line ]]</p>
+        </div>
+        <div class="cat-line cat-actions">
+            <button class="btn outline" autofocus data-dismiss @click="catalog.preview.dismiss()">取消</button>
+            <button class="btn primary" @click="catalogConfirm">[[ catalog.preview.action ]]</button>
+        </div>
+    </div>
+</div>

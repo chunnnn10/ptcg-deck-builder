@@ -163,6 +163,34 @@ class EditorValidationTests(unittest.TestCase):
         self.assertEqual(data['unresolved'][0]['qty'], 1)
         self.assertTrue(data['warnings'])
 
+    def test_live_fallback_uses_the_shared_transport_for_only_the_missing_print(self):
+        import requests
+        self._seed_same_rule_hub()
+        self.sql("""INSERT INTO external_card_aliases(source, external_key, logical_card_key, printing_id, confidence)
+                    VALUES ('ptcgtw_variant','v_37','pokemon::starter::v1','tw:starter',1.0)""")
+        deck = {'schemaVersion': 2, 'lines': [{'printingId': 'tw:starter', 'qty': 2},
+                                               {'printingId': 'tw:water', 'qty': 3}]}
+        remote = requests.Response()
+        remote.status_code = 200
+        remote._content = b'{"deck_string":"2 Starter TST 1"}'
+        remote._content_consumed = True
+        # Leave URL preparation, the PG rate limiter and decoded-body handling
+        # intact; intercept only the actual wire call.
+        with patch.object(base.routes.requests, 'post', return_value=remote) as post:
+            res = self.alice.post('/api/tools/convert-live', json={'deck': deck})
+        post.assert_called_once()
+        self.assertEqual(post.call_args.kwargs['json'], [{'variant_id': 'v_37', 'copies': 2, 'debug_name': '起步'}])
+        self.assertFalse(post.call_args.kwargs['allow_redirects'])
+        self.assertTrue(post.call_args.kwargs['stream'])
+        self.assertEqual(res.status_code, 200, res.json)
+        # The compatibility counts are numbers of mappings, not copies.
+        self.assertEqual((res.json['resolved_remote_count'], res.json['resolved_local_count']), (1, 1))
+        self.assertEqual([r['qty'] for r in res.json['resolved_remote']], [2])
+        self.assertEqual([r['qty'] for r in res.json['resolved_local']], [3])
+        self.assertEqual(res.json['resolution_stats']['exported_cards'], 5)
+        self.assertIn('2 Starter TST 1', res.json['deck_string'])
+        self.assertEqual(res.json['unresolved_cards'], 0)
+
     def test_provisional_add_with_image_persists_multilingual_names(self):
         import io, tempfile
         from PIL import Image

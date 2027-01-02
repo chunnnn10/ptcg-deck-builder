@@ -1,358 +1,233 @@
-<section class="h-full flex flex-col bg-gray-900"
-         @dragover.prevent="handleAIDragOver"
-         @dragleave="handleAIDragLeave"
-         @drop.prevent="handleAIDrop">
-    <div class="h-12 px-3 border-b border-gray-700 bg-gray-800 flex items-center justify-between gap-3">
-        <div class="min-w-0">
-            <div class="font-bold text-sm text-white flex items-center gap-2">
-                <span class="ms text-indigo-300" aria-hidden="true">smart_toy</span>
-                <span>AI Agent</span>
-            </div>
-            <div class="text-[11px] text-gray-400 truncate">[[ aiStandardMarksLabel ]], Meta, RAG</div>
-        </div>
-        <div class="flex items-center gap-1">
-            <button @click="clearAIChat"
-                    class="w-8 h-8 rounded hover:bg-gray-700 text-gray-400 hover:text-white"
-                    title="Clear chat">
-                <span class="ms text-sm" aria-hidden="true">undo</span>
-            </button>
-            <button @click="closeSidePanel"
-                    class="md:hidden w-8 h-8 rounded hover:bg-gray-700 text-gray-400 hover:text-white"
-                    title="Close">
-                <span class="ms" aria-hidden="true">close</span>
-            </button>
-        </div>
+<section id="coach-panel" class="coach" aria-label="AI 對話" @focusin="coachViewport"
+         @dragover.prevent="handleAIDragOver" @dragleave="handleAIDragLeave" @drop.prevent="handleAIDrop">
+    <div class="panel-title">
+        <h2><span class="ms" aria-hidden="true">auto_awesome</span>AI 對話</h2>
+        <button @click="clearAIChat" class="icon-btn" title="清除這頁的對話" aria-label="清除這頁的對話">
+            <span class="ms" aria-hidden="true">delete_sweep</span>
+        </button>
+        <button class="icon-btn" @click="closeAIPanel(); closeSidePanel()" title="返回牌組" aria-label="返回牌組"><span class="ms" aria-hidden="true">close</span></button>
+    </div>
+    <div class="coach-source" v-if="coachSource">
+        <div class="coach-row"><strong :title="coachSource.title">[[ coachSource.title ]]</strong><span>第 [[ coachSource.number ]] 頁</span></div>
+        <p v-if="activeDeckTab.readOnly">唯讀文件，請先到牌組核對原文。</p>
+        <div v-else class="coach-row"><b>[[ coachSource.count ]] 張</b><span>已配對 [[ coachSource.resolved ]]</span><span :class="{'coach-warn': coachSource.pending}">待核 [[ coachSource.pending ]]</span></div>
+    </div>
+    <div v-if="coachNotice || canUndoCoach" id="coach-notice" role="status" tabindex="-1" class="coach-status coach-row">
+        <span>[[ coachNotice ]]</span><button class="btn outline" v-if="canUndoCoach" @click="undoCoach">復原換牌</button>
+    </div>
+    <p v-if="coachError" class="coach-status coach-warn" role="alert">[[ coachError ]]</p>
+    <div v-if="coachBusy && !showCoachDialog" class="coach-row coach-status" role="status">
+        <span>[[ coachBusy ]]…[[ coachSlow ? '連線較慢，仍在等候。' : '' ]]</span>
+        <button class="btn outline" @click="cancelAIApplication()">取消核對</button>
     </div>
 
-    <div id="ai-assistant-messages" class="flex-1 min-h-0 overflow-y-auto custom-scroll p-3 space-y-4 bg-gray-950/70">
-        <div v-for="(message, idx) in aiMessages" :key="idx" class="space-y-2">
-            <div class="flex" :class="message.role === 'user' ? 'justify-end' : 'justify-start'">
-                <div class="max-w-[92%] rounded-2xl px-3 py-2 text-sm leading-relaxed"
-                     :class="message.role === 'user'
-                        ? 'rounded-br-md bg-indigo-600 text-white whitespace-pre-wrap'
-                        : (message.error ? 'rounded-bl-md bg-red-950/70 text-red-200 border border-red-800 whitespace-pre-wrap' : 'rounded-bl-md bg-gray-800 text-gray-100 border border-gray-700')">
-                    <span v-if="message.role === 'user' || message.error">[[ message.content ]]</span>
-                    <div v-else class="ai-md space-y-2" v-html="renderMarkdown(message.content)"></div>
-                </div>
-            </div>
-
-            <details v-if="message.steps && message.steps.length && message.role !== 'user'"
-                     class="ml-1 bg-gray-900/70 border border-gray-800 rounded p-2 text-xs text-gray-400">
-                <summary class="cursor-pointer select-none text-gray-300 font-bold">Agent steps</summary>
-                <div class="mt-2 border-l border-gray-700 pl-3 space-y-1">
-                    <div v-for="(step, sidx) in message.steps.slice(0, 24)" :key="sidx" class="space-y-1">
-                        <div class="flex items-center gap-2">
-                            <span class="ms"
-                               :class="step.status === 'running' ? 'animate-spin text-indigo-300' : (step.status === 'done' ? 'text-emerald-400' : (step.status === 'error' ? 'text-amber-400' : 'text-gray-500'))"
-                               aria-hidden="true">[[ step.status === 'done' ? 'check' : (step.status === 'running' ? 'progress_activity' : (step.status === 'error' ? 'warning' : 'fact_check')) ]]</span>
-                            <span class="truncate">[[ step.message ]]</span>
+    <div v-show="!aiStatus || aiMessages.length>1" id="ai-assistant-messages" class="coach-scroll" role="log" aria-label="策略對話">
+        <div v-if="aiMessages.length===1 && !aiStatus" class="coach-intro">
+            <h3>想問哪方面？</h3>
+            <p v-if="coachStudio" class="coach-muted">只傳今次問題和你選擇的引用。要預覽換牌建議，請引用本頁並勾選「深入分析」。</p>
+            <button v-for="(prompt,title) in aiPrompts" :key="title" @click="insertAIReferenceText(prompt)" class="coach-next">
+                [[ title ]] <span class="ms" aria-hidden="true">north_east</span>
+            </button>
+        </div>
+        <template v-for="(message,idx) in aiMessages" :key="idx">
+            <article v-if="!message.isWelcome" class="coach-turn" :class="{ 'coach-user':message.role==='user' }">
+                <template v-if="message.role==='user'">
+                    <blockquote v-if="message.quote">[[ message.quote ]]</blockquote>
+                    <p v-if="message.citations?.length" class="coach-muted">引用：[[ message.citations.join('、') ]]</p>
+                    <p class="coach-text">[[ message.content ]]</p>
+                    <small v-if="message.cancelled || message.error">[[ message.cancelled ? '已停止' : '未完成' ]]</small>
+                </template>
+                <template v-else>
+                    <strong class="coach-muted">AI 建議 · 請核對卡文及規則</strong>
+                    <div class="ai-md" v-html="renderMarkdown(message.content)"></div>
+                    <div v-if="message.deck_actions?.length" class="coach-proposal">
+                        <strong>換牌建議 · [[ message.targetTitle ]]</strong>
+                        <p v-for="(action,i) in message.deck_actions" :key="i">[[ actionLabel(action) ]]</p>
+                        <button v-if="message.applied" class="btn outline" disabled>[[ message.undone ? '已復原' : '已套用' ]]</button>
+                        <p v-else-if="!canApplyAI(message)" class="coach-warn">來源已變更。請重新引用本頁再問。</p>
+                        <p v-else-if="coachStudio && !message.includesDeck">這次未引用本副，不能直接採用。請引用本頁再問。</p>
+                        <button v-else class="btn outline" :disabled="!!coachBusy" @click="applyAIMessageActions(message)">[[ coachStudio ? '核對換牌差異' : '核對並套用' ]]</button>
+                    </div>
+                    <p v-for="(warning,i) in message.warnings" :key="i" class="coach-warn">[[ warning ]]</p>
+                    <p v-if="message.applyError" role="alert" class="coach-warn">[[ message.applyError ]]</p>
+                    <details v-if="message.cards?.length"><summary>參考卡牌（[[ message.cards.length ]]）</summary>
+                        <div class="coach-row" v-for="(card,i) in message.cards" :key="i">
+                            <button class="coach-item" @click="openAICard(card,message)">[[ cardDisplayName(card) ]]<small>[[ coachPid(card) ]] · 核對原文</small></button>
+                            <button class="btn outline" @click="addAICardReference(card)" :disabled="aiLoading">引用</button>
                         </div>
-                        <div v-if="step.detail" class="ml-5 rounded border border-gray-800 bg-gray-950/70 px-2 py-1.5 text-[11px] leading-relaxed text-gray-300 whitespace-pre-wrap">
-                            [[ step.detail ]]
-                        </div>
-                    </div>
-                </div>
-            </details>
-
-            <div v-if="message.cards && message.cards.length && message.role !== 'user'" class="grid grid-cols-1 gap-2 pl-1">
-                <button v-for="card in message.cards.slice(0, 6)"
-                        :key="(card.language || '') + '-' + (card.card_id || card.id)"
-                        @click="openAICard(card)"
-                        class="text-left bg-gray-900 border border-gray-700 hover:border-indigo-400 rounded-lg p-2 flex gap-3 transition">
-                    <div class="w-12 h-[67px] bg-gray-800 rounded overflow-hidden shrink-0 flex items-center justify-center">
-                        <img v-if="card.image_url" :src="card.image_url" class="w-full h-full object-cover" @error="$event.target.style.display='none'">
-                        <span v-else class="ms text-gray-600" aria-hidden="true">image</span>
-                    </div>
-                    <div class="min-w-0 flex-1">
-                        <div class="flex items-start justify-between gap-2">
-                            <div class="font-bold text-white text-sm truncate">[[ card.name ]]</div>
-                            <span class="text-[10px] uppercase px-1.5 py-0.5 rounded bg-gray-700 text-gray-300 shrink-0">[[ card.language ]]</span>
-                        </div>
-                        <div class="text-xs text-gray-400 truncate">[[ card.card_type ]] [[ card.sub_type || '' ]]</div>
-                        <div class="text-xs text-gray-500 font-mono truncate">[[ card.set_code || '-' ]] [[ card.set_number || '-' ]]</div>
-                    </div>
-                </button>
-            </div>
-
-            <div v-if="message.meta_references && message.meta_references.length && message.role !== 'user'" class="pl-1 space-y-2">
-                <div class="text-xs font-bold uppercase tracking-wide text-gray-500">Limitless Meta</div>
-                <div v-for="(ref, ridx) in message.meta_references.slice(0, 4)"
-                     :key="ridx"
-                     class="bg-gray-900 border border-gray-700 rounded-lg p-2 text-xs text-gray-300">
-                    <div class="font-bold text-indigo-200 truncate">[[ metaTitle(ref) ]]</div>
-                    <div class="mt-1 flex flex-wrap gap-1 text-[11px] text-gray-400">
-                        <span v-if="ref.placement"># [[ ref.placement ]]</span>
-                        <span v-if="ref.deck_count">[[ ref.deck_count ]] decks</span>
-                        <span v-if="ref.players">[[ ref.players ]] players</span>
-                        <span v-if="ref.score">score [[ ref.score ]]</span>
-                    </div>
-                    <div v-if="ref.common_cards && ref.common_cards.length" class="mt-1 text-gray-500 truncate">
-                        [[ ref.common_cards.slice(0, 5).map(c => c.name + (c.typical_count ? ' x' + c.typical_count : '')).join(' / ') ]]
-                    </div>
-                </div>
-            </div>
-
-            <div v-if="message.decklists && message.decklists.length && message.role !== 'user'" class="pl-1 space-y-3">
-                <div v-for="(decklist, didx) in message.decklists.slice(0, 3)"
-                     :key="decklist.deck_id || didx"
-                     class="bg-gray-900 border border-gray-700 rounded-lg overflow-hidden">
-                    <div class="px-3 py-2 border-b border-gray-800 flex items-start justify-between gap-3">
-                        <div class="min-w-0">
-                            <div class="text-sm font-bold text-white truncate">[[ decklistTitle(decklist) ]]</div>
-                            <div class="text-[11px] text-gray-400 truncate">[[ decklistSubtitle(decklist) || decklist.deck_id ]]</div>
-                        </div>
-                        <div class="shrink-0 flex items-center gap-2">
-                            <div class="text-xs font-mono text-indigo-200 bg-indigo-950/60 border border-indigo-800 rounded px-2 py-1">
-                                [[ decklistTotal(decklist) ]]
-                            </div>
-                            <button @click="importAIDecklist(decklist)"
-                                    :disabled="decklistTotal(decklist) !== 60"
-                                    class="h-7 px-2 rounded bg-emerald-700 hover:bg-emerald-600 disabled:bg-gray-800 disabled:text-gray-600 text-white text-xs font-bold flex items-center gap-1"
-                                    title="Open as a new tab">
-                                <span class="ms text-[11px]" aria-hidden="true">input</span>
-                                <span>Open</span>
-                            </button>
-                        </div>
-                    </div>
-                    <div class="p-3 space-y-3">
-                        <section v-for="section in decklistSections(decklist)" :key="section.key" class="space-y-2">
-                            <div class="flex items-center justify-between text-xs">
-                                <div class="font-bold text-gray-200">[[ section.label ]]</div>
-                                <div class="font-mono text-gray-500">[[ section.total ]]</div>
-                            </div>
-                            <div class="grid grid-cols-3 gap-2">
-                                <div v-for="(card, cidx) in section.cards"
-                                     :key="decklistCardKey(decklist, card, cidx)"
-                                     class="group bg-gray-950 border border-gray-800 rounded overflow-hidden">
-                                    <button @click="openAICard(card)" class="relative w-full h-[118px] bg-gray-800 flex items-center justify-center overflow-hidden">
-                                        <img v-if="card.image_url" :src="card.image_url" class="w-full h-full object-cover" @error="$event.target.style.display='none'">
-                                        <span v-else class="ms text-gray-600" aria-hidden="true">image</span>
-                                        <span class="absolute top-1 left-1 min-w-5 h-5 px-1 rounded bg-gray-950/90 border border-gray-600 text-white text-[11px] font-bold flex items-center justify-center">
-                                            x[[ card.count || card.qty || 0 ]]
-                                        </span>
-                                    </button>
-                                    <div class="p-1.5 space-y-1">
-                                        <button @click="openAICard(card)" class="w-full text-left text-[11px] leading-tight text-gray-200 h-8 overflow-hidden">
-                                            [[ cardDisplayName(card) ]]
-                                        </button>
-                                        <div class="flex items-center justify-between gap-1">
-                                            <span class="text-[10px] text-gray-500 truncate">[[ card.set_code || '-' ]] [[ card.set_number || '' ]]</span>
-                                            <button @click.stop="addAIDecklistCard(card, 1)"
-                                                    :disabled="!(card.printingId || card.printing_id || card.card_id || card.id) || card.missing"
-                                                    class="w-6 h-6 rounded bg-emerald-700 hover:bg-emerald-600 disabled:bg-gray-800 disabled:text-gray-600 text-white flex items-center justify-center"
-                                                    title="Add one to active tab">
-                                                <span class="ms text-[10px]" aria-hidden="true">add</span>
-                                            </button>
-                                        </div>
-                                    </div>
-                                </div>
+                    </details>
+                    <details v-if="message.meta_references?.length"><summary>賽事參考 · 未核實</summary>
+                        <p v-for="(item,i) in message.meta_references" :key="i">[[ metaTitle(item) ]] [[ item.placement ? '第 '+item.placement+' 名' : '' ]] [[ item.deck_count ? item.deck_count+' 副' : '' ]]</p>
+                    </details>
+                    <details v-for="(list,li) in message.decklists" :key="li"><summary>[[ decklistTitle(list) ]] · [[ decklistTotal(list) ]] 張</summary>
+                        <p class="coach-muted">[[ decklistSubtitle(list) ]]</p>
+                        <button class="btn outline" @click="importAIDecklist(list,message)" :disabled="decklistTotal(list)!==60 || !canApplyAI(message) || !!coachBusy">核對並開新分頁</button>
+                        <section v-for="part in decklistSections(list)" :key="part.key"><b>[[ part.label ]] · [[ part.total ]]</b>
+                            <div class="coach-row" v-for="(card,i) in part.cards" :key="decklistCardKey(list,card,i)">
+                                <button class="coach-item" :disabled="card.missing || !coachPid(card)" @click="openAICard(card,message)">[[ cardDisplayName(card) ]] × [[ card.count || card.qty || card.quantity ]]<small>[[ card.missing ? '未配對' : coachPid(card) ]]</small></button>
+                                <button v-if="!coachStudio || (coachSource?.count < 60 && !coachSource.pending)" class="coach-link"
+                                        :disabled="card.missing || !coachPid(card) || !canApplyAI(message) || !!coachBusy" @click="addAIDecklistCard(card,1,message)">試加 1 張</button>
                             </div>
                         </section>
-                    </div>
-                </div>
+                    </details>
+                    <details v-if="message.steps?.length"><summary>處理進度</summary><p v-for="(step,i) in message.steps" :key="i">[[ stepLabel(step) ]]</p></details>
+                    <button class="coach-link" :disabled="aiLoading" v-if="message.content" @click="quoteCoach(message)"><span class="ms" aria-hidden="true">format_quote</span>引用回覆</button>
+                </template>
+            </article>
+        </template>
+        <div v-if="aiLoading" class="coach-turn"><span role="status">[[ aiLoadingMessage ]]</span><p class="coach-text" aria-live="off">[[ aiPartial ]]</p></div>
+    </div>
+    <div v-if="aiStatus" class="coach-status" role="status">
+        <p>[[ aiStatus ]]</p>
+        <button v-if="aiHealth?.status===401" class="btn primary" @click="openAuthModal('login')">登入</button>
+        <button v-if="!aiHealth?.loading" class="coach-link" @click="checkCoachHealth">重新檢查</button>
+    </div>
+    <div v-else class="coach-compose" :class="{'coach-drop':aiDropActive}">
+        <div v-if="aiLoading" class="coach-row"><span>已送出的要求或會計費</span><button id="coach-stop" class="btn outline" @click="cancelAIRequest()">停止等候</button></div>
+        <template v-else>
+            <div v-if="aiError" role="alert" class="coach-warn">[[ aiError ]] <button class="coach-link" v-if="aiRetry && !aiInput.trim() && !aiReferencedTabs.length && !aiReferencedCards.length && !aiQuote" @click="retryCoach">重試</button></div>
+            <div class="coach-row coach-toolbar">
+                <button :aria-expanded="aiTabPickerOpen" @click="aiTabPickerOpen=!aiTabPickerOpen">引用分頁</button>
+                <button @click="pickCoach" :disabled="!!coachBusy">引用卡牌</button>
+                <label class="coach-checkbox"><input type="checkbox" v-model="aiDeepThink" :disabled="aiHealth?.provider==='anthropic'">深入分析</label>
             </div>
+            <div v-if="aiTabPickerOpen" class="coach-picker">
+                <button v-for="tab in availableAITabs" :key="tab.id" :disabled="tab.unavailable" @click="addAITabReference(tab)">
+                    [[ tab.number ]] · [[ tab.title ]] [[ tab.active ? '（本頁）' : '' ]]<small>[[ tab.count ]] 張 · 待核 [[ tab.pending ]]</small>
+                </button>
+            </div>
+            <div class="coach-row" v-for="tab in aiReferencedTabs" :key="tab.id">
+                <span>第 [[ tab.number ]] 頁 · [[ tab.title ]]（[[ tab.count ]] 張）</span>
+                <button class="icon-btn" @click="removeAITabReference(tab.id)" aria-label="移除分頁引用"><span class="ms" aria-hidden="true">close</span></button>
+            </div>
+            <div class="coach-row" v-for="item in aiReferencedCards" :key="item.key">
+                <span>[[ item.mention ]]</span><button class="icon-btn" @click="removeAICardReference(item.key)" aria-label="移除卡牌引用"><span class="ms" aria-hidden="true">close</span></button>
+            </div>
+            <div v-if="aiQuote" class="coach-row"><textarea v-model="aiQuote" aria-label="引述內容，可修改" rows="2" maxlength="1200"></textarea>
+                <button class="icon-btn" @click="aiQuote=''" aria-label="移除引述內容"><span class="ms" aria-hidden="true">close</span></button></div>
+            <div class="coach-row">
+                <textarea v-model="aiInput" id="ai-input" rows="2" maxlength="3000" aria-label="詢問 AI 助手" placeholder="輸入問題…"
+                          @keydown.enter.exact="!$event.isComposing && $event.keyCode!==229 && ($event.preventDefault(), sendAIMessage())"></textarea>
+                <button class="btn primary coach-send" @click="sendAIMessage" :disabled="!aiInput.trim() || !!coachBusy" :aria-label="coachStudio ? '預覽傳送內容' : '同意並傳送訊息'"><span class="ms" aria-hidden="true">send</span></button>
+            </div>
+            <p class="coach-caption">[[ coachStudio ? '傳送前先確認資料。請勿輸入個人資料。' : '按傳送或 Enter 即同意交外部 AI 處理問題、本副及引用。' ]]</p>
+        </template>
+    </div>
 
-            <div v-if="message.deck_actions && message.deck_actions.length && message.role !== 'user'" class="pl-1 space-y-2">
-                <div class="bg-gray-900 border border-amber-700/60 rounded-lg p-3">
-                    <div class="flex items-center justify-between gap-2">
-                        <div>
-                            <div class="text-sm font-bold text-amber-100">牌組修改 · [[ message.targetTitle ]]</div>
-                            <div v-if="message.deck_diff" class="text-xs text-gray-400 mt-0.5">
-                                AI 估算：[[ message.deck_diff.current_total ]] → [[ message.deck_diff.projected_total ]]，以核對結果為準
+    <div v-if="showCoachDialog" :key="showCoachDialog.kind" :ref="rememberCoachOpener" :data-layer="showCoachDialog.heading" class="coach-layer" @click.self="closeCoachDialog">
+        <div class="modal-panel" role="dialog" aria-modal="true" aria-labelledby="coach-dialog-title">
+            <div class="panel-title">
+                <h2 id="coach-dialog-title" tabindex="-1">[[ showCoachDialog.heading ]]</h2>
+                <button data-dismiss class="icon-btn" aria-label="取消並關閉" @click="closeCoachDialog"><span class="ms" aria-hidden="true">close</span></button>
+            </div>
+            <div class="coach-scroll coach-stack" :class="{'coach-comparison':showCoachDialog.kind==='preview'}">
+                <template v-if="showCoachDialog.kind==='pick'">
+                    <form @submit.prevent="searchCoach()" class="coach-row">
+                        <select aria-label="卡庫語言" v-model="showCoachDialog.lang" :disabled="!!coachBusy" @change="showCoachDialog.results=null">
+                            <option value="tw">中文</option><option value="jp">日文</option>
+                        </select>
+                        <input type="search" aria-label="搜尋卡庫" placeholder="名稱或編號" v-model="showCoachDialog.query" :disabled="!!coachBusy" maxlength="120">
+                        <button v-if="!crossLanguage" class="btn outline" :disabled="!!coachBusy || !showCoachDialog.query.trim()">搜尋</button>
+                    </form>
+                    <div v-if="crossLanguage">
+                        <p>跨語搜尋可能把上方搜尋字詞交給 TCGDex 查詢。請先移除私人資料，或改用印刷編號。</p>
+                        <button class="coach-link" :disabled="!!coachBusy" @click="searchCoach(true)">同意這次跨語搜尋</button>
+                    </div>
+                    <div v-if="showCoachDialog.results || coachPrints.length">
+                        <h3 tabindex="-1" id="coach-results">[[ showCoachDialog.results ? '卡庫結果 · '+showCoachDialog.searched : '原副印刷' ]]</h3>
+                        <p v-if="showCoachDialog.results && !showCoachDialog.results.length">找不到印刷。請改用印刷編號、其他語言或另一個卡名。</p>
+                        <div class="coach-divided">
+                            <section class="coach-pick" v-for="r in (showCoachDialog.results || coachPrints)" :key="r.id">
+                                <div class="coach-row">
+                                    <img v-if="coachImage(r.card)" :src="coachImage(r.card)" loading="lazy" alt="" @error="$event.target.hidden=true">
+                                    <div><strong>[[ r.name ]] [[ showCoachDialog.results ? '' : '× '+r.count ]]</strong><small>[[ r.card.set_code ]] [[ r.card.set_number ]] · [[ r.id ]]</small></div>
+                                    <button class="btn outline" :disabled="!!coachBusy" @click="chooseCoach(r.card)">選擇</button>
+                                </div>
+                                <details v-if="coachCardText(r.card)"><summary>查看卡文</summary><p class="coach-text">[[ coachCardText(r.card) ]]</p></details>
+                            </section>
+                        </div>
+                        <p v-if="showCoachDialog.results?.length===48">只顯示首 48 款，請縮小搜尋範圍。</p>
+                    </div>
+                </template>
+                <template v-else-if="showCoachDialog.kind==='consent'">
+                    <div>
+                        <h3>[[ showCoachDialog.agent ? '深入分析' : '串流對話' ]] · [[ showCoachDialog.health.provider || '外部 AI' ]]</h3>
+                        <p>[[ showCoachDialog.health.model ]] [[ showCoachDialog.health.host ]]</p>
+                        <p v-if="showCoachDialog.agent && knownMarks" class="coach-muted">卡池參考標記：[[ aiStandardMarksLabel ]]</p>
+                        <p class="coach-muted">[[ showCoachDialog.agent ? '本站會記錄工作及結果，可能多次交模型處理，並附上站內查到的卡文及賽事資料。' : '只傳這次問題及明選的引用，不會自動附上對話紀錄。' ]]</p>
+                    </div>
+                    <div><b>問題及引述</b><blockquote class="coach-text">[[ showCoachDialog.text ]]</blockquote>
+                        <blockquote v-if="showCoachDialog.quote" class="coach-text">引述：[[ showCoachDialog.quote ]]</blockquote></div>
+                    <div v-if="showCoachDialog.extra">
+                        <b>引用範圍</b><p v-for="tab in showCoachDialog.references" :key="tab.id">[[ tab.active ? '本副' : '參考副' ]]：第 [[ tab.number ]] 頁 · [[ tab.title ]]（[[ tab.count ]] 張）</p>
+                        <p v-if="showCoachDialog.cards.length">已選 [[ showCoachDialog.cards.length ]] 款卡牌</p>
+                        <details><summary>查看將傳送的卡名、編號及張數</summary><p class="coach-text">[[ showCoachDialog.extra ]]</p></details>
+                        <p class="coach-muted">不附分頁名稱、工作區編號、待核原文或圖片。你的文字會原樣傳送。</p>
+                    </div>
+                    <p v-else>不會附上牌表或卡牌資料。上方文字會原樣傳送。</p>
+                    <p class="coach-warn">請移除姓名、聯絡資料及私人內容。供應商可能保留資料，傳送後不能收回，停止等候或清除對話也不會刪除已送資料。重試可能再次計費。</p>
+                </template>
+                <template v-else-if="showCoachDialog.kind==='preview'">
+                    <div>
+                        <p class="coach-muted">[[ showCoachDialog.spec.list ? '新分頁' : '來源 · 第 '+coachSource.number+' 頁' ]] [[ activeDeckTab.workspaceItemId && !showCoachDialog.spec.list ? ' · 工作區 v'+activeDeckTab.baseRevision : '' ]]</p>
+                        <h3>[[ showCoachDialog.spec.list ? showCoachDialog.title : showCoachDialog.targetTitle ]]</h3>
+                        <p class="coach-total">[[ showCoachDialog.spec.list ? '' : showCoachDialog.before.count+' → ' ]][[ showCoachDialog.total ]] 張</p>
+                    </div>
+                    <div class="coach-divided">
+                        <section v-for="r in showCoachDialog.diff" :key="r.id" class="coach-pick">
+                            <div class="coach-row">
+                                <img v-if="coachImage(r.card)" :src="coachImage(r.card)" alt="" @error="$event.target.hidden=true">
+                                <div><strong>[[ cardDisplayName(r.card) || r.id ]]</strong><small>[[ r.id ]] · [[ r.from ]] → [[ r.to ]] 張</small></div>
+                                <strong :class="r.delta>0?'coach-ok':'coach-warn'">[[ r.delta>0?'加入 '+r.delta:'移除 '+(-r.delta) ]] 張</strong>
                             </div>
-                        </div>
-                        <button v-if="message.applying" @click="cancelAIApplication(message)"
-                                class="shrink-0 px-3 py-1.5 rounded bg-red-800 text-red-100 text-xs font-bold">取消核對</button>
-                        <button v-else @click="applyAIMessageActions(message)"
-                                :disabled="message.applied || !canApplyAI(message)"
-                                class="shrink-0 px-3 py-1.5 rounded bg-amber-600 hover:bg-amber-500 disabled:bg-gray-700 disabled:text-gray-500 text-white text-xs font-bold">
-                            [[ message.applied ? '已套用' : '核對並套用' ]]
-                        </button>
+                            <p v-if="r.odds" class="coach-muted">首七張：[[ r.odds ]]</p>
+                            <details v-if="coachCardText(r.card)"><summary>查看卡文</summary><p class="coach-text">[[ coachCardText(r.card) ]]</p></details>
+                        </section>
                     </div>
-                    <p v-if="message.applyError" class="mt-2 text-xs text-red-200" role="alert">[[ message.applyError ]]</p>
-                    <p v-else-if="!message.applied && !canApplyAI(message)" class="mt-2 text-xs text-amber-200">原分頁或版本已變更，或暫時不能編輯。請返回原分頁或重新要求建議。</p>
-                    <div class="mt-2 space-y-1 text-xs">
-                        <div v-for="(action, aidx) in message.deck_actions" :key="aidx" class="flex items-center gap-2 text-gray-300">
-                            <span v-if="action" class="ms" :class="(action.type === 'remove_card' || action.type === 'remove') ? 'text-red-400' : 'text-emerald-400'" aria-hidden="true">[[ (action.type === 'remove_card' || action.type === 'remove') ? 'remove' : 'add' ]]</span>
-                            <span>[[ actionLabel(action) ]]</span>
-                        </div>
+                    <details v-if="showCoachDialog.diff.some(r=>r.odds)"><summary>首七張機會怎樣計？</summary>
+                        <p>從 60 張中不放回抽 7 張，至少抽到一張這個印刷的機會：1 − C(60 − 張數, 7) / C(60, 7)。差額按未四捨五入數字計，不計重抽或檢索，並非勝率。</p>
+                    </details>
+                    <div><b>[[ showCoachDialog.spec.list || showCoachDialog.spec.single ? '改動說明' : '建議理由 · 未核實' ]]</b><p class="coach-text">[[ showCoachDialog.reason ]]</p></div>
+                    <div :class="showCoachDialog.passed ? 'coach-ok' : 'coach-warn'">
+                        <strong>[[ showCoachDialog.passed ? '通過標準賽核對' : '未通過完整標準賽核對' ]]</strong>
+                        <p v-for="(note,i) in showCoachDialog.notes" :key="i">[[ note ]]</p>
+                        <p v-if="showCoachDialog.report.rules_version" class="coach-muted">規則版本：[[ showCoachDialog.report.rules_version ]]</p>
                     </div>
-                    <div v-if="message.deck_diff && message.deck_diff.warnings && message.deck_diff.warnings.length" class="mt-2 text-xs text-amber-200 space-y-1">
-                        <div v-for="(warning, widx) in message.deck_diff.warnings" :key="widx">
-                            <span class="ms mr-1" aria-hidden="true">warning</span>[[ warning ]]
-                        </div>
-                    </div>
-                </div>
+                    <p v-if="showCoachDialog.copyAllowed && !showCoachDialog.confirmOriginal">開副本會建立獨立本機草稿「[[ showCoachDialog.title ]]」，原副不變。</p>
+                    <p v-if="coachWriteIssue" class="coach-warn">[[ coachWriteIssue ]]</p>
+                    <button v-if="showCoachDialog.diff.some(r=>r.odds) && !showCoachDialog.copyOnly && !showCoachDialog.confirmOriginal && !aiQuote && !aiLoading"
+                            class="coach-link" @click="quoteCoachPreview">引用換牌數據再問<span class="ms" aria-hidden="true">north_east</span></button>
+                </template>
+                <template v-else-if="showCoachDialog.card">
+                    <img v-if="coachImage(showCoachDialog.card)" class="coach-face" :src="coachImage(showCoachDialog.card)" alt="" @error="$event.target.hidden=true">
+                    <h3>[[ cardDisplayName(showCoachDialog.card) ]] · [[ coachPid(showCoachDialog.card) ]]</h3>
+                    <p class="coach-muted">[[ showCoachDialog.card.set_code ]] [[ showCoachDialog.card.set_number ]] [[ showCoachDialog.card.regulation_mark ]]</p>
+                    <p class="coach-text">[[ coachCardText(showCoachDialog.card) || '卡庫未有文字資料。' ]]</p>
+                </template>
             </div>
-        </div>
-
-        <p v-if="aiError && aiMessages.at(-1)?.cancelled" role="status" class="text-xs text-amber-200">[[ aiError ]]</p>
-        <div v-if="aiLoading" class="space-y-2">
-            <div class="flex items-center gap-2">
-                <div class="bg-gray-800 border border-gray-700 rounded-lg px-3 py-2 text-sm text-indigo-200 inline-block">
-                    <span class="ms mr-2 animate-spin" aria-hidden="true">progress_activity</span>[[ aiLoadingMessage || 'Agent is working...' ]]
-                </div>
-                <button @click="cancelAIRequest" class="shrink-0 px-2 py-1 rounded bg-red-800 hover:bg-red-700 text-xs text-red-100">停止等候</button>
-            </div>
-            <div v-if="aiToolSteps.length"
-                 class="ml-2 border-l border-gray-700 pl-3 space-y-1 text-xs text-gray-400"
-                 role="log"
-                 aria-live="polite"
-                 aria-relevant="additions text">
-                <div v-for="(step, sidx) in aiToolSteps.slice(-10)" :key="sidx" class="space-y-1">
-                    <div class="flex items-center gap-2">
-                        <span class="ms shrink-0"
-                           :class="step.status === 'running' ? 'animate-spin text-indigo-300' : (step.status === 'done' ? 'text-emerald-400' : (step.status === 'error' ? 'text-red-400' : 'text-gray-600'))"
-                           aria-hidden="true">[[ step.status === 'done' ? 'check' : (step.status === 'running' ? 'progress_activity' : (step.status === 'error' ? 'error' : 'circle')) ]]</span>
-                        <span class="truncate" :class="step.status === 'error' ? 'text-red-300' : ''">[[ stepLabel(step) ]]</span>
-                    </div>
-                    <div v-if="step.error" class="ml-5 rounded border border-red-800 bg-red-950/50 px-2 py-1.5 text-[11px] leading-relaxed text-red-200 whitespace-pre-wrap">
-                        [[ step.error ]]
-                    </div>
-                    <div v-else-if="step.detail" class="ml-5 rounded border border-gray-800 bg-gray-950/70 px-2 py-1.5 text-[11px] leading-relaxed text-gray-300 whitespace-pre-wrap">
-                        [[ step.detail ]]
-                    </div>
+            <div class="coach-dialog-foot">
+                <p v-if="showCoachDialog.confirmOriginal" class="coach-warn coach-confirm" role="status" id="coach-confirm" tabindex="-1">確認改動第 [[ coachSource.number ]] 頁？[[ activeDeckTab.workspaceItemId ? '已綁定工作區，套用後會自動儲存。' : '只改這個本機草稿。' ]]可一按復原。<br>[[ showCoachDialog.targetTitle ]]</p>
+                <p v-if="showCoachDialog.error" role="alert" class="coach-warn">[[ showCoachDialog.error ]]</p>
+                <div v-if="coachBusy" class="coach-row" role="status"><span>[[ coachBusy ]]…[[ coachSlow ? '連線較慢。' : '' ]]</span><button class="btn outline" @click="closeCoachDialog">取消核對</button></div>
+                <div v-else class="coach-actions">
+                    <button class="btn" @click="closeCoachDialog">[[ showCoachDialog.kind==='face' ? '關閉' : '取消' ]]</button>
+                    <button v-if="showCoachDialog.kind==='face' && showCoachDialog.card && canApplyAI(showCoachDialog.message) && !coachSource.pending && coachSource.count < 60"
+                            class="btn outline" @click="addAIDecklistCard(showCoachDialog.card,1,showCoachDialog.message)">試加 1 張</button>
+                    <button v-if="showCoachDialog.kind==='consent'" class="btn primary" @click="consentCoach(user?.id)">同意並傳送這一次</button>
+                    <template v-if="showCoachDialog.kind==='preview' && showCoachDialog.copyAllowed">
+                        <button class="btn outline" v-if="!showCoachDialog.copyOnly && !showCoachDialog.confirmOriginal" :disabled="!!coachWriteIssue" @click="confirmOriginalCoach">採用到原副…</button>
+                        <button v-if="showCoachDialog.confirmOriginal" class="btn primary" :disabled="!!coachWriteIssue" @click="commitCoach('original')">確認套用到原副</button>
+                        <button v-else class="btn primary" @click="commitCoach('copy')">[[ showCoachDialog.passed ? '開副本試' : '保留為新草稿' ]]</button>
+                    </template>
                 </div>
             </div>
         </div>
     </div>
-
-    <div class="border-t border-gray-700 bg-gray-800 p-3">
-        <div class="mb-2 flex items-center justify-between gap-2">
-            <label class="inline-flex items-center gap-2 text-xs text-gray-300 cursor-pointer select-none">
-                <input type="checkbox" v-model="aiDeepThink" class="w-4 h-4 rounded bg-gray-900 border-gray-600 text-indigo-600">
-                <span class="font-bold">DeepThink</span>
-            </label>
-            <button @click.stop="aiTabPickerOpen = !aiTabPickerOpen"
-                    class="h-7 px-2 rounded-full bg-gray-900 border border-gray-700 hover:border-indigo-400 text-xs text-gray-200 flex items-center gap-1"
-                    title="Reference deck tabs in this AI message">
-                <span class="ms text-indigo-300" aria-hidden="true">alternate_email</span>
-                <span>tab</span>
-            </button>
-        </div>
-
-        <div v-if="aiTabPickerOpen" class="mb-2 max-h-36 overflow-y-auto custom-scroll rounded border border-gray-700 bg-gray-900 shadow-xl">
-            <button v-for="tab in availableAITabs"
-                    :key="tab.id"
-                    @click="addAITabReference(tab)"
-                    class="w-full px-2 py-2 text-left hover:bg-gray-800 flex items-center gap-2 text-xs border-b border-gray-800 last:border-b-0">
-                <span class="ms" :class="tab.active ? 'text-indigo-300' : 'text-gray-500'" aria-hidden="true">[[ tab.active ? 'radio_button_checked' : 'layers' ]]</span>
-                <span class="min-w-0 flex-1 truncate text-gray-200">[[ tab.title ]]</span>
-                <span class="text-[10px] uppercase text-gray-500">[[ tab.source ]]</span>
-                <span class="text-[10px] font-mono text-gray-400">[[ tab.count ]]</span>
-            </button>
-            <div v-if="!availableAITabs.length" class="px-2 py-3 text-xs text-gray-500">
-                No deck tabs open.
-            </div>
-        </div>
-
-        <div v-if="aiReferencedTabs.length || aiReferencedCards.length" class="mb-2 flex flex-wrap gap-1">
-            <span v-for="tab in aiReferencedTabs"
-                  :key="'tab-' + tab.id"
-                  class="max-w-full h-6 rounded-full bg-indigo-950/70 border border-indigo-700 text-indigo-100 text-[11px] flex items-center gap-1 px-2">
-                <span class="ms text-[10px]" aria-hidden="true">layers</span>
-                <span class="truncate max-w-[180px]">@tab:[[ tab.title ]]</span>
-                <button @click="removeAITabReference(tab.id)" class="text-indigo-300 hover:text-white" title="Remove reference">
-                    <span class="ms text-[10px]" aria-hidden="true">close</span>
-                </button>
-            </span>
-            <span v-for="item in aiReferencedCards"
-                  :key="'card-' + item.key"
-                  class="max-w-full h-6 rounded-full bg-emerald-950/70 border border-emerald-700 text-emerald-100 text-[11px] flex items-center gap-1 px-2">
-                <span class="ms text-[10px]" aria-hidden="true">badge</span>
-                <span class="truncate max-w-[180px]">[[ item.mention ]]</span>
-                <button @click="removeAICardReference(item.key)" class="text-emerald-300 hover:text-white" title="Remove reference">
-                    <span class="ms text-[10px]" aria-hidden="true">close</span>
-                </button>
-            </span>
-        </div>
-        <div class="flex gap-2">
-            <textarea v-model="aiInput"
-                      id="ai-input"
-                      @keydown.enter.exact.prevent="sendAIMessage"
-                      @dragover.stop.prevent="handleAIDragOver"
-                      @dragleave.stop="handleAIDragLeave"
-                      @drop.stop.prevent="handleAIDrop"
-                      rows="2"
-                      class="flex-1 resize-none bg-gray-900 border border-gray-700 focus:border-indigo-400 outline-none rounded-lg px-3 py-2 text-sm text-white placeholder-gray-500"
-                      :class="aiDropActive ? 'border-emerald-400 ring-2 ring-emerald-500/40' : ''"
-                      placeholder="Ask for a deck, card explanation, or matchup advice..."></textarea>
-            <button @click="sendAIMessage"
-                    :disabled="aiLoading || !aiInput.trim()"
-                    class="w-11 rounded-lg bg-indigo-600 hover:bg-indigo-500 disabled:bg-gray-700 disabled:text-gray-500 text-white flex items-center justify-center">
-                <span class="ms" aria-hidden="true">send</span>
-            </button>
-        </div>
-        <div class="mt-1 text-[11px] text-gray-500">
-            Drag a card here to reference it, or add deck tabs with @tab.
-        </div>
-    </div>
-
-    <div v-if="pendingAIDeckImport"
-         class="fixed inset-0 z-[95] flex items-center justify-center bg-black/80 backdrop-blur p-4">
-        <div class="modal-panel w-full max-w-lg bg-gray-900 border border-gray-700 rounded-xl shadow-2xl overflow-hidden">
-            <div class="px-4 py-3 border-b border-gray-700 bg-gray-800 flex items-start justify-between gap-3">
-                <div class="min-w-0">
-                    <div class="font-bold text-white">部分印刷未能核實</div>
-                    <div class="text-xs text-gray-400 truncate">[[ pendingAIDeckImport.title ]]</div>
-                </div>
-                <button @click="cancelAIDeckImport" class="w-8 h-8 rounded hover:bg-gray-700 text-gray-400 hover:text-white" title="Close">
-                    <span class="ms" aria-hidden="true">close</span>
-                </button>
-            </div>
-            <div class="p-4 space-y-3">
-                <div class="grid grid-cols-2 gap-2 text-xs">
-                    <div class="rounded bg-gray-950 border border-gray-800 p-2">
-                        <div class="text-gray-500">可導入</div>
-                        <div class="mt-1 text-lg font-mono text-emerald-300">[[ pendingAIDeckImport.resolved ]]</div>
-                    </div>
-                    <div class="rounded bg-gray-950 border border-gray-800 p-2">
-                        <div class="text-gray-500">原始牌表</div>
-                        <div class="mt-1 text-lg font-mono text-indigo-300">[[ pendingAIDeckImport.total ]]</div>
-                    </div>
-                </div>
-
-                <div v-if="pendingAIDeckImport.missing && pendingAIDeckImport.missing.length" class="space-y-2">
-                    <div class="text-xs font-bold text-gray-300">以下卡片會保留原名及張數，待核對後才加入牌組。</div>
-                    <div class="max-h-64 overflow-y-auto custom-scroll space-y-2">
-                        <div v-for="(card, idx) in pendingAIDeckImport.missing"
-                             :key="idx"
-                             class="rounded bg-gray-950 border border-gray-800 p-2 flex gap-3">
-                            <div class="w-12 h-[67px] bg-gray-800 rounded overflow-hidden shrink-0 flex items-center justify-center">
-                                <img v-if="card.image_url" :src="card.image_url" class="w-full h-full object-cover" @error="$event.target.style.display='none'">
-                                <span v-else class="ms text-gray-600" aria-hidden="true">image</span>
-                            </div>
-                            <div class="min-w-0 flex-1">
-                                <div class="flex items-start justify-between gap-2">
-                                    <div class="font-bold text-white text-sm truncate">[[ card.name || card.card_name || 'Unknown card' ]]</div>
-                                    <span class="text-xs font-mono text-amber-200 bg-amber-950/60 border border-amber-800 rounded px-2">x[[ card.count || card.qty || 0 ]]</span>
-                                </div>
-                                <div class="mt-1 text-xs text-gray-500 truncate">
-                                    [[ card.set_code || '-' ]] [[ card.set_number || '' ]]
-                                </div>
-                                <div class="mt-1 text-[11px] text-gray-500 truncate">
-                                    [[ card.reason || 'not matched' ]]
-                                </div>
-                            </div>
-                        </div>
-                    </div>
-                </div>
-
-                <div v-else class="rounded bg-amber-950/40 border border-amber-800 px-3 py-2 text-xs text-amber-100">
-                    這副牌表的解析張數不完整，請確認是否仍要開啟目前已解析的卡片。
-                </div>
-            </div>
-            <div class="px-4 py-3 border-t border-gray-700 bg-gray-800 flex justify-end gap-2">
-                <button @click="cancelAIDeckImport"
-                        class="px-3 py-2 rounded bg-gray-700 hover:bg-gray-600 text-gray-100 text-sm">
-                    取消
-                </button>
-                <button @click="confirmAIDeckPartialImport"
-                        :disabled="!pendingAIDeckImport.expanded || !pendingAIDeckImport.expanded.length"
-                        class="px-3 py-2 rounded bg-emerald-700 hover:bg-emerald-600 disabled:bg-gray-700 disabled:text-gray-500 text-white text-sm font-bold">
-                    新分頁開啟並保留未解行
-                </button>
-            </div>
+    <div v-if="pendingAIDeckImport" data-layer="核實印刷" class="coach-layer">
+        <div class="modal-panel coach-scroll"><h2>未能核實部分印刷</h2>
+            <p v-for="(row,i) in pendingAIDeckImport.missing" :key="i">[[ row.name ]] × [[ row.qty ]]</p>
+            <button data-dismiss class="btn" @click="cancelAIDeckImport">取消</button>
+            <button class="btn primary" @click="confirmAIDeckPartialImport">開新分頁保留待核行</button>
         </div>
     </div>
 </section>

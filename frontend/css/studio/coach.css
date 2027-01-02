@@ -1,0 +1,93 @@
+/* Studio AI conversation and proposal dialogs. */
+.hub .coach {
+    display: flex; flex-direction: column; height: 100%; min-width: 0; min-height: 0;
+    color: var(--ink); background: var(--surface); overflow-wrap: anywhere; line-height: 1.6;
+}
+.hub .coach .panel-title { flex: none; gap: 4px; min-height: 58px; background: var(--surface); padding: 4px 8px 4px 16px; }
+.hub .coach .panel-title h2 { display: flex; gap: 8px; align-items: center; margin-right: auto; }
+.hub .coach .panel-title h2 .ms,.hub .coach .coach-ok,.hub .coach .coach-link { color: var(--mint); }
+.hub .coach .coach-warn { color: var(--amber); }
+.hub .coach :is(small,.coach-muted,.coach-caption) { display: block; font-size: 13px; color: var(--muted); font-weight: 450; }
+.hub .coach h3 { font-size: 16px; line-height: 1.5; font-weight: 680; margin-bottom: 4px; }
+.hub .coach button,.hub .coach summary,.hub .coach .coach-checkbox { min-height: 44px; }
+.hub .coach .icon-btn { width: 44px; }
+.hub .coach .btn { white-space: normal; padding: 8px 12px; font-size: 14px; }
+.hub .coach .btn.outline { background: var(--raised); border-color: var(--edge); }
+.hub .coach .btn.outline:focus-visible { outline: 2px solid var(--mint); }
+.hub .coach :is(.coach-item,.coach-next,.coach-link,.coach-picker button,.coach-toolbar button,summary):hover { color: var(--mint); text-decoration: underline; text-underline-offset: 4px; }
+.hub .coach .coach-link { display: inline-flex; gap: 4px; align-items: center; flex-shrink: 0; font-weight: 600; }
+.hub .coach summary { color: var(--muted); cursor: pointer; padding-block: 12px; }
+.hub .coach :is(input:not([type=checkbox]),select,textarea) {
+    display: block; min-width: 0; width: 100%; min-height: 44px; background: var(--well); border-radius: 8px;
+    color: var(--ink); border: 1px solid var(--edge); padding: 8px 12px; resize: vertical; text-align: left;
+}
+.hub .coach .coach-row,.hub .coach .coach-next { display: flex; align-items: center; gap: 8px; }
+.hub .coach .coach-next { justify-content: space-between; width: 100%; padding-block: 12px; text-align: left; border-top: 1px solid var(--edge); }
+.hub .coach .coach-next .ms { color: var(--muted); }
+.hub .coach .coach-row > :is(div,span,strong,.coach-item) { min-width: 0; }
+.hub .coach .coach-row > :last-child:not(:first-child) { margin-left: auto; }
+.hub .coach .coach-item { text-align: left; padding-block: 8px; flex: 1; }
+.hub .coach .coach-source { flex: none; padding: 12px 16px 4px; font-size: 13px; color: var(--muted); }
+.hub .coach .coach-source strong { font-size: 15px; color: var(--ink); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.hub .coach .coach-source span { flex: none; }
+.hub .coach .coach-source b { font-size: 18px; color: var(--ink); }
+.hub .coach .coach-source b+span { margin-left: auto; }
+.hub .coach .coach-source b+span+span { margin-left: 4px; }
+.hub .coach .coach-status { padding: 8px 16px; background: var(--raised); max-height: 32%; overflow: auto; flex-shrink: 0; }
+.hub .coach .coach-status .btn { flex: none; margin-right: 8px; }
+.hub .coach .coach-scroll,.hub .coach #ai-assistant-messages {
+    min-height: 0; flex: 1; overflow: auto; overscroll-behavior: contain; background: var(--surface); padding: 16px;
+}
+.hub .coach .coach-stack > * + * { margin-top: 16px; }
+.hub .coach .coach-caption { padding-top: 8px; text-align: center; }
+.hub .coach .coach-divided > section { border-block-start: 1px solid var(--edge); padding-block: 12px; }
+.hub .coach .coach-text { white-space: pre-wrap; }
+.hub .coach :is(.coach-intro,.coach-proposal) p { margin-bottom: 12px; }
+.hub .coach .coach-turn { margin-block: 4px 16px; }
+.hub .coach .coach-user { background: var(--raised); margin-left: 16px; border-radius: 12px 12px 4px 12px; padding: 12px; }
+.hub .coach .ai-md,.hub .coach .ai-md :is(h1,h2,h3) { color: var(--ink); }
+.hub .coach .ai-md :is(h1,h2,h3) { font-size: 16px; font-weight: 680; }
+.hub .coach .ai-md ul { padding-left: 20px; list-style: disc; }
+.hub .coach .ai-md code { white-space: pre-wrap; }
+.hub .coach .coach-proposal,.hub .coach blockquote { padding: 4px 0 4px 12px; border-left: 2px solid var(--mint); margin-block: 8px; }
+.hub .coach .coach-proposal p { margin-block: 4px; }
+.hub .coach .coach-compose { background: var(--surface); padding: 4px 12px 12px; border-top: 1px solid var(--edge); max-height: 55%; overflow: auto; flex: none; }
+.hub .coach .coach-compose.coach-drop { outline: 2px dashed var(--mint); outline-offset: -4px; }
+.hub .coach .coach-checkbox { display: flex; gap: 8px; align-items: center; cursor: pointer; }
+.hub .coach input[type=checkbox] { width: 16px; height: 16px; flex: none; accent-color: var(--mint); }
+.hub .coach .coach-toolbar { color: var(--muted); font-size: 13px; flex-wrap: wrap; column-gap: 12px; }
+.hub .coach .coach-toolbar button { color: var(--mint); }
+.hub .coach .coach-picker { max-height: 164px; overflow: auto; background: var(--well); padding: 4px; border-radius: 8px; }
+.hub .coach .coach-picker button { text-align: left; padding: 8px; display: block; width: 100%; }
+.hub .coach .coach-send { align-self: stretch; width: 48px; }
+.hub .coach #ai-input { resize: none; }
+.hub .coach #ai-input:focus { outline-color: var(--mint); }
+.hub .coach .coach-layer { position: fixed; inset: var(--coach-top,0px) 0 auto; height: var(--coach-vh,100dvh); display: grid; grid-template: minmax(0,1fr) / minmax(0,1fr); place-items: center; padding: 16px; z-index: 100; background: color-mix(in srgb,var(--well) 76%, transparent); }
+.hub .coach .coach-layer > .modal-panel { display: flex; flex-direction: column; width: min(100%, 500px); min-width: 0; max-height: min(840px, calc(var(--coach-vh,100dvh) - 32px)); overflow: hidden; }
+.hub .coach .modal-panel .coach-scroll { flex: 1 1 auto; }
+.hub .coach .coach-dialog-foot { border-top: 1px solid var(--edge); background: var(--surface); padding: 12px 16px; max-height: 42%; overflow: auto; flex: none; }
+.hub .coach .coach-confirm { margin-bottom: 12px; max-height: 16dvh; overflow: auto; }
+.hub .coach .coach-actions { display: flex; justify-content: flex-end; gap: 8px; flex-wrap: wrap; }
+.hub .coach .coach-total { font-size: 22px; font-weight: 680; }
+.hub .coach .coach-pick img { width: 52px; aspect-ratio: 5/7; object-fit: contain; border-radius: 4px; flex: none; }
+.hub .coach .coach-pick .coach-row > :last-child { flex: none; }
+.hub .coach .coach-comparison > * + * { margin-top: 8px; }
+.hub .coach .coach-comparison .coach-pick { padding-block: 8px; }
+.hub .coach .coach-comparison details:not([open]) > summary { padding-block: 8px; }
+.hub .coach .coach-pick details[open] { padding-bottom: 12px; }
+.hub .coach .coach-face { width: min(52%, 212px); margin: auto; border-radius: 8px; }
+.hub .coach form select { flex: 0 0 84px; }
+@media (max-width: 767px) {
+    .hub .coach { max-height: var(--coach-height,100%); }
+    .hub .coach :is(input:not([type=checkbox]),select,textarea) { font-size: 16px; }
+    .hub .coach .coach-layer { padding: 8px; }
+    .hub .coach .coach-layer > .modal-panel { max-height: calc(var(--coach-vh,100dvh) - 16px); }
+    .hub .coach .coach-actions { gap: 4px; }
+    .hub .coach .coach-dialog-foot { padding: 8px; }
+    .hub .coach .coach-actions .btn { padding-inline: 8px; }
+    .hub .coach.coach-short .coach-source { display: none; }
+}
+@media (max-height: 550px) {
+    .hub .coach > .coach-source { display: none; }
+    .hub .coach .coach-compose { max-height: 76%; }
+}
