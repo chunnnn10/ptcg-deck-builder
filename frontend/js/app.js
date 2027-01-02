@@ -258,7 +258,16 @@ createApp({
             document.querySelector('.deck-scroll')?.scrollTo(0, 0);
             revealTab();
         }, { flush: 'post' });
-        watch(sidePanelVisible, revealTab, { flush: 'post' });
+        watch(sidePanelVisible, shown => {
+            if (isDesktop.value) return revealTab();
+            if (shown) return;
+            // v-show hides the entire strip on mobile. Wait for the canvas to
+            // regain its layout; don't move focus or change document selection.
+            const selected = deckManager.activeDeckTabId.value;
+            Vue.nextTick(() => requestAnimationFrame(() => {
+                if (!sidePanelVisible.value && deckManager.activeDeckTabId.value === selected) revealTab();
+            }));
+        }, { flush: 'post' });
         watch(() => deckManager.activeDeckTab.value?.editSeq, (seq, prev) => {
             const action = deckManager.activeDeckTab.value?.lastAction;
             if (seq === prev + 1 && action && /^(更換印刷|復原：|重做：)/.test(action)) announce(action);
