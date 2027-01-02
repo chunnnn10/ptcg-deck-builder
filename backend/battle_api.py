@@ -141,6 +141,7 @@ _DECK_ERRORS = {
     'Expected a cards array': ('invalid_cards', 'cards 必須是卡牌物件陣列。'),
     'Printing does not match': ('printing_mismatch', '印刷版本與卡牌不符。'),
     'Conflicting card IDs': ('printing_mismatch', '卡牌編號與印刷版本不符。'),
+    'Unresolved builder deck': ('unresolved_deck', '牌組有待核對的印刷或數量，請先在組牌器核對。'),
     'Unknown demo': ('unknown_demo', '找不到指定的示範牌組。'),
     'Invalid deck': ('invalid_deck', '請選擇一副示範牌組，或提供卡牌陣列或牌組文字。'),
 }
@@ -717,29 +718,30 @@ class BattleMatchService:
             if not isinstance(text, str) or len(text) > 32768 or any(len(s) > 512 for s in text.splitlines()):
                 raise core.DeckValidationError('Invalid deck')
             return core.adapt_deck_builder_payload(text, catalog)
-        if isinstance(spec['cards'], dict):
-            return core.adapt_deck_builder_payload(spec['cards'], catalog)
-        if isinstance(spec['cards'], list):
-            if len(spec['cards']) > 60:
-                raise core.DeckValidationError('Expected exactly 60 cards')
+        raw = spec['cards']
+        if not isinstance(raw, (list, dict)) or spec.get('unresolved'):
+            raise core.DeckValidationError('Invalid deck')
+        if isinstance(raw, list) and len(raw) > 60:
+            raise core.DeckValidationError('Expected exactly 60 cards')
+        payload, _, invalid = _builder_payload(raw, catalog)
+        if invalid:
+            raise core.DeckValidationError('Unresolved builder deck')
+        if isinstance(payload, list):
             cleaned = []
-            for row in spec['cards']:
-                if not isinstance(row, dict):
-                    cleaned.append(row)
-                    continue
-                item = None
-                for id_field in ('printing_id', 'printingId', 'card_id'):
-                    raw_id = row.get(id_field)
-                    if raw_id not in (None, ''):
-                        try:
-                            catalog.printing_for_legacy(raw_id)
-                        except KeyError:
-                            if row.get('name') and catalog.keys_named(str(row['name'])):
-                                item = dict(row) if item is None else item
-                                item.pop(id_field, None)
-                cleaned.append(item if item is not None else row)
-            return core.adapt_deck_builder_payload({'cards': cleaned}, catalog)
-        return core.adapt_deck_builder_payload(spec, catalog)
+            for row in payload:
+                # Only the legacy card_id-only format allowed a known name to
+                # rescue an obsolete local ID. Never drop an explicit printing.
+                if (row.get('card_id') not in (None, '') and not row.get('printingId')
+                        and not row.get('printing_id') and not row.get('card') and row.get('name')):
+                    try:
+                        catalog.printing_for_legacy(row['card_id'])
+                    except KeyError:
+                        if catalog.keys_named(row['name']):
+                            row = dict(row)
+                            row.pop('card_id')
+                cleaned.append(row)
+            payload = {'cards': cleaned}
+        return core.adapt_deck_builder_payload(payload, catalog)
 
     def _decks(self, data: dict, catalog: core.CardCatalog, *,
                demos: dict[str, list[core.DeckEntry]] | None = None,
@@ -951,38 +953,41 @@ def _card_image_pair(card: dict, catalog: core.CardCatalog | None) -> tuple[str,
     return '', ''
 
 
-def _extract_builder_deck_rows(parsed) -> list[dict]:
-    """Extract normalized quantity rows from DeckV2 (lines), legacy lists, or wrapped dicts."""
-    if isinstance(parsed, dict) and 'lines' not in parsed and 'schemaVersion' not in parsed:
-        if isinstance(parsed.get('entries'), list):
-            return [r for r in parsed['entries'] if isinstance(r, dict)]
-
-    if isinstance(parsed, (list, dict)):
+def _builder_payload(raw, catalog):
+    """The list preview and the submit endpoint must reject the same lossy documents."""
+    payload = raw
+    if (isinstance(raw, dict) and isinstance(raw.get('entries'), list)
+            and not any(k in raw for k in ('lines', 'cards', 'deck', 'instances'))
+            and raw.get('schemaVersion', 2) == 2):
+        # The historical entries envelope permits name-only nested card facts.
+        payload = raw['entries']
+    norm = deck_contract.normalize_deck_entries(payload)
+    invalid = bool(norm['errors'] or norm['ambiguous'])
+    if isinstance(raw, dict):
+        invalid = invalid or bool(raw.get('unresolved')) or ('lines' in raw and bool(norm['unresolved']))
+    for entry in norm['entries']:
+        card = entry['card']
+        if any(card.get(k) for k in ('missing', 'catalogMissing', 'unresolved')):
+            invalid = True
+        pid = card.get('printingId') or card.get('printing_id')
+        if not pid or catalog is None:
+            continue
+        # Never let preview hydration overwrite a contradicting secondary ID.
+        # Leave an unknown primary ID intact for the normal unknown_card error.
         try:
-            norm = deck_contract.normalize_deck_entries(parsed)
-        except Exception:
-            norm = None
-        if norm and norm.get('entries'):
-            rows = []
-            for entry in norm['entries']:
-                card = dict(entry.get('card') or {})
-                if entry.get('printingId') and not card.get('printingId') and not card.get('printing_id'):
-                    card['printingId'] = entry['printingId']
-                card['qty'] = entry['qty']
-                rows.append(card)
-            return rows
-
-    if isinstance(parsed, dict):
-        for field in ('lines', 'entries', 'cards', 'deck', 'instances'):
-            val = parsed.get(field)
-            if isinstance(val, list):
-                rows = [r for r in val if isinstance(r, dict)]
-                if field == 'lines' and isinstance(parsed.get('unresolved'), list):
-                    rows.extend(r for r in parsed['unresolved'] if isinstance(r, dict))
-                return rows
-    elif isinstance(parsed, list):
-        return [r for r in parsed if isinstance(r, dict)]
-    return []
+            printing = catalog.printing_for_legacy(str(pid).strip())
+        except KeyError:
+            continue
+        key = catalog.get_printing(printing).get('logical_card_key')
+        try:
+            for alias in ('card_id', 'cardId'):
+                if card.get(alias) not in ('', None) and catalog.printing_for_legacy(card[alias]) != printing:
+                    invalid = True
+        except KeyError:
+            invalid = True
+        if any(card.get(alias) not in (None, '', key) for alias in ('logical_card_key', 'logicalCardKey')):
+            invalid = True
+    return payload, norm, invalid
 
 
 def _resolve_catalog_identity(
@@ -1001,9 +1006,11 @@ def _resolve_catalog_identity(
             continue
         try:
             resolved_pid = ref if ref in catalog.printings else catalog.printing_for_legacy(ref)
-            return resolved_pid, str(catalog.get_printing(resolved_pid).get('logical_card_key') or '')
+            key = str(catalog.get_printing(resolved_pid).get('logical_card_key') or '')
+            return resolved_pid, key
         except (KeyError, ValueError, TypeError):
-            continue
+            if pid:
+                return '', ''
     if lkey and lkey in catalog.core:
         try:
             return catalog.default_printing_id(lkey), lkey
@@ -1031,8 +1038,6 @@ def _normalize_builder_deck(row: dict, source: str, service: BattleMatchService)
     else:
         parsed = []
 
-    raw_cards = _extract_builder_deck_rows(parsed)
-
     catalog = None
     is_fallback_fixture = False
     try:
@@ -1042,32 +1047,26 @@ def _normalize_builder_deck(row: dict, source: str, service: BattleMatchService)
     except Exception:
         catalog = None
 
+    _, norm, invalid = _builder_payload(parsed, catalog)
+    # Keep the count for the user; never offer a shortened set of valid rows
+    # as a different playable deck, nor guess an unresolved line by name.
+    raw_cards = [] if invalid else norm['entries']
+
     grouped: OrderedDict[tuple[str, str, str], dict] = OrderedDict()
-    total_count = 0
-    for raw_item in raw_cards:
-        if not isinstance(raw_item, dict):
-            continue
-        nested = raw_item.get('card') if isinstance(raw_item.get('card'), dict) else None
-        item = {**nested, **raw_item} if nested is not None else raw_item
-        is_instance = any(item.get(k) is not None for k in ('uniqueId', 'instanceId', 'instance_id'))
-        if is_instance and nested is None:
-            cnt = 1
-        else:
-            cnt = item.get('qty') if item.get('qty') is not None else item.get('count', item.get('quantity', 1))
-            try:
-                cnt = int(cnt)
-            except (TypeError, ValueError):
-                cnt = 1
-        if cnt <= 0:
-            continue
+    total_count = norm['total']
+    for line in raw_cards:
+        item, cnt = line['card'], line['qty']
         name = str(
             item.get('name') or item.get('card_name') or item.get('chinese_name') or item.get('tw_name') or ''
         ).strip()
         card_id = str(item.get('card_id') or item.get('cardId') or '').strip()
         lkey = str(item.get('logical_card_key') or item.get('logicalCardKey') or '').strip()
         pid = str(item.get('printing_id') or item.get('printingId') or '').strip()
+        if not (pid or card_id):
+            pid = line['printingId'] or ''
         if not (name or card_id or lkey or pid):
-            continue
+            invalid = True
+            break
 
         resolved_pid, resolved_lkey = _resolve_catalog_identity(
             catalog, pid=pid, card_id=card_id, lkey=lkey, name=name
@@ -1108,7 +1107,7 @@ def _normalize_builder_deck(row: dict, source: str, service: BattleMatchService)
 
         if not (local_u or remote_u):
             item_for_img = {**item, 'printing_id': pid, 'card_id': card_id, 'logical_card_key': lkey, 'name': name}
-            local_u, remote_u = _card_image_pair(item_for_img, catalog)
+            local_u, remote_u = _card_image_pair(item_for_img, None if pid else catalog)
 
         gkey = (pid or card_id or lkey, name, local_u)
         if gkey in grouped:
@@ -1132,9 +1131,8 @@ def _normalize_builder_deck(row: dict, source: str, service: BattleMatchService)
             if pid:
                 entry['printing_id'] = pid
             grouped[gkey] = entry
-        total_count += cnt
 
-    cards = list(grouped.values())
+    cards = [] if invalid else list(grouped.values())
 
     def cover_rank(c: dict) -> tuple:
         ctype = c.get('card_type', '').casefold()
@@ -1157,7 +1155,9 @@ def _normalize_builder_deck(row: dict, source: str, service: BattleMatchService)
 
     playable = False
     validation_note = ''
-    if catalog is not None and cards:
+    if invalid:
+        validation_note = _DECK_ERRORS['Unresolved builder deck'][1]
+    elif catalog is not None and cards:
         try:
             service._deck({'cards': cards}, catalog)
             playable = True

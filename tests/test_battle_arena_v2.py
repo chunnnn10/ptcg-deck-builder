@@ -1057,6 +1057,38 @@ console.log(JSON.stringify({
 class DeckV2CloudDeckNormalizationTests(unittest.TestCase):
     """Regression tests for Wave 4.4/4.5 DeckV2 (`lines`) cloud decks not showing as 0 張 / 空牌組."""
 
+    def test_invalid_cloud_and_direct_payloads_never_submit_a_repaired_or_shortened_deck(self):
+        service = api.BattleMatchService(store=api.InMemoryMatchStore())
+        cat = service.engine.catalog
+        base = [dict(printingId='tw:1008', qty=1), dict(printingId='demo:energy::basic::fire', qty=58)]
+        complete = base + [dict(printingId='tw:10064', qty=1)]
+        valid = dict(schemaVersion=2, lines=complete, unresolved=[])
+        self.assertEqual(sum(e.count for e in service._deck({'cards': valid}, cat)), 60)
+        invalid = [
+            dict(valid, lines=base, unresolved=[dict(name='高級球', qty=1)]),
+            dict(valid, lines=base + [dict(printingId='expired', name='高級球', qty=1)]),
+            dict(valid, lines=complete + [dict(printingId='bad', qty=-1)]),
+            dict(valid, lines=complete + [dict(printingId='tw:10064', qty=1, unresolved=True)]),
+            dict(valid, lines=base + [dict(printingId='10064', card_id='1008', qty=1)]),
+            dict(valid, lines=base + [dict(printingId='tw:10064', logicalCardKey='other', qty=1)]),
+            dict(valid, lines=base + [dict(printingId='tw:10064', qty=1, catalogMissing=True)]),
+            base + [dict(printing_id='expired', name='高級球', count=1)],
+            base + [dict(printingId='expired', card_id='10064', name='高級球', count=1)],
+        ]
+        for data in invalid:
+            with self.subTest(data=data):
+                for source in ('workspace', 'public_deck'):
+                    item = api._normalize_builder_deck({'content': data, 'name': '待核對'}, source, service)
+                    self.assertEqual(item['card_count'], 60)
+                    self.assertFalse(item['playable'])
+                    self.assertTrue(item['validation_note'])
+                    self.assertFalse(any(c.get('printing_id') == 'tw:10064' for c in item['cards']))
+                    with self.assertRaises(ValueError):
+                        service._deck({'cards': item['cards']}, cat)
+                with self.assertRaises(api.BattleError) as error:
+                    service.create_match({'mode': 'hotseat', 'deck1': {'cards': data}})
+                self.assertEqual(error.exception.code, 'deck_validation')
+
     def test_deck_v2_lines_with_minimal_printing_ids_hydrates_and_starts_match(self):
         from backend.battle_api import BattleMatchService, InMemoryMatchStore, _normalize_builder_deck
 
