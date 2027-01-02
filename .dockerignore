@@ -1,4 +1,6 @@
-.env
+# Runtime env files (including .env.production) must never enter the build context.
+**/.env
+**/.env.*
 .git
 .gitignore
 .reasonix
@@ -18,6 +20,7 @@ build/
 *.sql
 **/*.sql
 !backend/migrations/*.sql
-*.dump
-*.backup
+**/*.sql.gz
+**/*.dump
+**/*.backup
 deploy/backups/

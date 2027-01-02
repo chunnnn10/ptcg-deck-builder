@@ -1,5 +1,9 @@
 # VPS Deployment
 
+For existing sites use [pull-deploy](auto-deploy.md), including its backup and
+rollback checks. The manual transfer below is for a **new host only**. Do not
+replace a running site's configuration, credentials or data.
+
 The repository is small. The large data is under `data/` and should be transferred separately.
 
 ## What to Upload
@@ -8,7 +12,7 @@ Do not zip and upload the whole project.
 
 Use this split:
 
-- Code: `backend/`, `frontend/`, `requirements.txt`, `Dockerfile.prod`, `docker-compose.prod.yml`, `.dockerignore`
+- Code: `backend/` (including all migration SQL), `frontend/`, `requirements.txt`, `Dockerfile.prod`, `docker-compose.prod*.yml`, `.dockerignore`, `scripts/export_battle_contract.py`, `參考資料/HK/擴充包彈窗完整HTML路徑.html` (tracked despite `.gitignore`)
 - Database: `pg_dump` / `pg_restore`
 - Large assets: `data/images`, `data/images_jp`, and optionally `data/deck_json_exports` via `rsync`
 
@@ -30,12 +34,14 @@ sudo docker network create proxy
 
 ## Upload Code
 
-From the local project root, prefer `rsync`:
+From a clean checkout of the approved release, prefer `rsync`:
 
 ```bash
-rsync -avz --delete \
+rsync -avz \
   --exclude data \
-  --exclude .env \
+  --include '/.env.example' --exclude '.env*' \
+  --include '/backend/migrations/*.sql' --exclude '*.sql' \
+  --exclude '*.dump' --exclude '*.backup' --exclude '*.sql.gz' \
   --exclude .git \
   --exclude "__pycache__" \
   ./ user@YOUR_VPS:/opt/ptcg/
@@ -49,7 +55,8 @@ On the VPS:
 
 ```bash
 cd /opt/ptcg
-cp .env.production.example .env.production
+test -e .env.production || install -m 600 .env.example .env.production
+# Add POSTGRES_USER, POSTGRES_DB, POSTGRES_PASSWORD; replace both Flask placeholders.
 nano .env.production
 ```
 
@@ -78,9 +85,10 @@ If the VPS storage is limited, `data/deck_json_exports` can be skipped and regen
 
 ## Transfer Postgres Data
 
-Create a dump from the local Docker database:
+Create a private dump from the local Docker database using a binary-safe shell:
 
-```powershell
+```bash
+umask 077
 docker compose exec -T db pg_dump -U ptcg -d ptcg_db -Fc > data/ptcg_db.dump
 ```
 
@@ -90,45 +98,39 @@ Upload it:
 rsync -avz --partial --info=progress2 data/ptcg_db.dump user@YOUR_VPS:/opt/ptcg/data/
 ```
 
-Start production containers on the VPS. Compose variable interpolation needs `--env-file`:
+For an initial import only, start the **new, empty** database before web. Compose variable interpolation needs `--env-file`:
 
 ```bash
 cd /opt/ptcg
 docker compose --env-file .env.production -f docker-compose.prod.yml up -d --build db
-docker compose --env-file .env.production -f docker-compose.prod.yml up -d --build ptcg-web
 ```
 
-Restore into the VPS database:
+Only after verifying the destination is empty and ready, restore a trusted dump:
 
 ```bash
-docker compose --env-file .env.production -f docker-compose.prod.yml exec -T db pg_restore \
-  -U "$POSTGRES_USER" \
-  -d "$POSTGRES_DB" \
-  --clean --if-exists \
-  /dev/stdin < data/ptcg_db.dump
-```
-
-If the shell does not expand `.env.production`, run:
-
-```bash
-source .env.production
+docker compose --env-file .env.production -f docker-compose.prod.yml exec -T db \
+  sh -c 'pg_restore --single-transaction --exit-on-error -U "$POSTGRES_USER" -d "$POSTGRES_DB"' < data/ptcg_db.dump
 ```
 
 ## Run
 
-Local VPS-only test without public proxy:
+For a proxy attached to the external `proxy` network:
+
+```bash
+docker compose --env-file .env.production -f docker-compose.prod.yml up -d --build ptcg-web
+```
+
+Alternatively, for a local test or a proxy on the host:
 
 ```bash
 docker compose --env-file .env.production -f docker-compose.prod.yml -f docker-compose.prod.local.yml up -d --build
-curl http://127.0.0.1:5000/api/decks/japanese/list?page=1
+curl -fsS http://127.0.0.1:5577/api/ready
 ```
 
-For HTTP-only local tests, set `SESSION_COOKIE_SECURE=false` in `.env.production`. Use `true` again behind HTTPS.
-
-To validate the compose file locally without creating `.env.production`, run:
+Production forces Secure cookies; use HTTPS for session tests. Validate without printing interpolated secrets:
 
 ```bash
-ENV_FILE=.env.production.example docker compose --env-file .env.production.example -f docker-compose.prod.yml -f docker-compose.prod.local.yml config
+docker compose --env-file .env.production -f docker-compose.prod.yml -f docker-compose.prod.local.yml config --quiet
 ```
 
 Public proxy setup depends on your reverse proxy. With Caddy, put `deploy/Caddyfile.example` into your Caddy config and replace `example.com`.
@@ -162,5 +164,5 @@ docker exec ptcg_web python scripts/export_battle_contract.py
 - Do not expose Postgres to the public internet.
 - Do not expose Flask port `5000` publicly unless it is bound to `127.0.0.1`.
 - Back up Postgres with `pg_dump -Fc`; do not rely only on copying `data/pgdata`.
-- `ENABLE_JP_DECK_AUTO_UPDATE` and `ENABLE_LIMITLESS_AUTO_UPDATE` default to `false` in production compose to avoid duplicate crawler threads. Turn them on only if this web container should run the daily deck-data jobs.
+- `ENABLE_JP_DECK_AUTO_UPDATE` and `ENABLE_LIMITLESS_AUTO_UPDATE` default to `true` in production compose. For isolated checks explicitly disable both and `ENABLE_CARD_DB_AUTO_UPDATE`.
 - If upload time is tight, deploy code + database first, then sync `data/images` and `data/images_jp` in the background. Missing local images will still fall back where the app has remote image URLs.

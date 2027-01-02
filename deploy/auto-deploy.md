@@ -1,14 +1,23 @@
 # Auto-deploy on push (pull-deploy)
 
-Each host (home server, public VPS) checks `origin/main` once a minute with a
-systemd timer. When `origin/main` moves it:
+**Existing sites:** the timer runs the **installed** script. Its self-update
+only happens **after success**. Have the operator verify the reviewed script is
+installed **before** the first protected rollout; a merge alone cannot protect
+that attempt. Keep `.env.production` (especially the signing keys, salt and DB
+settings) unchanged, and confirm the last successful SHA matches the live site.
 
-1. dumps the running Postgres database to `data/backups/pre_deploy_*.dump`
-   (keeps the last 3),
-2. `git checkout -B main <sha>` + `git reset --hard` (untracked `.env*` and
-   `data/` are left alone),
-3. `docker compose --env-file .env.production -f docker-compose.prod.yml -f docker-compose.prod.local.yml up -d --build db ptcg-web`,
-4. waits up to 180s for `http://127.0.0.1:5577/api/ready`.
+Each host checks `origin/main` once a minute. For a new target the timer:
+
+1. Checks the deployment checkout, then makes a private `pg_dump -Fc` and
+   reads it through `pg_restore --file=/dev/null` (no database writes). A failed
+   check stops the upgrade. Allow space for three successful pre-deploy dumps,
+   one `data/backups/pre_deploy_pending.dump` and the next temporary dump. Only
+   verified dumps replace pending; successful deployments rotate the last three.
+2. Tags the running image locally as `ptcg-web:rollback`, switches the checkout
+   and builds `ptcg-web` before replacing it. Upgrades leave `db` running. Only
+   a fresh installation with no DB starts both services without a prior dump.
+3. Checks `http://127.0.0.1:5577/api/ready` for HTTP 200 and `{"ready":true}`
+   (180s polling budget). A redirect or successful HTML response is not ready.
 
 The timer gates on `$STATE_DIR/deployed_sha` (written only after `/api/ready`
 returns OK), never on git HEAD: a fresh clone already sits at `origin/main` and
@@ -17,10 +26,20 @@ deploys forever. On success the script also atomically refreshes
 `/usr/local/bin/ptcg-autodeploy` from `deploy/auto-deploy.sh` when they differ,
 so the systemd copy stays in sync with the repo.
 
-Any failure (DB backup, `docker compose up --build`, or readiness timeout)
-records the commit in `$STATE_DIR/failed_sha` + `$STATE_DIR/failed_at` and
-retries the same commit after `RETRY_AFTER` seconds (default 300) instead of
-giving up until `main` moves again.
+Failures record `$STATE_DIR/failed_sha` and `failed_at` and return nonzero.
+A failed build reverts the checkout without replacing web. A failed switch
+or readiness timeout also recreates web from the pinned image without pulling,
+building or restarting DB, then checks the image ID and readiness. There is no
+web fallback on an empty host. Normal retries cool down for `RETRY_AFTER` (300s).
+
+If `rollback_pending` remains in the state directory (failed recovery or interrupted
+switch), further switches are blocked. Preserve the recorded SHA/image ID and
+pending dump. An operator must reconcile the live image, checkout, schema, readiness
+and `deployed_sha` before archiving the marker outside that path. **Never restore
+over live user writes as part of code rollback.** Archive parsing is not a restore
+test. Verify recovery separately on an isolated copy. Check the previous image
+can use the new schema before deployment; a changed migration set can prevent
+the previous worker starting. Daily user-only archives are not full DB backups.
 
 ## One-time host setup
 
@@ -28,8 +47,9 @@ giving up until `main` moves again.
 # repo checkout (public repo, anonymous HTTPS is enough)
 git clone https://github.com/chunnnn10/ptcg-deck-builder.git /opt/ptcg   # or the existing deploy dir
 cd /opt/ptcg
-cp .env.example .env.production   # fill in POSTGRES_*, SECRET_KEY, SECURITY_PASSWORD_SALT, ...
-chmod 600 .env.production
+test -e .env.production || install -m 600 .env.example .env.production
+# New installation only: add POSTGRES_USER, POSTGRES_PASSWORD, POSTGRES_DB and
+# replace both Flask placeholders before continuing. Do not source this file.
 
 install -m 755 deploy/auto-deploy.sh /usr/local/bin/ptcg-autodeploy
 install -m 644 deploy/ptcg-autodeploy.service /etc/systemd/system/
